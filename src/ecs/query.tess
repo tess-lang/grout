@@ -1,0 +1,197 @@
+;;; Typed zero-copy batch queries (`QueryFilter`, `eachFiltered`, `each1Filtered`..`each4Filtered`)
+;;; over dense `RSlab` SoA chunks.
+
+EntityId = ~/ecs/types/EntityId
+ComponentId = ~/ecs/types/ComponentId
+ArchetypeId = ~/ecs/types/ArchetypeId
+Component = ~/ecs/types/Component
+SlabAllocator = ~/ecs/slab/SlabAllocator
+Archetype = ~/ecs/archetype/Archetype
+ArchetypeStore = ~/ecs/archetype/ArchetypeStore
+
+private CompBuf = /mem/BoundedArray ComponentId 8
+
+;;; Optional `.with` / `.without` archetype signature filter for batch queries.
+public QueryFilter = newtype struct {
+    ;;; Required component identifiers (up to 8).
+    .with_ids: CompBuf = CompBuf.empty
+    ;;; Excluded component identifiers (up to 8).
+    .without_ids: CompBuf = CompBuf.empty
+} with
+    ;;; Unfiltered query descriptor matching all archetypes.
+    none = Self{}
+
+    ;;; Require that matched archetypes contain component `comp`.
+    withComp = fun self: Self, comp: Component $T -> Self with [/ctrl/Err].
+        f = local self
+        f.with_ids.append comp.id catch /ctrl/fail 'InvalidArgument "QueryFilter supports at most 8 .with components"
+        f
+
+    ;;; Require that matched archetypes contain raw `comp_id`.
+    withCompId = fun self: Self, comp_id: ComponentId -> Self with [/ctrl/Err].
+        f = local self
+        f.with_ids.append comp_id catch /ctrl/fail 'InvalidArgument "QueryFilter supports at most 8 .with components"
+        f
+
+    ;;; Exclude archetypes containing component `comp`.
+    withoutComp = fun self: Self, comp: Component $T -> Self with [/ctrl/Err].
+        f = local self
+        f.without_ids.append comp.id catch /ctrl/fail 'InvalidArgument "QueryFilter supports at most 8 .without components"
+        f
+
+    ;;; Exclude archetypes containing raw `comp_id`.
+    withoutCompId = fun self: Self, comp_id: ComponentId -> Self with [/ctrl/Err].
+        f = local self
+        f.without_ids.append comp_id catch /ctrl/fail 'InvalidArgument "QueryFilter supports at most 8 .without components"
+        f
+
+    ;;; Return `true` when `arch` satisfies every `.with` and `.without` constraint.
+    matches = fun self: ptr $R Self, arch: ptr $RM (Archetype RM $RSlab) -> Bool
+        with [/mem/Read R, /mem/Read RM].
+            wn = self.with_ids.len ()
+            wi = local U32 0
+            while wi < wn.
+                cid = self.with_ids.get wi catch unreachable
+                unless arch.hasComponent cid. return false
+                wi <- wi + 1
+
+            xn = self.without_ids.len ()
+            xi = local U32 0
+            while xi < xn.
+                cid = self.without_ids.get xi catch unreachable
+                when arch.hasComponent cid. return false
+                xi <- xi + 1
+
+            true
+
+;;; Iterate all non-empty archetypes matching `filter`, yielding dense `entities` slices.
+public eachFiltered = fun
+    archetypes: ptr $RA (ArchetypeStore $RM $RSlab)
+    slab: ptr $RMem (SlabAllocator RM RSlab)
+    filter: QueryFilter
+    body: fun entities: ptr RSlab slice EntityId -> () with [...$Rest]
+-> () with [/mem/Read RA, /mem/Read RMem, /mem/Read RM, ...Rest].
+    f = local filter
+    n = archetypes.len ()
+    i = local U32 0
+    while i < n.
+        arch = archetypes.getPtr (ArchetypeId i)
+        when arch.count > 0, f.matches arch.
+            body (arch.entitySlice slab)
+        i <- i + 1
+
+;;; Iterate all non-empty archetypes containing `c0` and matching `filter`.
+public each1Filtered = fun
+    archetypes: ptr $RA (ArchetypeStore $RM $RSlab)
+    slab: ptr $RMem (SlabAllocator RM RSlab)
+    c0: Component $T0
+    filter: QueryFilter
+    body: fun entities: ptr RSlab slice EntityId, col0: ptr RSlab slice T0 -> () with [...$Rest]
+-> () with [/mem/Read RA, /mem/Read RMem, /mem/Read RM, ...Rest].
+    f = local filter
+    n = archetypes.len ()
+    i = local U32 0
+    while i < n.
+        arch = archetypes.getPtr (ArchetypeId i)
+        when arch.count > 0, f.matches arch, arch.findColumn c0.id is val idx0.
+            body (arch.entitySlice slab) (arch.columnSlice slab T0 idx0)
+        i <- i + 1
+
+;;; Iterate all non-empty archetypes containing `(c0, c1)` and matching `filter`.
+public each2Filtered = fun
+    archetypes: ptr $RA (ArchetypeStore $RM $RSlab)
+    slab: ptr $RMem (SlabAllocator RM RSlab)
+    c0: Component $T0
+    c1: Component $T1
+    filter: QueryFilter
+    body: fun
+        entities: ptr RSlab slice EntityId
+        col0: ptr RSlab slice T0
+        col1: ptr RSlab slice T1
+    -> () with [...$Rest]
+-> () with [/mem/Read RA, /mem/Read RMem, /mem/Read RM, ...Rest].
+    f = local filter
+    n = archetypes.len ()
+    i = local U32 0
+    while i < n.
+        arch = archetypes.getPtr (ArchetypeId i)
+        when
+            arch.count > 0
+            f.matches arch
+            arch.findColumn c0.id is val idx0
+            arch.findColumn c1.id is val idx1
+        .
+            body (arch.entitySlice slab) (arch.columnSlice slab T0 idx0) (arch.columnSlice slab T1 idx1)
+        i <- i + 1
+
+;;; Iterate all non-empty archetypes containing `(c0, c1, c2)` and matching `filter`.
+public each3Filtered = fun
+    archetypes: ptr $RA (ArchetypeStore $RM $RSlab)
+    slab: ptr $RMem (SlabAllocator RM RSlab)
+    c0: Component $T0
+    c1: Component $T1
+    c2: Component $T2
+    filter: QueryFilter
+    body: fun
+        entities: ptr RSlab slice EntityId
+        col0: ptr RSlab slice T0
+        col1: ptr RSlab slice T1
+        col2: ptr RSlab slice T2
+    -> () with [...$Rest]
+-> () with [/mem/Read RA, /mem/Read RMem, /mem/Read RM, ...Rest].
+    f = local filter
+    n = archetypes.len ()
+    i = local U32 0
+    while i < n.
+        arch = archetypes.getPtr (ArchetypeId i)
+        when
+            arch.count > 0
+            f.matches arch
+            arch.findColumn c0.id is val idx0
+            arch.findColumn c1.id is val idx1
+            arch.findColumn c2.id is val idx2
+        .
+            body
+                (arch.entitySlice slab)
+                (arch.columnSlice slab T0 idx0)
+                (arch.columnSlice slab T1 idx1)
+                (arch.columnSlice slab T2 idx2)
+        i <- i + 1
+
+;;; Iterate all non-empty archetypes containing `(c0, c1, c2, c3)` and matching `filter`.
+public each4Filtered = fun
+    archetypes: ptr $RA (ArchetypeStore $RM $RSlab)
+    slab: ptr $RMem (SlabAllocator RM RSlab)
+    c0: Component $T0
+    c1: Component $T1
+    c2: Component $T2
+    c3: Component $T3
+    filter: QueryFilter
+    body: fun
+        entities: ptr RSlab slice EntityId
+        col0: ptr RSlab slice T0
+        col1: ptr RSlab slice T1
+        col2: ptr RSlab slice T2
+        col3: ptr RSlab slice T3
+    -> () with [...$Rest]
+-> () with [/mem/Read RA, /mem/Read RMem, /mem/Read RM, ...Rest].
+    f = local filter
+    n = archetypes.len ()
+    i = local U32 0
+    while i < n.
+        arch = archetypes.getPtr (ArchetypeId i)
+        when
+            arch.count > 0
+            f.matches arch
+            arch.findColumn c0.id is val idx0
+            arch.findColumn c1.id is val idx1
+            arch.findColumn c2.id is val idx2
+            arch.findColumn c3.id is val idx3
+        .
+            body
+                (arch.entitySlice slab)
+                (arch.columnSlice slab T0 idx0)
+                (arch.columnSlice slab T1 idx1)
+                (arch.columnSlice slab T2 idx2)
+                (arch.columnSlice slab T3 idx3)
+        i <- i + 1

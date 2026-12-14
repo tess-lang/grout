@@ -1,0 +1,288 @@
+;;; Bevy-style singleton `ResourceStore RM RSlab` supporting both portable slab-backed resources
+;;; and host-only `RM`-backed resources.
+;;;
+;;; Portable resources live inside `RSlab` via `SlabAllocator` (32-bit offsets, serializable in
+;;; snapshots and accessible across shared `'Ecs` linear memory). Host-only resources (such as
+;;; `AssetServer`) live in typed `RM` allocations with per-type destroy thunks and are excluded
+;;; from pure simulation snapshots.
+
+WorldId = ~/ecs/types/WorldId
+ResourceId = ~/ecs/types/ResourceId
+Resource = ~/ecs/types/Resource
+SlabAllocator = ~/ecs/slab/SlabAllocator
+TypeRegistry = ~/ecs/registry/TypeRegistry
+
+;;; Type-erased destroyer function pointer freeing a typed `RM` host resource box.
+public HostDestroyFn = fun RM: Region -> Type.
+    ptr 'Constant (fun p: ptr RM Opaque -> () with [/mem/ReadWrite RM, /mem/Alloc RM])
+
+private makeHostDestroyFn = fun RM: Region, erase T: Type -> HostDestroyFn RM.
+    fun p: ptr RM Opaque -> () with [/mem/ReadWrite RM, /mem/Alloc RM].
+        typed : ptr RM T = /unsafe/eraseAction (/refl/bitCast p)
+        /mem/destroy typed
+
+;;; One stored singleton slot inside `ResourceStore`.
+public ResourceSlot = fun RM: Region -> Type.
+    struct {
+        ;;; Registered resource identifier.
+        .res_id: ResourceId = ResourceId 0
+        ;;; Whether a value is currently present in this slot.
+        .present: Bool = false
+        ;;; Whether this resource is stored in `RSlab` (portable) or `RM` (host-only).
+        .is_portable: Bool = true
+        ;;; Byte size of the resource value.
+        .size: U32 = 0
+        ;;; Required alignment in bytes.
+        .align: U32 = 1
+        ;;; 32-bit byte offset in `RSlab` for portable non-ZST resources.
+        .slab_offset: U32 = 0
+        ;;; Heap pointer in `RM` for host-only resources.
+        .host_ptr: opt ptr RM Opaque = null
+        ;;; Typed `/mem/destroy` thunk for `host_ptr`.
+        .host_destroy: opt HostDestroyFn RM = null
+    }
+
+;;; Singleton resource storage owned by a `World RM RSlab`.
+public ResourceStore = fun RM: Region, RSlab: Region -> Type.
+    Slab = SlabAllocator RM RSlab
+    Reg = TypeRegistry RM
+    Slot = ResourceSlot RM
+    SlotList = /mem/ArrayList RM Slot
+    ResIndexMap = /mem/HashMap RM ResourceId U32
+
+    newtype struct {
+        .slots: SlotList = SlotList.empty
+        .by_id: ResIndexMap = ResIndexMap.empty
+        .live_count: U32 = 0
+    } with
+        ;;; Empty resource store.
+        empty = Self{}
+
+        ;;; Release all slab allocations, host boxes, and slot maps.
+        deinit = fun self: ptr $R Self, slab: ptr $RMem Slab, world_id: WorldId -> ()
+            with [
+                /mem/ReadWrite R
+                /mem/ReadWrite RMem
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                /ctrl/Err
+            ].
+                n = self.slots.len ()
+                i = local USize 0
+                while i < n.
+                    sp = self.slots.getPtr i catch unreachable
+                    when sp.present.
+                        if sp.is_portable.
+                            when sp.size > 0, sp.slab_offset != 0.
+                                slab.freeBytesFor world_id sp.slab_offset sp.size
+                        else when sp.host_ptr is val hp, sp.host_destroy is val dfn.
+                            dfn hp
+                    i <- i + 1
+                self.slots.deinit ()
+                self.by_id.deinit ()
+                self.live_count <- 0
+
+        ;;; Return the number of currently present singleton resources.
+        liveCount = fun self: ptr $R Self -> U32 with [/mem/Read R].
+            self.live_count
+
+        ;;; Return `true` when resource `res_id` is currently inserted.
+        hasById = fun self: ptr $R Self, res_id: ResourceId -> Bool with [
+            /mem/Read R
+            /mem/Read RM
+        ].
+            when self.by_id.get res_id is val idx.
+                return (self.slots.get (/instr/castWrap USize idx) catch unreachable).present
+            false
+
+        ;;; Insert or overwrite a portable resource by raw bytes in `RSlab`.
+        insertRaw = fun
+            self: ptr $R Self
+            slab: ptr $RMem Slab
+            world_id: WorldId
+            reg: ptr $RR Reg
+            res_id: ResourceId
+            bytes: ptr $RB slice U8
+        -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RMem
+            /mem/Read RR
+            /mem/Read RB
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            info = reg.getResourceInfo res_id
+            /ctrl/assert 'NonPortableLayout info.is_portable. "insertRaw requires a portable resource (use insertHost for host-only resources)"
+            /ctrl/assert 'InvalidArgument (bytes.len == USize info.size). "resource payload byte length does not match registered size"
+
+            when self.by_id.get res_id is val existing_idx.
+                sp = self.slots.getPtr (/instr/castWrap USize existing_idx) catch unreachable
+                when not sp.present.
+                    when info.size > 0.
+                        sp.slab_offset <- slab.allocBytesFor world_id info.size info.align
+                    sp.present <- true
+                    self.live_count <- self.live_count + 1
+                when info.size > 0.
+                    /mem/move (slab.rawSlice sp.slab_offset info.size) bytes
+                return
+
+            off = if info.size > 0. slab.allocBytesFor world_id info.size info.align else U32 0
+            when info.size > 0.
+                /mem/move (slab.rawSlice off info.size) bytes
+            new_idx = /instr/castWrap U32 (self.slots.len ())
+            self.slots.append Slot{
+                .res_id = res_id
+                .present = true
+                .is_portable = true
+                .size = info.size
+                .align = info.align
+                .slab_offset = off
+            }
+            self.by_id.put res_id new_idx
+            self.live_count <- self.live_count + 1
+
+        ;;; Insert or overwrite a typed portable resource in `RSlab`.
+        insert = fun
+            self: ptr $R Self
+            slab: ptr $RMem Slab
+            world_id: WorldId
+            reg: ptr $RR Reg
+            res: Resource $T
+            value: T
+        -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RMem
+            /mem/Read RR
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            sz = /refl/sizeOf T
+            if sz == 0.
+                self.insertRaw slab world_id reg res.id (/mem/emptySlice RM U8)
+            else
+                loc = local value
+                raw = /unsafe/eraseAction (/mem/asBytes @loc)
+                self.insertRaw slab world_id reg res.id raw
+
+        ;;; Insert or overwrite a typed host-only resource in `RM`.
+        insertHost = fun
+            self: ptr $R Self
+            reg: ptr $RR Reg
+            res: Resource $T
+            value: T
+        -> () with [
+            /mem/ReadWrite R
+            /mem/Read RR
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            info = reg.getResourceInfo res.id
+            /ctrl/assert 'InvalidArgument (not info.is_portable). "insertHost requires a host-only resource registered via registerHostResource"
+            /ctrl/assert 'LayoutMismatch (info.layout_hash == /refl/layoutHash T and info.size == /instr/castWrap U32 (/refl/sizeOf T)).
+                "host resource type mismatch"
+
+            when self.by_id.get res.id is val existing_idx.
+                sp = self.slots.getPtr (/instr/castWrap USize existing_idx) catch unreachable
+                when sp.present, sp.host_ptr is val hp.
+                    typed : ptr RM T = /unsafe/eraseAction (/refl/bitCast hp)
+                    typed.* <- value
+                    return
+                boxed = /mem/create RM T
+                boxed.* <- value
+                sp.present <- true
+                sp.host_ptr <- /unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) boxed)
+                sp.host_destroy <- makeHostDestroyFn RM T
+                self.live_count <- self.live_count + 1
+                return
+
+            boxed = /mem/create RM T
+            boxed.* <- value
+            new_idx = /instr/castWrap U32 (self.slots.len ())
+            self.slots.append Slot{
+                .res_id = res.id
+                .present = true
+                .is_portable = false
+                .size = info.size
+                .align = info.align
+                .host_ptr = /unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) boxed)
+                .host_destroy = makeHostDestroyFn RM T
+            }
+            self.by_id.put res.id new_idx
+            self.live_count <- self.live_count + 1
+
+        ;;; Borrow a typed pointer into `RSlab` for a live portable resource.
+        get = fun
+            self: ptr $R Self
+            slab: ptr $RMem Slab
+            res: Resource $T
+        -> opt ptr RSlab T with [/mem/Read R, /mem/Read RMem, /mem/Read RM].
+            when self.by_id.get res.id is val idx.
+                sp = self.slots.get (/instr/castWrap USize idx) catch unreachable
+                when sp.present, sp.is_portable, sp.size > 0, sp.slab_offset != 0.
+                    return slab.ptrAt T sp.slab_offset 0
+            null
+
+        ;;; Borrow a typed pointer into `RM` for a live host-only resource.
+        getHost = fun self: ptr $R Self, res: Resource $T -> opt ptr RM T
+            with [/mem/Read R, /mem/Read RM].
+                when self.by_id.get res.id is val idx.
+                    sp = self.slots.get (/instr/castWrap USize idx) catch unreachable
+                    when sp.present, not sp.is_portable, sp.host_ptr is val hp.
+                        return /unsafe/eraseAction (/refl/bitCast (ptr RM T) hp)
+                null
+
+        ;;; Return the 32-bit slab offset of a live portable resource (`0` if absent or ZST).
+        getOffset = fun self: ptr $R Self, res_id: ResourceId -> U32 with [
+            /mem/Read R
+            /mem/Read RM
+        ].
+            when self.by_id.get res_id is val idx.
+                sp = self.slots.get (/instr/castWrap USize idx) catch unreachable
+                when sp.present, sp.is_portable.
+                    return sp.slab_offset
+            0
+
+        ;;; Borrow the raw byte slice in `RSlab` of a live portable resource.
+        readRaw = fun
+            self: ptr $R Self
+            slab: ptr $RMem Slab
+            res_id: ResourceId
+        -> opt ptr RSlab slice U8 with [/mem/Read R, /mem/Read RMem, /mem/Read RM].
+            when self.by_id.get res_id is val idx.
+                sp = self.slots.get (/instr/castWrap USize idx) catch unreachable
+                when sp.present, sp.is_portable.
+                    return slab.rawSlice sp.slab_offset sp.size
+            null
+
+        ;;; Remove a live resource (portable or host-only), returning `true` if it was present.
+        removeById = fun
+            self: ptr $R Self
+            slab: ptr $RMem Slab
+            world_id: WorldId
+            res_id: ResourceId
+        -> Bool with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RMem
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.by_id.get res_id is val idx.
+                sp = self.slots.getPtr (/instr/castWrap USize idx) catch unreachable
+                unless sp.present. return false
+                if sp.is_portable.
+                    when sp.size > 0, sp.slab_offset != 0.
+                        slab.freeBytesFor world_id sp.slab_offset sp.size
+                        sp.slab_offset <- 0
+                else when sp.host_ptr is val hp, sp.host_destroy is val dfn.
+                    dfn hp
+                    sp.host_ptr <- null
+                sp.present <- false
+                self.live_count <- self.live_count - 1
+                return true
+            false

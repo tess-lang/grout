@@ -1,0 +1,301 @@
+;;; Core handle, identity, priority, and event propagation types for the Layer 2 Multi-World ECS.
+;;;
+;;; Freestanding pure Tess with no C/OS dependencies; runs identically on native and `wasm32`.
+
+;;; Generation-checked 64-bit entity identifier (`low 32 = slot index`, `high 32 = generation`).
+;;; Generation starts at `1` so `EntityId 0` (`null_entity`) is never a live entity.
+public EntityId = newtype U64 with
+    ;;; Sentinel invalid entity identifier (`0`).
+    null_entity = Self 0
+
+    ;;; Construct an `EntityId` from its 32-bit slot index and non-zero generation counter.
+    make = fun idx: U32, gen: U32 -> Self.
+        Self (U64 idx bor (U64 gen bshl 32))
+
+    ;;; Return the underlying packed 64-bit integer value.
+    raw = fun self: Self -> U64.
+        U64 self
+
+    ;;; Return the 32-bit slot index component.
+    index = fun self: Self -> U32.
+        /instr/castWrap U32 (U64 self)
+
+    ;;; Return the 32-bit generation component.
+    generation = fun self: Self -> U32.
+        /instr/castWrap U32 (U64 self bshr 32)
+
+    ;;; Return `true` when this identifier is the sentinel `null_entity`.
+    isNull = fun self: Self -> Bool.
+        U64 self == 0
+
+    ;;; Compute a 64-bit FNV-1a hash of this entity identifier.
+    hash = fun self: Self -> U64.
+        /hash/fnvMixU64 /hash/fnv_offset (U64 self)
+
+    ;;; Return `true` when two entity identifiers have identical slot indices and generations.
+    eql = fun a: Self, b: Self -> Bool.
+        U64 a == U64 b
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U64 a == U64 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U64 a < U64 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU64 /hash/fnv_offset (U64 self)
+        eql = fun a, b. U64 a == U64 b
+
+;;; Unique 32-bit identifier distinguishing concurrent worlds sharing a slab allocator.
+public WorldId = newtype U32 with
+    ;;; Sentinel invalid world identifier (`0`).
+    invalid = Self 0
+
+    ;;; Reserved identifier for the Host/App Meta-World (`1`).
+    meta_world = Self 1
+
+    ;;; First identifier reserved for user Simulation Worlds (`2`).
+    sim_first = Self 2
+
+    ;;; Return the underlying 32-bit integer value.
+    raw = fun self: Self -> U32.
+        U32 self
+
+    ;;; Return `true` when this world identifier is non-zero.
+    isValid = fun self: Self -> Bool.
+        U32 self != 0
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+private IdU32 = fun _tag: Symbol -> Type.
+    newtype U32 with
+        ;;; Return the underlying 32-bit index.
+        raw = fun self: Self -> U32.
+            U32 self
+
+        ;;; Compute a 64-bit FNV-1a hash of this identifier.
+        hash = fun self: Self -> U64.
+            /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+
+        ;;; Return `true` when two identifiers are equal.
+        eql = fun a: Self, b: Self -> Bool.
+            U32 a == U32 b
+
+        instance /ops/Eq Self.
+            eq = fun a, b. U32 a == U32 b
+
+        instance /ops/Ord Self.
+            lt = fun a, b. U32 a < U32 b
+
+        instance /hash/Hash Self.
+            hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+            eql = fun a, b. U32 a == U32 b
+
+;;; Dense runtime identifier for a registered component type.
+public ComponentId = IdU32 'Component
+
+;;; Dense runtime identifier for a registered singleton resource type.
+public ResourceId = IdU32 'Resource
+
+;;; Dense runtime identifier for a registered event type.
+public EventId = IdU32 'Event
+
+;;; Dense runtime identifier for a registered relation type.
+public RelationId = IdU32 'Relation
+
+;;; Dense runtime identifier for a stored archetype table.
+public ArchetypeId = IdU32 'Archetype
+
+;;; Phantom-typed handle to a registered component of payload type `T`.
+public Component = fun T: Type -> Type.
+    newtype struct {
+        ;;; Runtime component identifier.
+        .id: ComponentId
+    } with
+        ;;; Wrap a raw `ComponentId` as a typed `Component T`.
+        fromId = fun id: ComponentId -> Self.
+            Self{ .id = id }
+
+        ;;; Return the underlying `ComponentId`.
+        rawId = fun self: Self -> ComponentId.
+            self.id
+
+;;; Phantom-typed handle to a registered singleton resource of type `T`.
+public Resource = fun T: Type -> Type.
+    newtype struct {
+        ;;; Runtime resource identifier.
+        .id: ResourceId
+    } with
+        ;;; Wrap a raw `ResourceId` as a typed `Resource T`.
+        fromId = fun id: ResourceId -> Self.
+            Self{ .id = id }
+
+        ;;; Return the underlying `ResourceId`.
+        rawId = fun self: Self -> ResourceId.
+            self.id
+
+;;; Phantom-typed handle to a registered event of payload type `E`.
+public Event = fun E: Type -> Type.
+    newtype struct {
+        ;;; Runtime event identifier.
+        .id: EventId
+    } with
+        ;;; Wrap a raw `EventId` as a typed `Event E`.
+        fromId = fun id: EventId -> Self.
+            Self{ .id = id }
+
+        ;;; Return the underlying `EventId`.
+        rawId = fun self: Self -> EventId.
+            self.id
+
+;;; Cardinality constraint for a registered entity-to-entity relationship.
+public RelationKind = enum [/attr/backing U8] {
+    ;;; Many-to-one: each `(source, rel)` has at most one target.
+    .exclusive = 0
+    ;;; Many-to-many: each `(source, rel)` has a deduplicated set of targets.
+    .multi = 1
+}
+
+;;; Typed handle to a registered entity-to-entity relationship.
+public Relation = newtype struct {
+    ;;; Runtime relation identifier.
+    .id: RelationId
+    ;;; Cardinality constraint of this relationship.
+    .kind: RelationKind
+} with
+    ;;; Return the underlying `RelationId`.
+    rawId = fun self: Self -> RelationId.
+        self.id
+
+;;; Control-flow outcome returned by synchronous hierarchical event handlers.
+public EventResult = enum [/attr/backing U8] {
+    ;;; Keep invoking subsequent handlers and propagating across relations.
+    .continue = 0
+    ;;; Halt further handlers and propagation (handled/consumed, not vetoed).
+    .stop = 1
+    ;;; Halt further handlers and propagation and report the action as vetoed.
+    .veto = 2
+}
+
+;;; Handler execution priority (lower runs earlier; ties break by registration order).
+public Priority = I32
+
+;;; Earliest standard event handler priority (`-1000`).
+public priority_first : Priority = -1000
+;;; Early standard event handler priority (`-100`).
+public priority_early : Priority = -100
+;;; Default event handler priority (`0`).
+public priority_normal : Priority = 0
+;;; Late standard event handler priority (`100`).
+public priority_late : Priority = 100
+;;; Latest standard event handler priority (`1000`).
+public priority_last : Priority = 1000
+
+;;; Direction of graph traversal when firing a hierarchical event.
+public PropagationKind = enum [/attr/backing U8] {
+    ;;; Fire only on the target entity.
+    .self_only = 0
+    ;;; Walk incoming/reverse edges (`source --rel--> target` => `target -> sources`).
+    .cascade_down = 1
+    ;;; Walk outgoing/forward edges (`source --rel--> target` => `source -> targets`).
+    .bubble_up = 2
+    ;;; Walk both incoming and outgoing edges of the listed relations.
+    .both = 3
+}
+
+private RelBuf = /mem/BoundedArray RelationId 8
+
+;;; Propagation policy attached to every `World.fire` / `EventContext.fire` call.
+public Propagation = newtype struct {
+    ;;; Traversal direction along relationship edges.
+    .kind: PropagationKind = .self_only
+    ;;; Relationship identifiers traversed during propagation (up to 8).
+    .rels: RelBuf = RelBuf.empty
+    ;;; Whether the origin target entity itself receives the event.
+    .include_self: Bool = true
+    ;;; Maximum edge hop depth from the origin entity.
+    .max_depth: U32 = 64
+} with
+    ;;; Construct a propagation policy targeting only the origin entity.
+    selfOnly = fun () -> Self.
+        Self{}
+
+    ;;; Construct a downward cascade policy over one relationship.
+    cascadeDown1 = fun r0: Relation -> Self.
+        p = local Self{ .kind = .cascade_down }
+        p.rels.append r0.id catch unreachable
+        p
+
+    ;;; Construct a downward cascade policy over two relationships.
+    cascadeDown2 = fun r0: Relation, r1: Relation -> Self.
+        p = local Self{ .kind = .cascade_down }
+        p.rels.append r0.id catch unreachable
+        p.rels.append r1.id catch unreachable
+        p
+
+    ;;; Construct a downward cascade policy over up to 8 relationships.
+    cascadeDown = fun rels: ptr $R slice Relation -> Self with [/mem/Read R, /ctrl/Err].
+        /ctrl/assert 'InvalidArgument (rels.len <= 8). "Propagation supports at most 8 relations"
+        p = local Self{ .kind = .cascade_down }
+        i = local USize 0
+        while i < rels.len.
+            r = rels[i]
+            p.rels.append r.id catch unreachable
+            i <- i + 1
+        p
+
+    ;;; Construct an upward bubble policy over one relationship.
+    bubbleUp1 = fun r0: Relation -> Self.
+        p = local Self{ .kind = .bubble_up }
+        p.rels.append r0.id catch unreachable
+        p
+
+    ;;; Construct an upward bubble policy over two relationships.
+    bubbleUp2 = fun r0: Relation, r1: Relation -> Self.
+        p = local Self{ .kind = .bubble_up }
+        p.rels.append r0.id catch unreachable
+        p.rels.append r1.id catch unreachable
+        p
+
+    ;;; Construct an upward bubble policy over up to 8 relationships.
+    bubbleUp = fun rels: ptr $R slice Relation -> Self with [/mem/Read R, /ctrl/Err].
+        /ctrl/assert 'InvalidArgument (rels.len <= 8). "Propagation supports at most 8 relations"
+        p = local Self{ .kind = .bubble_up }
+        i = local USize 0
+        while i < rels.len.
+            r = rels[i]
+            p.rels.append r.id catch unreachable
+            i <- i + 1
+        p
+
+    ;;; Construct a bidirectional propagation policy over one relationship.
+    both1 = fun r0: Relation -> Self.
+        p = local Self{ .kind = .both }
+        p.rels.append r0.id catch unreachable
+        p
+
+    ;;; Return a copy of this policy that skips invoking handlers on the origin entity.
+    excludeSelf = fun self: Self -> Self.
+        Self{
+            .kind = self.kind
+            .rels = self.rels
+            .include_self = false
+            .max_depth = self.max_depth
+        }
+
+    ;;; Return a copy of this policy with an explicit hop depth limit.
+    withMaxDepth = fun self: Self, max_d: U32 -> Self.
+        Self{
+            .kind = self.kind
+            .rels = self.rels
+            .include_self = self.include_self
+            .max_depth = max_d
+        }

@@ -1,0 +1,7 @@
+;;; Layer 2 unified hot reload and `/refl` schema migration (`/kit/reload`).
+;;;
+;;; Placeholder facade reserved for Milestone 7 (`FieldSchema` migrator, in-process guest
+;;; reloader via `libtess`, and native `.so`/`.dll` reloader).
+
+;;; Version tag of the `/kit/reload` module contract.
+public module_version : U32 = 0

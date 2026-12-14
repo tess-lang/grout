@@ -1,0 +1,893 @@
+;;; Layer 2 `AssetServer` resource mounting `.tesspack` bundles and embedded/owned blobs,
+;;; resolving `res://` paths and typed `/asset/Handle T` references with priority shadowing,
+;;; and tracking generations and events for atomic hot reload.
+;;;
+;;; Strictly preserves Tess region soundness: compile-time embedded `'Constant` packs/blobs
+;;; remain in `'Constant`, while heap-owned reloadable packs/blobs live in `RM`, surfaced
+;;; uniformly through tagged `AssetBytes RM` and `AssetRef RM T` views.
+
+;;; Unique 32-bit identifier for a mounted pack or blob inside `AssetServer`.
+public MountId = newtype U32 with
+    ;;; Sentinel invalid mount identifier (`0`).
+    invalid = Self 0
+
+    ;;; Return the raw 32-bit integer value.
+    raw = fun self: Self -> U32.
+        U32 self
+
+    ;;; Return `true` when this mount identifier is non-zero.
+    isValid = fun self: Self -> Bool.
+        U32 self != 0
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Backing storage category of a mount slot inside `AssetServer`.
+public MountKind = enum [/attr/backing U8] {
+    ;;; Compile-time embedded `'Constant` `.tesspack` bundle.
+    .embedded_pack = 0
+    ;;; Heap-owned `RM` `.tesspack` bundle (reloadable at runtime).
+    .owned_pack = 1
+    ;;; Compile-time embedded `'Constant` single typed or raw blob.
+    .embedded_blob = 2
+    ;;; Heap-owned `RM` single raw blob (reloadable at runtime).
+    .owned_blob = 3
+}
+
+;;; Lifecycle event category emitted by `AssetServer` on mount, unmount, reload, or invalidation.
+public AssetEventKind = enum [/attr/backing U8] {
+    ;;; A new pack or blob mount was added.
+    .mounted = 0
+    ;;; An existing mount was removed.
+    .unmounted = 1
+    ;;; An existing mount was atomically replaced with fresh bytes.
+    .reloaded = 2
+    ;;; A specific asset or mount was explicitly invalidated.
+    .invalidated = 3
+}
+
+;;; Event record emitted by `AssetServer` for hot-reload observers.
+public AssetEvent = struct {
+    ;;; Event category.
+    .kind: AssetEventKind = .mounted
+    ;;; Affected mount identifier (`MountId.invalid` for path-only invalidations).
+    .mount_id: MountId = MountId.invalid
+    ;;; Affected asset identifier (`AssetId.invalid` for whole-pack events).
+    .asset_id: /asset/AssetId = /asset/AssetId.invalid
+    ;;; Generation counter after the event occurred.
+    .generation: U32 = 0
+}
+
+;;; Read-only summary of one mounted pack or blob slot.
+public MountInfo = struct {
+    ;;; Unique mount identifier.
+    .id: MountId = MountId.invalid
+    ;;; Storage backing kind.
+    .kind: MountKind = .embedded_pack
+    ;;; Resolution priority (higher shadows lower; ties break by later mount order).
+    .priority: I32 = 0
+    ;;; Monotonic reload generation of this mount.
+    .generation: U32 = 1
+    ;;; Number of entries exposed by this mount.
+    .entry_count: U32 = 0
+    ;;; Total byte length of this mount's backing buffer.
+    .byte_len: U32 = 0
+    ;;; Whether this mount is currently active.
+    .active: Bool = false
+}
+
+;;; Zero-copy byte slice view over either an embedded `'Constant` asset or an `RM`-owned asset.
+public AssetBytes = fun RM: Region -> Type.
+    newtype union [/attr/tagged] {
+        ;;; Immutable compile-time embedded bytes in `'Constant`.
+        .embedded: ptr 'Constant slice U8
+        ;;; Heap-owned reloadable bytes in `RM`.
+        .owned: ptr RM slice U8
+    } with
+        ;;; Return the byte length of this view.
+        len = fun self: Self -> USize.
+            match self.
+                .embedded s => s.len
+                .owned s => s.len
+
+        ;;; Return `true` when this byte view is empty.
+        isEmpty = fun self: Self -> Bool.
+            self.len () == 0
+
+        ;;; Return `true` when the bytes equal `other`.
+        eql = fun self: Self, other: ptr $Ro slice U8 -> Bool with [/mem/Read RM, /mem/Read Ro].
+            match self.
+                .embedded s => /mem/eql s other
+                .owned s => /mem/eql s other
+
+        ;;; Return `true` when the bytes contain substring `needle`.
+        contains = fun self: Self, needle: ptr $Rn slice U8 -> Bool with [
+            /mem/Read RM
+            /mem/Read Rn
+        ].
+            match self.
+                .embedded s => /str/contains s needle
+                .owned s => /str/contains s needle
+
+        ;;; Copy the asset bytes into `dst`, returning the number of bytes copied.
+        copyTo = fun self: Self, dst: ptr $Rd slice U8 -> USize with [
+            /mem/Read RM
+            /mem/Write Rd
+            /ctrl/Err
+        ].
+            n = self.len ()
+            /ctrl/assert 'BufferTooSmall (dst.len >= n). "destination buffer smaller than asset byte length"
+            when n == 0. return 0
+            match self.
+                .embedded s => /mem/move dst[0 ..< n] s
+                .owned s => /mem/move dst[0 ..< n] s
+            n
+
+;;; Zero-copy typed asset reference pointing into either `'Constant` or `RM`.
+public AssetRef = fun RM: Region, T: Type -> Type.
+    newtype union [/attr/tagged] {
+        ;;; Immutable compile-time embedded asset pointer in `'Constant`.
+        .embedded: ptr 'Constant T
+        ;;; Heap-owned reloadable asset pointer in `RM`.
+        .owned: ptr RM T
+    } with
+        ;;; Return a by-value copy of `T` from whichever region backs this asset.
+        read = fun self: Self -> T with [/mem/Read RM].
+            match self.
+                .embedded p => p.*
+                .owned p => p.*
+
+        ;;; Return `true` when this reference points into compile-time `'Constant` storage.
+        isEmbedded = fun self: Self -> Bool.
+            match self.
+                .embedded _ => true
+                .owned _ => false
+
+        ;;; Extract the `'Constant` pointer when embedded, or `null` when heap-owned.
+        asEmbedded = fun self: Self -> opt ptr 'Constant T.
+            match self.
+                .embedded p => p
+                .owned _ => null
+
+        ;;; Extract the `RM` pointer when heap-owned, or `null` when embedded.
+        asOwned = fun self: Self -> opt ptr RM T.
+            match self.
+                .embedded _ => null
+                .owned p => p
+
+private AlignedBlock16 = struct [/attr/align 16] {
+    .bytes: array 16 U8 = [U8 0] ** 16
+}
+
+private allocAlignedCopy = fun
+    RM: Region
+    src: ptr $Rs slice U8
+-> ptr RM slice AlignedBlock16 with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+    n_blocks : USize = if src.len == 0. 1 else (src.len + 15) / 16
+    blocks = /mem/alloc RM AlignedBlock16 n_blocks
+    when src.len > 0.
+        dst_raw = /unsafe/eraseAction do
+            b : ptr RM buffer U8 = /refl/bitCast blocks.ptr
+            b[0 ..< src.len]
+        /mem/move dst_raw src
+    blocks
+
+private blocksAsByteSlice = fun
+    blocks: ptr $RM slice AlignedBlock16
+    byte_len: USize
+-> ptr RM slice U8.
+    when byte_len == 0. return /mem/emptySlice RM U8
+    /unsafe/eraseAction do
+        b : ptr RM buffer U8 = /refl/bitCast blocks.ptr
+        b[0 ..< byte_len]
+
+private MountSlot = fun RM: Region -> Type.
+    OwnedStr = /mem/ArrayList RM U8
+    struct {
+        .id: MountId = MountId.invalid
+        .name: OwnedStr = OwnedStr.empty
+        .kind: MountKind = .embedded_pack
+        .priority: I32 = 0
+        .order: U64 = 0
+        .generation: U32 = 1
+        .active: Bool = false
+        .owned_blocks: ptr RM slice AlignedBlock16 = /mem/emptySlice RM AlignedBlock16
+        .byte_len: USize = 0
+        .embedded_pack: opt (/asset/PackView 'Constant) = null
+        .owned_pack: opt (/asset/PackView RM) = null
+        .embedded_blob: ptr 'Constant slice U8 = /mem/emptySlice 'Constant U8
+        .embedded_typed_ptr: opt ptr 'Constant Opaque = null
+        .owned_blob: ptr RM slice U8 = /mem/emptySlice RM U8
+        .blob_path: OwnedStr = OwnedStr.empty
+        .blob_id: /asset/AssetId = /asset/AssetId.invalid
+        .blob_is_typed: Bool = false
+        .blob_layout_hash: U64 = 0
+        .blob_root_size: U32 = 0
+        .blob_align: U32 = 1
+    }
+
+;;; Layer 2 `AssetServer` resource mounting `.tesspack` bundles and blobs in `RM`.
+public AssetServer = fun RM: Region -> Type.
+    Slot = MountSlot RM
+    SlotList = /mem/ArrayList RM Slot
+    GenMap = /mem/HashMap RM /asset/AssetId U32
+    EventList = /mem/ArrayList RM AssetEvent
+    MountIdMap = /mem/HashMap RM MountId USize
+
+    newtype struct {
+        .mounts: SlotList = SlotList.empty
+        .by_id: MountIdMap = MountIdMap.empty
+        .next_mount_id: U32 = 1
+        .next_order: U64 = 1
+        .reload_epoch: U64 = 0
+        .asset_gens: GenMap = GenMap.empty
+        .events: EventList = EventList.empty
+    } with
+        ;;; Initialize an empty `AssetServer`.
+        init = fun () -> Self.
+            Self{}
+
+        ;;; Release all owned mount buffers, generation maps, and event queues.
+        deinit = fun self: ptr $R Self -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            n = self.mounts.len ()
+            i = local USize 0
+            while i < n.
+                sp = self.mounts.getPtr i catch unreachable
+                when sp.owned_blocks.len > 0.
+                    /mem/free sp.owned_blocks
+                    sp.owned_blocks <- /mem/emptySlice RM AlignedBlock16
+                sp.name.deinit ()
+                sp.blob_path.deinit ()
+                i <- i + 1
+            self.mounts.deinit ()
+            self.by_id.deinit ()
+            self.asset_gens.deinit ()
+            self.events.deinit ()
+
+        private bumpAssetGen = fun self: ptr $R Self, id: /asset/AssetId -> U32
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                cur = self.asset_gens.get id orelse U32 0
+                next = cur + 1
+                self.asset_gens.put id next
+                next
+
+        private bumpEmbeddedPackGens = fun self: ptr $R Self, pv: /asset/PackView 'Constant -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                n = pv.entryCount ()
+                i = local USize 0
+                while i < n.
+                    ent = pv.entryAt i
+                    _ = self.bumpAssetGen ent.path_hash
+                    i <- i + 1
+
+        private bumpOwnedPackGens = fun self: ptr $R Self, pv: /asset/PackView RM -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                n = pv.entryCount ()
+                i = local USize 0
+                while i < n.
+                    ent = pv.entryAt i
+                    _ = self.bumpAssetGen ent.path_hash
+                    i <- i + 1
+
+        private pushEvent = fun
+            self: ptr $R Self
+            kind: AssetEventKind
+            mount_id: MountId
+            asset_id: /asset/AssetId
+            gen: U32
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            self.events.append AssetEvent{
+                .kind = kind
+                .mount_id = mount_id
+                .asset_id = asset_id
+                .generation = gen
+            }
+
+        private allocMountId = fun self: ptr $R Self -> MountId with [/mem/ReadWrite R].
+            mid = MountId self.next_mount_id
+            self.next_mount_id <- self.next_mount_id + 1
+            mid
+
+        private nextMountOrder = fun self: ptr $R Self -> U64 with [/mem/ReadWrite R].
+            ord = self.next_order
+            self.next_order <- self.next_order + 1
+            ord
+
+        ;;; Mount a pre-opened `'Constant` `/asset/PackView` (e.g., from `/comptime/embedAsset`).
+        mountEmbeddedPack = fun
+            self: ptr $R Self
+            name: ptr $Rn slice U8
+            pv: /asset/PackView 'Constant
+            priority: I32
+        -> MountId with [
+            /mem/ReadWrite R
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            mid = self.allocMountId ()
+            nm = local (/mem/ArrayList RM U8).empty
+            unwind defer nm.deinit ()
+            nm.appendSlice name
+            slot_idx = self.mounts.len ()
+            self.mounts.append Slot{
+                .id = mid
+                .name = nm
+                .kind = .embedded_pack
+                .priority = priority
+                .order = self.nextMountOrder ()
+                .generation = 1
+                .active = true
+                .byte_len = (pv.rawBytes ()).len
+                .embedded_pack = pv
+            }
+            self.by_id.put mid slot_idx
+            self.bumpEmbeddedPackGens pv
+            self.reload_epoch <- self.reload_epoch + 1
+            self.pushEvent .mounted mid /asset/AssetId.invalid 1
+            mid
+
+        ;;; Validate and mount raw `'Constant` `.tesspack` bytes with zero copies.
+        mountEmbeddedPackBytes = fun
+            self: ptr $R Self
+            name: ptr $Rn slice U8
+            bytes: ptr 'Constant slice U8
+            priority: I32
+        -> MountId with [
+            /mem/ReadWrite R
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            pv = (/asset/PackView 'Constant).open bytes
+            self.mountEmbeddedPack name pv priority
+
+        ;;; Copy `.tesspack` bytes into a 16-byte-aligned `RM` buffer, validate, and mount.
+        mountPackBytes = fun
+            self: ptr $R Self
+            name: ptr $Rn slice U8
+            bytes: ptr $Rb slice U8
+            priority: I32
+        -> MountId with [
+            /mem/ReadWrite R
+            /mem/Read Rn
+            /mem/Read Rb
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            blocks = allocAlignedCopy RM bytes
+            unwind defer /mem/free blocks
+            view = blocksAsByteSlice blocks bytes.len
+            pv = (/asset/PackView RM).open view
+            mid = self.allocMountId ()
+            nm = local (/mem/ArrayList RM U8).empty
+            unwind defer nm.deinit ()
+            nm.appendSlice name
+            slot_idx = self.mounts.len ()
+            self.mounts.append Slot{
+                .id = mid
+                .name = nm
+                .kind = .owned_pack
+                .priority = priority
+                .order = self.nextMountOrder ()
+                .generation = 1
+                .active = true
+                .owned_blocks = blocks
+                .byte_len = bytes.len
+                .owned_pack = pv
+            }
+            self.by_id.put mid slot_idx
+            self.bumpOwnedPackGens pv
+            self.reload_epoch <- self.reload_epoch + 1
+            self.pushEvent .mounted mid /asset/AssetId.invalid 1
+            mid
+
+        ;;; Mount a single compile-time embedded typed asset (`ptr 'Constant T`) under `path`.
+        mountEmbeddedTyped = fun
+            self: ptr $R Self
+            erase T: Type
+            path: ptr $Rp slice U8
+            asset_ptr: ptr 'Constant T
+            priority: I32
+        -> MountId with [
+            /mem/ReadWrite R
+            /mem/Read Rp
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            norm = /asset/normalizePath path
+            aid = /asset/AssetId.fromPath norm
+            /ctrl/assert 'InvalidArgument (aid.isValid ()). "asset virtual path must be non-empty"
+            mid = self.allocMountId ()
+            nm = local (/mem/ArrayList RM U8).empty
+            unwind defer nm.deinit ()
+            nm.appendSlice norm
+            bp = local (/mem/ArrayList RM U8).empty
+            unwind defer bp.deinit ()
+            bp.appendSlice norm
+            sz = /refl/sizeOf T
+            raw_bytes : ptr 'Constant slice U8 = if sz == 0.
+                /mem/emptySlice 'Constant U8
+            else
+                /unsafe/eraseAction do
+                    b : ptr 'Constant buffer U8 = /refl/bitCast asset_ptr
+                    b[0 ..< sz]
+            slot_idx = self.mounts.len ()
+            self.mounts.append Slot{
+                .id = mid
+                .name = nm
+                .kind = .embedded_blob
+                .priority = priority
+                .order = self.nextMountOrder ()
+                .generation = 1
+                .active = true
+                .byte_len = sz
+                .embedded_blob = raw_bytes
+                .embedded_typed_ptr = /unsafe/eraseAction (/refl/bitCast (ptr 'Constant Opaque) asset_ptr)
+                .blob_path = bp
+                .blob_id = aid
+                .blob_is_typed = true
+                .blob_layout_hash = /refl/layoutHash T
+                .blob_root_size = /instr/castWrap U32 sz
+                .blob_align = /instr/castWrap U32 (USize (/refl/alignOf T))
+            }
+            self.by_id.put mid slot_idx
+            gen = self.bumpAssetGen aid
+            self.reload_epoch <- self.reload_epoch + 1
+            self.pushEvent .mounted mid aid gen
+            mid
+
+        ;;; Mount raw `'Constant` bytes under a virtual `res://` path with zero copies.
+        mountEmbeddedRaw = fun
+            self: ptr $R Self
+            path: ptr $Rp slice U8
+            bytes: ptr 'Constant slice U8
+            priority: I32
+        -> MountId with [
+            /mem/ReadWrite R
+            /mem/Read Rp
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            norm = /asset/normalizePath path
+            aid = /asset/AssetId.fromPath norm
+            /ctrl/assert 'InvalidArgument (aid.isValid ()). "asset virtual path must be non-empty"
+            mid = self.allocMountId ()
+            nm = local (/mem/ArrayList RM U8).empty
+            unwind defer nm.deinit ()
+            nm.appendSlice norm
+            bp = local (/mem/ArrayList RM U8).empty
+            unwind defer bp.deinit ()
+            bp.appendSlice norm
+            slot_idx = self.mounts.len ()
+            self.mounts.append Slot{
+                .id = mid
+                .name = nm
+                .kind = .embedded_blob
+                .priority = priority
+                .order = self.nextMountOrder ()
+                .generation = 1
+                .active = true
+                .byte_len = bytes.len
+                .embedded_blob = bytes
+                .blob_path = bp
+                .blob_id = aid
+                .blob_is_typed = false
+            }
+            self.by_id.put mid slot_idx
+            gen = self.bumpAssetGen aid
+            self.reload_epoch <- self.reload_epoch + 1
+            self.pushEvent .mounted mid aid gen
+            mid
+
+        ;;; Copy raw bytes into an `RM`-owned buffer and mount under a virtual `res://` path.
+        mountOwnedRaw = fun
+            self: ptr $R Self
+            path: ptr $Rp slice U8
+            bytes: ptr $Rb slice U8
+            priority: I32
+        -> MountId with [
+            /mem/ReadWrite R
+            /mem/Read Rp
+            /mem/Read Rb
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            norm = /asset/normalizePath path
+            aid = /asset/AssetId.fromPath norm
+            /ctrl/assert 'InvalidArgument (aid.isValid ()). "asset virtual path must be non-empty"
+            blocks = allocAlignedCopy RM bytes
+            unwind defer /mem/free blocks
+            view = blocksAsByteSlice blocks bytes.len
+            mid = self.allocMountId ()
+            nm = local (/mem/ArrayList RM U8).empty
+            unwind defer nm.deinit ()
+            nm.appendSlice norm
+            bp = local (/mem/ArrayList RM U8).empty
+            unwind defer bp.deinit ()
+            bp.appendSlice norm
+            slot_idx = self.mounts.len ()
+            self.mounts.append Slot{
+                .id = mid
+                .name = nm
+                .kind = .owned_blob
+                .priority = priority
+                .order = self.nextMountOrder ()
+                .generation = 1
+                .active = true
+                .owned_blocks = blocks
+                .byte_len = bytes.len
+                .owned_blob = view
+                .blob_path = bp
+                .blob_id = aid
+                .blob_is_typed = false
+            }
+            self.by_id.put mid slot_idx
+            gen = self.bumpAssetGen aid
+            self.reload_epoch <- self.reload_epoch + 1
+            self.pushEvent .mounted mid aid gen
+            mid
+
+        ;;; Unmount an active pack or blob, releasing owned buffers and bumping affected asset generations.
+        unmount = fun self: ptr $R Self, mount_id: MountId -> Bool
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                slot_idx = self.by_id.get mount_id orelse return false
+                sp = self.mounts.getPtr slot_idx catch unreachable
+                unless sp.active. return false
+
+                if sp.embedded_pack is val epv.
+                    self.bumpEmbeddedPackGens epv
+                else if sp.owned_pack is val opv.
+                    self.bumpOwnedPackGens opv
+                else when sp.blob_id.isValid ().
+                    _ = self.bumpAssetGen sp.blob_id
+
+                sp.active <- false
+                sp.embedded_pack <- null
+                sp.owned_pack <- null
+                sp.embedded_blob <- /mem/emptySlice 'Constant U8
+                sp.embedded_typed_ptr <- null
+                sp.owned_blob <- /mem/emptySlice RM U8
+                when sp.owned_blocks.len > 0.
+                    /mem/free sp.owned_blocks
+                    sp.owned_blocks <- /mem/emptySlice RM AlignedBlock16
+                sp.byte_len <- 0
+                sp.generation <- sp.generation + 1
+                self.reload_epoch <- self.reload_epoch + 1
+                self.pushEvent .unmounted mount_id sp.blob_id sp.generation
+                true
+
+        ;;; Atomically validate and replace an owned `.tesspack` mount; leaves the prior pack intact on error.
+        reloadPackBytes = fun
+            self: ptr $R Self
+            mount_id: MountId
+            new_bytes: ptr $Rb slice U8
+        -> U32 with [
+            /mem/ReadWrite R
+            /mem/Read Rb
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            slot_idx = self.by_id.get mount_id orelse /ctrl/fail 'MountNotFound "unknown MountId for reloadPackBytes"
+            sp = self.mounts.getPtr slot_idx catch unreachable
+            /ctrl/assert 'InvalidState sp.active. "cannot reload an unmounted pack"
+            /ctrl/assert 'InvalidState (sp.kind == .owned_pack). "reloadPackBytes requires an owned pack mount"
+
+            new_blocks = allocAlignedCopy RM new_bytes
+            unwind defer /mem/free new_blocks
+            new_view = blocksAsByteSlice new_blocks new_bytes.len
+            new_pv = (/asset/PackView RM).open new_view
+
+            when sp.owned_pack is val old_pv.
+                self.bumpOwnedPackGens old_pv
+            self.bumpOwnedPackGens new_pv
+
+            old_blocks = sp.owned_blocks
+            sp.owned_blocks <- new_blocks
+            sp.byte_len <- new_bytes.len
+            sp.owned_pack <- new_pv
+            sp.generation <- sp.generation + 1
+            new_gen = sp.generation
+            when old_blocks.len > 0.
+                /mem/free old_blocks
+
+            self.reload_epoch <- self.reload_epoch + 1
+            self.pushEvent .reloaded mount_id /asset/AssetId.invalid new_gen
+            new_gen
+
+        ;;; Atomically replace an owned raw blob mount with `new_bytes`.
+        reloadOwnedRaw = fun
+            self: ptr $R Self
+            mount_id: MountId
+            new_bytes: ptr $Rb slice U8
+        -> U32 with [
+            /mem/ReadWrite R
+            /mem/Read Rb
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            slot_idx = self.by_id.get mount_id orelse /ctrl/fail 'MountNotFound "unknown MountId for reloadOwnedRaw"
+            sp = self.mounts.getPtr slot_idx catch unreachable
+            /ctrl/assert 'InvalidState sp.active. "cannot reload an unmounted blob"
+            /ctrl/assert 'InvalidState (sp.kind == .owned_blob). "reloadOwnedRaw requires an owned blob mount"
+
+            new_blocks = allocAlignedCopy RM new_bytes
+            old_blocks = sp.owned_blocks
+            sp.owned_blocks <- new_blocks
+            sp.byte_len <- new_bytes.len
+            sp.owned_blob <- blocksAsByteSlice new_blocks new_bytes.len
+            sp.generation <- sp.generation + 1
+            new_gen = sp.generation
+            aid = sp.blob_id
+            when old_blocks.len > 0.
+                /mem/free old_blocks
+
+            _ = self.bumpAssetGen aid
+            self.reload_epoch <- self.reload_epoch + 1
+            self.pushEvent .reloaded mount_id aid new_gen
+            new_gen
+
+        ;;; Explicitly invalidate an asset by `AssetId`, bumping its generation and emitting `.invalidated`.
+        invalidateId = fun self: ptr $R Self, id: /asset/AssetId -> U32
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                gen = self.bumpAssetGen id
+                self.reload_epoch <- self.reload_epoch + 1
+                self.pushEvent .invalidated MountId.invalid id gen
+                gen
+
+        ;;; Explicitly invalidate an asset by virtual path (with or without `"res://"` prefix).
+        invalidatePath = fun self: ptr $R Self, path: ptr $Rp slice U8 -> U32
+            with [/mem/ReadWrite R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.invalidateId (/asset/AssetId.fromPath path)
+
+        ;;; Explicitly invalidate all assets exposed by `mount_id`.
+        invalidateMount = fun self: ptr $R Self, mount_id: MountId -> U32
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                slot_idx = self.by_id.get mount_id orelse /ctrl/fail 'MountNotFound "unknown MountId for invalidateMount"
+                sp = self.mounts.getPtr slot_idx catch unreachable
+                /ctrl/assert 'InvalidState sp.active. "cannot invalidate an unmounted mount"
+                if sp.embedded_pack is val epv.
+                    self.bumpEmbeddedPackGens epv
+                else if sp.owned_pack is val opv.
+                    self.bumpOwnedPackGens opv
+                else when sp.blob_id.isValid ().
+                    _ = self.bumpAssetGen sp.blob_id
+                sp.generation <- sp.generation + 1
+                new_gen = sp.generation
+                self.reload_epoch <- self.reload_epoch + 1
+                self.pushEvent .invalidated mount_id sp.blob_id new_gen
+                new_gen
+
+        ;;; Return the current generation counter for `id` (`0` if never mounted or invalidated).
+        assetGeneration = fun self: ptr $R Self, id: /asset/AssetId -> U32 with [
+            /mem/Read R
+            /mem/Read RM
+        ].
+            self.asset_gens.get id orelse U32 0
+
+        ;;; Return the current generation counter for virtual `path`.
+        pathGeneration = fun self: ptr $R Self, path: ptr $Rp slice U8 -> U32
+            with [/mem/Read R, /mem/Read Rp, /mem/Read RM].
+                self.assetGeneration (/asset/AssetId.fromPath path)
+
+        ;;; Return the global monotonic hot-reload epoch counter.
+        reloadEpoch = fun self: ptr $R Self -> U64 with [/mem/Read R].
+            self.reload_epoch
+
+        ;;; Return the number of active mounts.
+        activeMountCount = fun self: ptr $R Self -> U32 with [/mem/Read R, /mem/Read RM].
+            cnt = local U32 0
+            n = self.mounts.len ()
+            i = local USize 0
+            while i < n.
+                when (self.mounts.get i catch unreachable).active.
+                    cnt <- cnt + 1
+                i <- i + 1
+            cnt
+
+        ;;; Return total entry count across all active mounts.
+        totalEntryCount = fun self: ptr $R Self -> U32 with [/mem/Read R, /mem/Read RM].
+            cnt = local U32 0
+            n = self.mounts.len ()
+            i = local USize 0
+            while i < n.
+                sp = self.mounts.get i catch unreachable
+                when sp.active.
+                    if sp.embedded_pack is val epv.
+                        cnt <- cnt + /instr/castWrap U32 (epv.entryCount ())
+                    else if sp.owned_pack is val opv.
+                        cnt <- cnt + /instr/castWrap U32 (opv.entryCount ())
+                    else
+                        cnt <- cnt + 1
+                i <- i + 1
+            cnt
+
+        ;;; Return metadata summary for `mount_id`, or `null` if unknown.
+        mountInfo = fun self: ptr $R Self, mount_id: MountId -> opt MountInfo
+            with [/mem/Read R, /mem/Read RM].
+                slot_idx = self.by_id.get mount_id orelse return null
+                sp = self.mounts.get slot_idx catch unreachable
+                ec : U32 = if not sp.active. 0
+                    else if sp.embedded_pack is val epv. /instr/castWrap U32 (epv.entryCount ())
+                    else if sp.owned_pack is val opv. /instr/castWrap U32 (opv.entryCount ())
+                    else 1
+                MountInfo{
+                    .id = sp.id
+                    .kind = sp.kind
+                    .priority = sp.priority
+                    .generation = sp.generation
+                    .entry_count = ec
+                    .byte_len = /instr/castWrap U32 sp.byte_len
+                    .active = sp.active
+                }
+
+        ;;; Borrow queued hot-reload events.
+        eventsSlice = fun self: ptr $R Self -> ptr RM slice AssetEvent with [/mem/Read R].
+            self.events.slice ()
+
+        ;;; Clear queued hot-reload events after consuming them.
+        clearEvents = fun self: ptr $R Self -> () with [/mem/ReadWrite R].
+            self.events.clear ()
+
+        private slotBeats = fun cand: ptr RM Slot, best: ptr RM Slot -> Bool with [/mem/Read RM].
+            if cand.priority != best.priority. cand.priority > best.priority
+            else cand.order > best.order
+
+        private findBestSlotByPath = fun self: ptr $R Self, path: ptr $Rp slice U8 -> opt USize
+            with [/mem/Read R, /mem/Read Rp, /mem/Read RM].
+                target_id = /asset/AssetId.fromPath path
+                best = local (opt USize) null
+                n = self.mounts.len ()
+                i = local USize 0
+                while i < n.
+                    sp = self.mounts.getPtr i catch unreachable
+                    when sp.active.
+                        matched = if sp.embedded_pack is val epv. epv.has path
+                            else if sp.owned_pack is val opv. opv.has path
+                            else sp.blob_id == target_id
+                        when matched.
+                            match best.
+                                null => best <- i
+                                val bi => do
+                                    bp = self.mounts.getPtr bi catch unreachable
+                                    when slotBeats sp bp.
+                                        best <- i
+                    i <- i + 1
+                best
+
+        private findBestSlotById = fun self: ptr $R Self, id: /asset/AssetId -> opt USize
+            with [/mem/Read R, /mem/Read RM].
+                unless id.isValid (). return null
+                best = local (opt USize) null
+                n = self.mounts.len ()
+                i = local USize 0
+                while i < n.
+                    sp = self.mounts.getPtr i catch unreachable
+                    when sp.active.
+                        matched = if sp.embedded_pack is val epv. epv.findById id != null
+                            else if sp.owned_pack is val opv. opv.findById id != null
+                            else sp.blob_id == id
+                        when matched.
+                            match best.
+                                null => best <- i
+                                val bi => do
+                                    bp = self.mounts.getPtr bi catch unreachable
+                                    when slotBeats sp bp.
+                                        best <- i
+                    i <- i + 1
+                best
+
+        ;;; Return `true` when any active mount provides `path`.
+        contains = fun self: ptr $R Self, path: ptr $Rp slice U8 -> Bool
+            with [/mem/Read R, /mem/Read Rp, /mem/Read RM].
+                self.findBestSlotByPath path != null
+
+        ;;; Return `true` when any active mount provides `id`.
+        containsId = fun self: ptr $R Self, id: /asset/AssetId -> Bool
+            with [/mem/Read R, /mem/Read RM].
+                self.findBestSlotById id != null
+
+        ;;; Resolve raw asset bytes for virtual `path` (accepting optional `"res://"` prefix).
+        getBytes = fun self: ptr $R Self, path: ptr $Rp slice U8 -> AssetBytes RM
+            with [/mem/Read R, /mem/Read Rp, /mem/Read RM, /ctrl/Err].
+                idx = self.findBestSlotByPath path orelse /ctrl/fail 'AssetNotFound "asset path not found in AssetServer"
+                sp = self.mounts.getPtr idx catch unreachable
+                if sp.embedded_pack is val epv.
+                    (AssetBytes RM){ .embedded = epv.getBytes path }
+                else if sp.owned_pack is val opv.
+                    (AssetBytes RM){ .owned = opv.getBytes path }
+                else if sp.kind == .embedded_blob.
+                    (AssetBytes RM){ .embedded = sp.embedded_blob }
+                else
+                    (AssetBytes RM){ .owned = sp.owned_blob }
+
+        ;;; Resolve raw asset bytes for `id`.
+        getBytesById = fun self: ptr $R Self, id: /asset/AssetId -> AssetBytes RM
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                idx = self.findBestSlotById id orelse /ctrl/fail 'AssetNotFound "asset id not found in AssetServer"
+                sp = self.mounts.getPtr idx catch unreachable
+                if sp.embedded_pack is val epv.
+                    ent = epv.findById id orelse /ctrl/fail 'AssetNotFound "asset id not found in mounted pack"
+                    raw = epv.rawBytes ()
+                    lo = USize ent.data_offset
+                    hi = lo + USize ent.data_size
+                    (AssetBytes RM){ .embedded = raw[lo ..< hi] }
+                else if sp.owned_pack is val opv.
+                    ent = opv.findById id orelse /ctrl/fail 'AssetNotFound "asset id not found in mounted pack"
+                    raw = opv.rawBytes ()
+                    lo = USize ent.data_offset
+                    hi = lo + USize ent.data_size
+                    (AssetBytes RM){ .owned = raw[lo ..< hi] }
+                else if sp.kind == .embedded_blob.
+                    (AssetBytes RM){ .embedded = sp.embedded_blob }
+                else
+                    (AssetBytes RM){ .owned = sp.owned_blob }
+
+        private castEmbeddedBlobTyped = fun sp: ptr RM Slot, erase T: Type -> ptr 'Constant T
+            with [/mem/Read RM, /ctrl/Err].
+                unless sp.blob_is_typed.
+                    /ctrl/fail 'AssetNotTyped "mounted blob is raw bytes, not a typed asset"
+                expected_hash = /refl/layoutHash T
+                when sp.blob_layout_hash != expected_hash.
+                    /ctrl/fail 'LayoutHashMismatch "mounted blob layout_hash does not match requested type"
+                expected_size = /refl/sizeOf T
+                expected_align = USize (/refl/alignOf T)
+                when USize sp.blob_root_size != expected_size or USize sp.blob_align < expected_align.
+                    /ctrl/fail 'LayoutSizeMismatch "mounted blob size or alignment does not match requested type"
+                raw_p = sp.embedded_typed_ptr orelse /ctrl/fail 'AssetNotTyped "mounted blob has no typed pointer"
+                /unsafe/eraseAction (/refl/bitCast (ptr 'Constant T) raw_p)
+
+        ;;; Resolve a zero-copy typed `AssetRef RM T` for virtual `path` (accepts `"res://"`).
+        getTyped = fun self: ptr $R Self, erase T: Type, path: ptr $Rp slice U8 -> AssetRef RM T
+            with [/mem/Read R, /mem/Read Rp, /mem/Read RM, /ctrl/Err].
+                idx = self.findBestSlotByPath path orelse /ctrl/fail 'AssetNotFound "asset path not found in AssetServer"
+                sp = self.mounts.getPtr idx catch unreachable
+                if sp.embedded_pack is val epv.
+                    (AssetRef RM T){ .embedded = epv.getTyped T path }
+                else if sp.owned_pack is val opv.
+                    (AssetRef RM T){ .owned = opv.getTyped T path }
+                else if sp.kind == .embedded_blob.
+                    (AssetRef RM T){ .embedded = castEmbeddedBlobTyped sp T }
+                else
+                    /ctrl/fail 'AssetNotTyped "owned raw blob cannot be resolved as a typed asset"
+
+        ;;; Resolve a zero-copy typed `AssetRef RM T` for `id`.
+        getTypedById = fun self: ptr $R Self, erase T: Type, id: /asset/AssetId -> AssetRef RM T
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                idx = self.findBestSlotById id orelse /ctrl/fail 'AssetNotFound "asset id not found in AssetServer"
+                sp = self.mounts.getPtr idx catch unreachable
+                if sp.embedded_pack is val epv.
+                    (AssetRef RM T){ .embedded = epv.getTypedById T id }
+                else if sp.owned_pack is val opv.
+                    (AssetRef RM T){ .owned = opv.getTypedById T id }
+                else if sp.kind == .embedded_blob.
+                    (AssetRef RM T){ .embedded = castEmbeddedBlobTyped sp T }
+                else
+                    /ctrl/fail 'AssetNotTyped "owned raw blob cannot be resolved as a typed asset"
+
+        ;;; Resolve a typed `/asset/Handle T` into a zero-copy `AssetRef RM T`.
+        getTypedByHandle = fun self: ptr $R Self, erase T: Type, h: /asset/Handle T -> AssetRef RM T
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                self.getTypedById T (h.assetId ())
+
+;;; Canonical host `AssetServer` living in `'C`.
+public DefaultAssetServer = AssetServer 'C

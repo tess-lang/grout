@@ -1,0 +1,227 @@
+;;; Freestanding unit tests for Host `MetaWorld` and the unified `KitEcs` (`effect [/attr/abi "kit.ecs"]`) SDK.
+;;;
+;;; Verifies Meta-World components and relational queries, native `runWithWorld` discharge of
+;;; `KitEcs`, and compiles a `public` Wasm32 boundary export declaring `with [KitEcs]`.
+
+ecs = ~/ecs
+
+private Transform = struct {
+    .x: F32 = 0.0
+    .y: F32 = 0.0
+}
+
+private ScoreResource = struct {
+    .points: U32 = 0
+}
+
+private test_heap = shared (array 262144 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'Ecs
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'Ecs, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 262144]
+    fl.run body
+
+;;; Portable gameplay tick written purely against `effect [/attr/abi "kit.ecs"]`.
+;;; Discharged natively via `ecs/runWithWorld` here; see `fixtures/ecs_guest_probe.tess` for Wasm32 export lowering.
+private guestTick = fun delta_x: F32 -> U32 with [ecs/KitEcs, /ctrl/Err].
+    c_tr = ecs/sdkRegisterComponent Transform "demo.Transform"
+    r_sc = ecs/sdkRegisterResource ScoreResource "demo.Score"
+    rel_parent = ecs/sdkRegisterRelation "ParentOf" .exclusive
+
+    e0 = ecs/KitEcs.spawn ()
+    e1 = ecs/KitEcs.spawn ()
+    ecs/sdkAdd e0 c_tr Transform{ .x = 1.0, .y = 2.0 }
+    ecs/sdkAdd e1 c_tr Transform{ .x = 10.0, .y = 20.0 }
+    ecs/KitEcs.link e1 rel_parent e0
+    ecs/KitEcs.flush ()
+
+    when ecs/sdkRead e0 c_tr is val cur.
+        _ = ecs/sdkWrite e0 c_tr Transform{ .x = cur.x + delta_x, .y = cur.y }
+
+    prev_pts = match ecs/sdkReadResource r_sc.
+        val s => s.points
+        null => U32 0
+    ecs/sdkInsertResource r_sc ScoreResource{ .points = prev_pts + 5 }
+
+    ;; Count matching chunks through the cursor query API.
+    qh = ecs/KitEcs.queryBegin ecs/QuerySpec{ .n_comps = 1, .c0 = c_tr.id }
+    defer ecs/KitEcs.queryEnd qh
+    total_rows = local U32 0
+    loop do
+        chunk = ecs/KitEcs.queryNext qh orelse break
+        total_rows <- total_rows + chunk.count
+    total_rows
+
+test meta_world_components_and_relational_queries = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /ctrl/Err
+].
+    withHeap. fun ().
+        mw = local (ecs/MetaWorld 'Shared).init ()
+        defer (mw.deinit () catch ())
+
+        wp = mw.worldPtr ()
+        /testing/expect. wp.worldId () == ecs/WorldId.meta_world
+
+        ;; Spawn core mod and dependent gameplay mod with permission policies.
+        ext_core = mw.spawnExtension
+            ecs/ExtensionMeta{
+                .id_hash = /hash/fnv1aBytes "core.base"
+                .name = ecs/ShortName.fromSlice "core.base"
+                .version_major = 1
+                .version_minor = 0
+                .version_patch = 0
+                .kind = .native
+                .state = .ready
+                .dep_rank = 0
+                .owner_id = 1
+            }
+            ecs/PermissionPolicy{
+                .owner_id = 1
+                .default_policy = .allow
+                .allow_fs_read = true
+                .allow_ecs_write = true
+                .allow_gpu = true
+            }
+
+        ext_mod = mw.spawnExtension
+            ecs/ExtensionMeta{
+                .id_hash = /hash/fnv1aBytes "mod.combat"
+                .name = ecs/ShortName.fromSlice "mod.combat"
+                .version_major = 0
+                .version_minor = 2
+                .version_patch = 1
+                .kind = .wasm
+                .state = .wired
+                .dep_rank = 1
+                .owner_id = 2
+            }
+            ecs/PermissionPolicy{
+                .owner_id = 2
+                .default_policy = .deny
+                .allow_ecs_write = true
+            }
+
+        mw.addDependency ext_mod ext_core
+
+        ;; Spawn window, simulation world, hook, and loaded pack owned by extensions.
+        win_e = mw.spawnWindow
+            ecs/WindowHandle{
+                .window_id = 1
+                .width = 1280
+                .height = 720
+                .is_primary = true
+                .is_open = true
+            }
+            ext_core
+
+        sim_e = mw.spawnSimWorld
+            ecs/SimWorldHandle{
+                .world_id = ecs/WorldId.sim_first
+                .name = ecs/ShortName.fromSlice "main_sim"
+                .active = true
+                .fixed_hz = 60
+            }
+            ext_core
+
+        hook_core = mw.spawnHook
+            ecs/RegisteredHook{
+                .hook_point_hash = /hash/fnv1aBytes "app.frame_update"
+                .hook_name = ecs/ShortName.fromSlice "app.frame_update"
+                .phase = .before
+                .priority = 0
+                .reg_seq = 1
+                .owner_id = 1
+            }
+            ext_core
+
+        hook_mod = mw.spawnHook
+            ecs/RegisteredHook{
+                .hook_point_hash = /hash/fnv1aBytes "app.frame_update"
+                .hook_name = ecs/ShortName.fromSlice "app.frame_update"
+                .phase = .around
+                .priority = 10
+                .reg_seq = 2
+                .owner_id = 2
+            }
+            ext_mod
+
+        mw.addHookOverride hook_mod hook_core
+
+        pack_e = mw.spawnLoadedPack
+            ecs/LoadedPack{
+                .mount_id = 1
+                .name = ecs/ShortName.fromSlice "combat.tesspack"
+                .entry_count = 12
+                .byte_len = 4096
+                .generation = 1
+                .embedded = false
+            }
+            ext_mod
+
+        ;; Spawn capability entity and AssetRegistry summary entity.
+        cap_e = wp.spawn ()
+        areg_e = wp.spawn ()
+        wp.add areg_e mw.handles.asset_registry ecs/AssetRegistry{
+            .mount_count = 1
+            .asset_count = 12
+            .reload_epoch = 1
+        }
+        wp.flush ()
+        mw.addCapabilityProvider ext_core cap_e
+
+        ;; Verify relational queries (`OwnedBy`, `DependsOn`, `OverridesHook`, `ProvidesCap`).
+        /testing/expectEqual (USize 3) (mw.ownedBy ext_core).len
+        /testing/expectEqual (USize 2) (mw.ownedBy ext_mod).len
+        /testing/expectEqual (USize 1) (mw.dependentsOf ext_core).len
+        /testing/expect. (mw.dependentsOf ext_core)[0] == ext_mod
+        /testing/expectEqual (USize 1) (mw.dependenciesOf ext_mod).len
+        /testing/expect. (mw.dependenciesOf ext_mod)[0] == ext_core
+        /testing/expectEqual (USize 1) (mw.hookOverridesOf hook_core).len
+        /testing/expect. (mw.hookOverridesOf hook_core)[0] == hook_mod
+        /testing/expectEqual (USize 1) (mw.capabilitiesProvidedBy ext_core).len
+        /testing/expect. (mw.capabilitiesProvidedBy ext_core)[0] == cap_e
+
+        ;; Verify component payloads.
+        /testing/expect. (wp.get win_e mw.handles.window_handle orelse unreachable).width == 1280
+        /testing/expect. (wp.get sim_e mw.handles.sim_world_handle orelse unreachable).world_id == ecs/WorldId.sim_first
+        /testing/expect. (wp.get pack_e mw.handles.loaded_pack orelse unreachable).entry_count == 12
+        /testing/expect. (wp.get areg_e mw.handles.asset_registry orelse unreachable).asset_count == 12
+
+test kit_ecs_sdk_native_handler_roundtrip = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /ctrl/Err
+].
+    withHeap. fun ().
+        w = local (ecs/World 'Shared 'Ecs).initWithId (ecs/WorldId 5)
+        defer (w.deinit () catch ())
+
+        rows = ecs/runWithWorld @w. fun ().
+            /testing/expect. ecs/KitEcs.activeWorld () == ecs/WorldId 5
+            guestTick 4.5
+
+        /testing/expectEqual (U32 2) rows
+        /testing/expectEqual (U32 2) (w.entityCount ())
+
+        c_tr = w.registerComponent Transform "demo.Transform"
+        r_sc = w.registerResource ScoreResource "demo.Score"
+        /testing/expectEqual (U32 5) (w.getResource r_sc orelse unreachable).points
+
+        ;; Verify Transform mutation made via `sdkWrite`.
+        found_shifted = local false
+        w.query1 c_tr. fun _ents, trs.
+            i = local USize 0
+            while i < trs.len.
+                when trs[i].x == 5.5 and trs[i].y == 2.0.
+                    found_shifted <- true
+                i <- i + 1
+        /testing/expect found_shifted

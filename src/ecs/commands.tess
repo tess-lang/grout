@@ -1,0 +1,360 @@
+;;; Generation-checked `EntityAllocator` and strictly deferred FIFO `CommandQueue`.
+;;;
+;;; `spawn` reserves a unique `(index, generation)` `EntityId` immediately (`.pending`),
+;;; while structural mutations stage into `CommandQueue` and apply atomically on `world.flush ()`.
+
+EntityId = ~/ecs/types/EntityId
+ComponentId = ~/ecs/types/ComponentId
+ArchetypeId = ~/ecs/types/ArchetypeId
+RelationId = ~/ecs/types/RelationId
+Component = ~/ecs/types/Component
+Relation = ~/ecs/types/Relation
+
+;;; Lifecycle state of an entity slot in `EntityAllocator`.
+public EntityState = enum [/attr/backing U8] {
+    ;;; Slot is unallocated and available on the free list.
+    .free = 0
+    ;;; Entity identifier was reserved via `spawn` and awaits `flush ()`.
+    .pending = 1
+    ;;; Entity is live and stored in an archetype row.
+    .alive = 2
+}
+
+;;; Metadata slot indexed by `EntityId.index ()`.
+public EntitySlot = struct {
+    ;;; Generation counter (always `>= 1`).
+    .generation: U32 = 1
+    ;;; Current lifecycle state.
+    .state: EntityState = .free
+    ;;; Archetype containing this entity when `.alive`.
+    .archetype_id: ArchetypeId = ArchetypeId 0
+    ;;; Row index inside `archetype_id` when `.alive`.
+    .row: U32 = 0
+}
+
+;;; Generation-checked allocator for `EntityId` slots in region `RM`.
+public EntityAllocator = fun RM: Region -> Type.
+    SlotList = /mem/ArrayList RM EntitySlot
+    FreeIdxList = /mem/ArrayList RM U32
+
+    newtype struct {
+        .slots: SlotList = SlotList.empty
+        .freelist: FreeIdxList = FreeIdxList.empty
+        .alive_count: U32 = 0
+    } with
+        ;;; Empty entity allocator.
+        empty = Self{}
+
+        ;;; Release all backing arrays owned by this allocator.
+        deinit = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/Alloc RM].
+            self.slots.deinit ()
+            self.freelist.deinit ()
+            self.alive_count <- 0
+
+        ;;; Return the number of currently `.alive` entities.
+        aliveCount = fun self: ptr $R Self -> U32 with [/mem/Read R].
+            self.alive_count
+
+        ;;; Reserve a fresh generation-checked `EntityId` immediately in `.pending` state.
+        reserve = fun self: ptr $R Self -> EntityId
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when self.freelist.pop () is val reused_idx.
+                    slot_ptr = self.slots.getPtr (/instr/castWrap USize reused_idx) catch unreachable
+                    slot_ptr.state <- .pending
+                    slot_ptr.archetype_id <- ArchetypeId 0
+                    slot_ptr.row <- 0
+                    return EntityId.make reused_idx slot_ptr.generation
+
+                new_idx = /instr/castWrap U32 (self.slots.len ())
+                self.slots.append EntitySlot{ .state = .pending }
+                EntityId.make new_idx 1
+
+        ;;; Reserve a fresh `EntityId` from preallocated `slots` capacity without allocating.
+        reservePreallocated = fun self: ptr $R Self -> EntityId
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /ctrl/Err].
+                when self.freelist.pop () is val reused_idx.
+                    slot_ptr = self.slots.getPtr (/instr/castWrap USize reused_idx) catch unreachable
+                    slot_ptr.state <- .pending
+                    slot_ptr.archetype_id <- ArchetypeId 0
+                    slot_ptr.row <- 0
+                    return EntityId.make reused_idx slot_ptr.generation
+
+                cur_len = self.slots.len ()
+                /ctrl/assert 'OutOfMemory (cur_len < self.slots.cap ()).
+                    "EntityAllocator preallocated slot headroom exhausted during event cascade"
+                buf = self.slots.data orelse unreachable
+                /unsafe/eraseAction do
+                    buf[cur_len] <- EntitySlot{ .state = .pending }
+                self.slots.count <- cur_len + 1
+                EntityId.make (/instr/castWrap U32 cur_len) 1
+
+        ;;; Look up the generation-validated `EntitySlot` pointer for `e`.
+        getSlotPtr = fun self: ptr $R Self, e: EntityId -> opt ptr RM EntitySlot
+            with [/mem/Read R, /mem/Read RM].
+                when e.isNull (). return null
+                idx = /instr/castWrap USize (e.index ())
+                when idx >= self.slots.len (). return null
+                slot_ptr = self.slots.getPtr idx catch unreachable
+                when slot_ptr.generation != e.generation (). return null
+                slot_ptr
+
+        ;;; Return `true` when `e` is currently `.alive`.
+        isAlive = fun self: ptr $R Self, e: EntityId -> Bool with [/mem/Read R, /mem/Read RM].
+            when self.getSlotPtr e is val sp.
+                return sp.state == .alive
+            false
+
+        ;;; Return `true` when `e` is currently `.pending`.
+        isPending = fun self: ptr $R Self, e: EntityId -> Bool with [/mem/Read R, /mem/Read RM].
+            when self.getSlotPtr e is val sp.
+                return sp.state == .pending
+            false
+
+        ;;; Return `true` when `e` is either `.alive` or `.pending`.
+        isAliveOrPending = fun self: ptr $R Self, e: EntityId -> Bool with [
+            /mem/Read R
+            /mem/Read RM
+        ].
+            when self.getSlotPtr e is val sp.
+                return sp.state != .free
+            false
+
+        ;;; Transition a `.pending` entity to `.alive` at `(arch_id, row)`.
+        activate = fun self: ptr $R Self, e: EntityId, arch_id: ArchetypeId, row: U32 -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM].
+                when self.getSlotPtr e is val sp, sp.state == .pending.
+                    sp.state <- .alive
+                    sp.archetype_id <- arch_id
+                    sp.row <- row
+                    self.alive_count <- self.alive_count + 1
+
+        ;;; Update an `.alive` entity's archetype and row after migration or swap-remove.
+        setLocation = fun self: ptr $R Self, e: EntityId, arch_id: ArchetypeId, row: U32 -> ()
+            with [/mem/Read R, /mem/ReadWrite RM].
+                when self.getSlotPtr e is val sp, sp.state == .alive.
+                    sp.archetype_id <- arch_id
+                    sp.row <- row
+
+        ;;; Release a `.pending` or `.alive` entity slot, incrementing generation (skipping `0`).
+        free = fun self: ptr $R Self, e: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when self.getSlotPtr e is val sp.
+                    when sp.state == .free. return
+                    when sp.state == .alive.
+                        self.alive_count <- self.alive_count - 1
+                    next_gen = /instr/addWrap U32 sp.generation 1
+                    sp.generation <- if next_gen == 0. 1 else next_gen
+                    sp.state <- .free
+                    sp.archetype_id <- ArchetypeId 0
+                    sp.row <- 0
+                    self.freelist.append (e.index ())
+
+;;; Tag discriminating deferred structural commands in `CommandQueue`.
+public CommandTag = enum [/attr/backing U8] {
+    .spawn = 0
+    .despawn = 1
+    .add_comp = 2
+    .remove_comp = 3
+    .link = 4
+    .unlink = 5
+    .unlink_all = 6
+}
+
+;;; One deferred structural command staged in `CommandQueue`.
+public Command = struct {
+    ;;; Command operation kind.
+    .tag: CommandTag
+    ;;; Primary subject entity.
+    .entity: EntityId
+    ;;; Target entity for relationship operations.
+    .target: EntityId = EntityId.null_entity
+    ;;; Component identifier for add/remove operations.
+    .comp_id: ComponentId = ComponentId 0
+    ;;; Relationship descriptor for link/unlink operations.
+    .rel: Relation = Relation{ .id = RelationId 0, .kind = .exclusive }
+    ;;; Byte offset of staged component bytes in `CommandQueue.payloads`.
+    .payload_offset: U32 = 0
+    ;;; Byte length of staged component bytes.
+    .payload_size: U32 = 0
+}
+
+;;; Strictly FIFO deferred structural command queue in region `RM`.
+public CommandQueue = fun RM: Region -> Type.
+    CommandList = /mem/ArrayList RM Command
+    ByteList = /mem/ArrayList RM U8
+
+    newtype struct {
+        .commands: CommandList = CommandList.empty
+        .payloads: ByteList = ByteList.empty
+    } with
+        ;;; Empty command queue.
+        empty = Self{}
+
+        ;;; Release command and payload buffers.
+        deinit = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/Alloc RM].
+            self.commands.deinit ()
+            self.payloads.deinit ()
+
+        ;;; Clear queued commands and payloads without freeing capacity.
+        clear = fun self: ptr $R Self -> () with [/mem/ReadWrite R].
+            self.commands.clear ()
+            self.payloads.clear ()
+
+        ;;; Return the number of queued commands.
+        len = fun self: ptr $R Self -> USize with [/mem/Read R].
+            self.commands.len ()
+
+        ;;; Return `true` when no commands are queued.
+        isEmpty = fun self: ptr $R Self -> Bool with [/mem/Read R].
+            self.commands.isEmpty ()
+
+        ;;; Reserve a new `EntityId` immediately and enqueue its deferred insertion.
+        spawn = fun self: ptr $R Self, alloc: ptr $RA (EntityAllocator RM) -> EntityId
+            with [/mem/ReadWrite R, /mem/ReadWrite RA, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                e = alloc.reserve ()
+                self.commands.append Command{ .tag = .spawn, .entity = e }
+                e
+
+        ;;; Reserve a preallocated `EntityId` and enqueue its deferred insertion.
+        spawnPreallocated = fun self: ptr $R Self, alloc: ptr $RA (EntityAllocator RM) -> EntityId
+            with [/mem/ReadWrite R, /mem/ReadWrite RA, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                e = alloc.reservePreallocated ()
+                self.commands.append Command{ .tag = .spawn, .entity = e }
+                e
+
+        ;;; Append all queued commands and payloads from `other` into `self` in FIFO order.
+        appendFrom = fun self: ptr $R Self, other: ptr $RO Self -> ()
+            with [/mem/ReadWrite R, /mem/Read RO, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                base_payload_off = /instr/castWrap U32 (self.payloads.len ())
+                self.payloads.appendSlice (other.payloads.slice ())
+                n = other.commands.len ()
+                i = local USize 0
+                while i < n.
+                    c = other.commands.get i catch unreachable
+                    shifted_off : U32 = if c.payload_size > 0. c.payload_offset + base_payload_off else 0
+                    self.commands.append Command{
+                        .tag = c.tag
+                        .entity = c.entity
+                        .target = c.target
+                        .comp_id = c.comp_id
+                        .rel = c.rel
+                        .payload_offset = shifted_off
+                        .payload_size = c.payload_size
+                    }
+                    i <- i + 1
+
+        ;;; Enqueue entity despawn.
+        despawn = fun self: ptr $R Self, e: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.commands.append Command{ .tag = .despawn, .entity = e }
+
+        ;;; Enqueue adding (or upserting) a typed component value on entity `e`.
+        add = fun
+            self: ptr $R Self
+            e: EntityId
+            comp: Component $T
+            value: T
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            sz = /instr/castWrap U32 (/refl/sizeOf T)
+            off = /instr/castWrap U32 (self.payloads.len ())
+            when sz > 0.
+                loc = local value
+                loc_b = /unsafe/eraseAction (/mem/asBytes @loc)
+                self.payloads.appendSlice loc_b
+            self.commands.append Command{
+                .tag = .add_comp
+                .entity = e
+                .comp_id = comp.id
+                .payload_offset = off
+                .payload_size = sz
+            }
+
+        ;;; Attach a zero-sized tag component to entity `e`.
+        addTag = fun
+            self: ptr $R Self
+            e: EntityId
+            comp: Component $T
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            /ctrl/assert 'InvalidArgument (/refl/sizeOf T == 0). "addTag requires a zero-sized component type"
+            self.commands.append Command{
+                .tag = .add_comp
+                .entity = e
+                .comp_id = comp.id
+            }
+
+        ;;; Enqueue removal of component `comp` from entity `e`.
+        remove = fun
+            self: ptr $R Self
+            e: EntityId
+            comp: Component $T
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            self.commands.append Command{
+                .tag = .remove_comp
+                .entity = e
+                .comp_id = comp.id
+            }
+
+        ;;; Enqueue adding raw component bytes for `comp_id` on entity `e`.
+        addRaw = fun
+            self: ptr $R Self
+            e: EntityId
+            comp_id: ComponentId
+            bytes: ptr $RB slice U8
+        -> () with [/mem/ReadWrite R, /mem/Read RB, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            sz = /instr/castWrap U32 bytes.len
+            off = /instr/castWrap U32 (self.payloads.len ())
+            when sz > 0.
+                self.payloads.appendSlice bytes
+            self.commands.append Command{
+                .tag = .add_comp
+                .entity = e
+                .comp_id = comp_id
+                .payload_offset = off
+                .payload_size = sz
+            }
+
+        ;;; Enqueue removal of `comp_id` from entity `e`.
+        removeRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.commands.append Command{
+                    .tag = .remove_comp
+                    .entity = e
+                    .comp_id = comp_id
+                }
+
+        ;;; Enqueue adding directed relationship edge `src --rel--> dst`.
+        link = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.commands.append Command{
+                    .tag = .link
+                    .entity = src
+                    .target = dst
+                    .rel = rel
+                }
+
+        ;;; Enqueue removing directed relationship edge `src --rel--> dst`.
+        unlink = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.commands.append Command{
+                    .tag = .unlink
+                    .entity = src
+                    .target = dst
+                    .rel = rel
+                }
+
+        ;;; Enqueue removing all outgoing edges `(src, rel, *)`.
+        unlinkAll = fun self: ptr $R Self, src: EntityId, rel: Relation -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.commands.append Command{
+                    .tag = .unlink_all
+                    .entity = src
+                    .rel = rel
+                }
+
+        ;;; Borrow the staged payload byte slice for `(off, size)`.
+        payloadSlice = fun self: ptr $R Self, off: U32, size: U32 -> ptr RM slice U8
+            with [/mem/Read R].
+                when size == 0. return /mem/emptySlice RM U8
+                all = self.payloads.slice ()
+                start = /instr/castWrap USize off
+                all[start ..< start + /instr/castWrap USize size]

@@ -1,0 +1,7 @@
+;;; Layer 2 concrete realtime application lifecycle (`/kit/app`).
+;;;
+;;; Placeholder facade reserved for Milestone 6 (`startup`, `fixed_update`, `frame_update`,
+;;; `render`, `reload`, and `shutdown` schedules on Layer 1 Hook Chains).
+
+;;; Version tag of the `/kit/app` module contract.
+public module_version : U32 = 0

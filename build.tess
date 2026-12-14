@@ -1,0 +1,81 @@
+;;; Pure-Tess build script for the Layer 2 `kit` workspace package.
+;;;
+;;; Usage:
+;;;   tess build --manifest kit/package.tess --list-steps
+;;;   tess build --manifest kit/package.tess [test|test-native|test-wasm|check|fmt-check]
+
+private runTestTarget = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    target: ptr $Rt slice U8
+-> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "test"
+    cmd.arg "--target"
+    cmd.arg target
+    cmd.arg "--manifest"
+    cmd.arg (man_p.slice ())
+    ctx.addStdlibFlag @cmd
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "kit test suite failed"
+
+private testNative = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running kit unit tests (native)"
+    runTestTarget ctx "native"
+
+private testWasm = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running kit unit tests (wasm32)"
+    runTestTarget ctx "wasm32"
+
+private checkTarget = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    target: ptr $Rt slice U8
+-> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    entry_p = local ctx.path "src/lib.tess"
+    defer entry_p.deinit ()
+
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "check"
+    cmd.arg "--target"
+    cmd.arg target
+    cmd.arg "--manifest"
+    cmd.arg (man_p.slice ())
+    ctx.addStdlibFlag @cmd
+    cmd.arg (entry_p.slice ())
+    ctx.runChecked @cmd "kit check failed"
+
+private runCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Checking kit/src/lib.tess (native & wasm32)"
+    checkTarget ctx "native"
+    checkTarget ctx "wasm32"
+
+private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Checking kit formatting"
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "fmt"
+    cmd.arg "--check"
+    cmd.arg "src"
+    cmd.arg "test"
+    cmd.arg "build.tess"
+    cmd.arg "package.tess"
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "kit formatting check failed"
+
+public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
+    s_native = b.addNamedTask "test-native" "Run kit freestanding test suite on native target" testNative
+    s_wasm = b.addNamedTask "test-wasm" "Run kit freestanding test suite on wasm32 target" testWasm
+    s_check = b.addNamedTask "check" "Typecheck and lower kit/src/lib.tess for native and wasm32" runCheck
+    s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across kit sources and tests" runFmtCheck
+
+    s_test = b.step "test" "Run kit tests on both native and wasm32 targets"
+    b.dependOn s_test s_native
+    b.dependOn s_test s_wasm
+
+    _ = b.aliasStep "default" "Default step (runs kit native and wasm32 tests)" s_test

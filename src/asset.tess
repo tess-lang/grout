@@ -1,0 +1,11 @@
+;;; Public `/kit/asset` facade exporting the Layer 2 `AssetServer` resource and mount metadata.
+
+public MountId = ~/asset/store/MountId
+public MountKind = ~/asset/store/MountKind
+public AssetEventKind = ~/asset/store/AssetEventKind
+public AssetEvent = ~/asset/store/AssetEvent
+public MountInfo = ~/asset/store/MountInfo
+public AssetBytes = ~/asset/store/AssetBytes
+public AssetRef = ~/asset/store/AssetRef
+public AssetServer = ~/asset/store/AssetServer
+public DefaultAssetServer = ~/asset/store/DefaultAssetServer

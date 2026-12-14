@@ -1,0 +1,7 @@
+;;; Layer 2 portable GPU shader and resource loader contract (`/kit/gfx`).
+;;;
+;;; Placeholder facade reserved for Milestone 8 (`effect [/attr/abi "kit.gfx"]` and dual
+;;; native/wasm32 trusted plugin facade).
+
+;;; Version tag of the `/kit/gfx` module contract.
+public module_version : U32 = 0

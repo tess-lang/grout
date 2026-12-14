@@ -1,0 +1,14 @@
+;;; Root entry point of the Layer 2 `kit` portable app package.
+;;;
+;;; Re-exports the implemented `/kit/ecs` and `/kit/asset` modules and tracks the package version.
+
+;;; Semantic version string of the `kit` package.
+public kit_version : ptr 'Constant slice U8 = "0.1.0"
+
+public ecs = ~/ecs
+public asset = ~/asset
+public mod = ~/mod
+public app = ~/app
+public reload = ~/reload
+public gfx = ~/gfx
+public window = ~/window

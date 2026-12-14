@@ -1,0 +1,370 @@
+;;; Unified ECS boundary SDK effect (`effect [/attr/abi "kit.ecs"]`).
+;;;
+;;; Gameplay systems and extensions written against `KitEcs` execute identically:
+;;; - Natively via zero-overhead `where` handlers (`runWithWorld`)
+;;; - Inside sandboxed Wasm32 guests via compiler-lowered `"kit.ecs"` Wasm imports and Schema v2
+;;;   `tess.abi` capability manifests.
+
+EntityId = ~/ecs/types/EntityId
+WorldId = ~/ecs/types/WorldId
+ComponentId = ~/ecs/types/ComponentId
+ResourceId = ~/ecs/types/ResourceId
+EventId = ~/ecs/types/EventId
+Relation = ~/ecs/types/Relation
+RelationKind = ~/ecs/types/RelationKind
+ArchetypeId = ~/ecs/types/ArchetypeId
+Component = ~/ecs/types/Component
+Resource = ~/ecs/types/Resource
+Event = ~/ecs/types/Event
+QueryFilter = ~/ecs/query/QueryFilter
+World = ~/ecs/world/World
+
+;;; Batch chunk descriptor returned by `KitEcs.queryNext` for zero-copy SoA iteration over `'Ecs`.
+public ChunkDesc = struct {
+    ;;; 32-bit byte offset of the dense `EntityId` array in the ECS slab.
+    .entities_off: U32 = 0
+    ;;; 32-bit byte offset of component column `0` in the ECS slab.
+    .col0_off: U32 = 0
+    ;;; 32-bit byte offset of component column `1` in the ECS slab.
+    .col1_off: U32 = 0
+    ;;; 32-bit byte offset of component column `2` in the ECS slab.
+    .col2_off: U32 = 0
+    ;;; 32-bit byte offset of component column `3` in the ECS slab.
+    .col3_off: U32 = 0
+    ;;; Number of live entity rows in this chunk.
+    .count: U32 = 0
+}
+
+;;; Batch query specification passed to `KitEcs.queryBegin`.
+public QuerySpec = struct {
+    ;;; Number of requested component columns (`0..=4`).
+    .n_comps: U32 = 0
+    ;;; Requested component column `0`.
+    .c0: ComponentId = ComponentId 0
+    ;;; Requested component column `1`.
+    .c1: ComponentId = ComponentId 0
+    ;;; Requested component column `2`.
+    .c2: ComponentId = ComponentId 0
+    ;;; Requested component column `3`.
+    .c3: ComponentId = ComponentId 0
+    ;;; Optional `.with`/`.without` archetype filter.
+    .filter: QueryFilter = QueryFilter.none
+}
+
+;;; Compiler-lowered boundary effect (`"kit.ecs"`) exposing portable multi-world ECS operations.
+public KitEcs = effect [/attr/abi "kit.ecs"].
+    ;;; Return the `WorldId` of the active simulation world bound to this execution context.
+    activeWorld : fun () -> WorldId
+    ;;; Register a portable component type by stable name and layout metadata.
+    registerComponent : fun name: ptr $R slice U8, layout_hash: U64, size: U32, align: U32 -> ComponentId
+        with [/mem/Read R]
+    ;;; Register a portable singleton resource type by stable name and layout metadata.
+    registerResource : fun name: ptr $R slice U8, layout_hash: U64, size: U32, align: U32 -> ResourceId
+        with [/mem/Read R]
+    ;;; Register a portable event payload type by stable name and layout metadata.
+    registerEvent : fun name: ptr $R slice U8, layout_hash: U64, size: U32, align: U32 -> EventId
+        with [/mem/Read R]
+    ;;; Register a named entity-to-entity relationship.
+    registerRelation : fun name: ptr $R slice U8, kind: RelationKind -> Relation
+        with [/mem/Read R]
+    ;;; Reserve a fresh `EntityId` and stage its spawn.
+    spawn : fun () -> EntityId
+    ;;; Stage despawning entity `e`.
+    despawn : fun e: EntityId -> ()
+    ;;; Stage adding or upserting raw component bytes for `cid` on entity `e`.
+    addRaw : fun e: EntityId, cid: ComponentId, data: ptr $R slice U8 -> ()
+        with [/mem/Read R]
+    ;;; Stage removing component `cid` from entity `e`.
+    removeRaw : fun e: EntityId, cid: ComponentId -> ()
+    ;;; Copy component `cid` bytes from alive entity `e` into `out_buf`, returning byte count copied (`0` if absent/tag).
+    readRaw : fun e: EntityId, cid: ComponentId, out_buf: ptr $R slice U8 -> U32
+        with [/mem/Write R]
+    ;;; Overwrite component `cid` on alive entity `e` in place, returning `true` on success.
+    writeRaw : fun e: EntityId, cid: ComponentId, data: ptr $R slice U8 -> Bool
+        with [/mem/Read R]
+    ;;; Return `true` when `e` is alive and has component `cid`.
+    hasComp : fun e: EntityId, cid: ComponentId -> Bool
+    ;;; Return the 32-bit slab byte offset of `cid` on entity `e` (`0` if absent or tag).
+    getCompOffset : fun e: EntityId, cid: ComponentId -> U32
+    ;;; Insert or overwrite raw bytes for portable singleton resource `rid`.
+    insertResourceRaw : fun rid: ResourceId, data: ptr $R slice U8 -> ()
+        with [/mem/Read R]
+    ;;; Copy portable singleton resource `rid` bytes into `out_buf`, returning byte count copied (`0` if absent).
+    readResourceRaw : fun rid: ResourceId, out_buf: ptr $R slice U8 -> U32
+        with [/mem/Write R]
+    ;;; Remove portable singleton resource `rid`, returning `true` if it was present.
+    removeResourceRaw : fun rid: ResourceId -> Bool
+    ;;; Return `true` when resource `rid` is currently present.
+    hasResource : fun rid: ResourceId -> Bool
+    ;;; Return the 32-bit slab byte offset of portable resource `rid` (`0` if absent or ZST).
+    getResourceOffset : fun rid: ResourceId -> U32
+    ;;; Stage linking `src --rel--> dst`.
+    link : fun src: EntityId, rel: Relation, dst: EntityId -> ()
+    ;;; Stage unlinking `src --rel--> dst`.
+    unlink : fun src: EntityId, rel: Relation, dst: EntityId -> ()
+    ;;; Stage removing all outgoing edges `(src, rel, *)`.
+    unlinkAll : fun src: EntityId, rel: Relation -> ()
+    ;;; Return the exclusive or first target of `(src, rel)`.
+    targetOf : fun src: EntityId, rel: Relation -> opt EntityId
+    ;;; Return `true` when edge `src --rel--> dst` exists.
+    hasEdge : fun src: EntityId, rel: Relation, dst: EntityId -> Bool
+    ;;; Flush all staged commands atomically.
+    flush : fun () -> ()
+    ;;; Return `true` when entity `e` is alive.
+    isAlive : fun e: EntityId -> Bool
+    ;;; Return the number of alive entities in the active world.
+    entityCount : fun () -> U32
+    ;;; Begin iterating matching archetype chunks for `spec`, returning an opaque cursor handle.
+    queryBegin : fun spec: QuerySpec -> U32
+    ;;; Advance query cursor `qh` and return the next non-empty `ChunkDesc`, or `null` when done.
+    queryNext : fun qh: U32 -> opt ChunkDesc
+    ;;; Release query cursor `qh`.
+    queryEnd : fun qh: U32 -> ()
+
+private rawBytesOf = fun p: ptr $R $T -> ptr R slice U8 with [/unsafe/Transmute].
+    sz = /refl/sizeOf T
+    buf : ptr R buffer U8 = /refl/bitCast p
+    buf[0 ..< sz]
+
+;;; Convert a 32-bit slab offset and element count relative to `base` into a zero-copy typed slice.
+public sliceFromSlabBase = fun
+    erase T: Type
+    base: ptr $RSlab buffer U8
+    off: U32
+    count: U32
+-> ptr RSlab slice T.
+    when count == 0 or off == 0 or /refl/sizeOf T == 0.
+        return /mem/emptySlice RSlab T
+    /unsafe/eraseAction do
+        elem_p = @base[/instr/castWrap USize off]
+        typed_buf : ptr RSlab buffer T = /refl/bitCast elem_p
+        typed_buf[0 ..< /instr/castWrap USize count]
+
+;;; Register a portable component `T` through `KitEcs`.
+public sdkRegisterComponent = fun erase T: Type, name: ptr $R slice U8 -> Component T
+    with [KitEcs, /mem/Read R, /ctrl/Err].
+        /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T). "SDK component type must have a portable layout"
+        cid = KitEcs.registerComponent
+            name
+            (/refl/layoutHash T)
+            (/instr/castWrap U32 (/refl/sizeOf T))
+            (/instr/castWrap U32 (USize (/refl/alignOf T)))
+        (Component T).fromId cid
+
+;;; Register a portable singleton resource `T` through `KitEcs`.
+public sdkRegisterResource = fun erase T: Type, name: ptr $R slice U8 -> Resource T
+    with [KitEcs, /mem/Read R, /ctrl/Err].
+        /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T). "SDK resource type must have a portable layout"
+        rid = KitEcs.registerResource
+            name
+            (/refl/layoutHash T)
+            (/instr/castWrap U32 (/refl/sizeOf T))
+            (/instr/castWrap U32 (USize (/refl/alignOf T)))
+        (Resource T).fromId rid
+
+;;; Register a portable event `E` through `KitEcs`.
+public sdkRegisterEvent = fun erase E: Type, name: ptr $R slice U8 -> Event E
+    with [KitEcs, /mem/Read R, /ctrl/Err].
+        /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout E). "SDK event type must have a portable layout"
+        eid = KitEcs.registerEvent
+            name
+            (/refl/layoutHash E)
+            (/instr/castWrap U32 (/refl/sizeOf E))
+            (/instr/castWrap U32 (USize (/refl/alignOf E)))
+        (Event E).fromId eid
+
+;;; Register a relationship through `KitEcs`.
+public sdkRegisterRelation = fun name: ptr $R slice U8, kind: RelationKind -> Relation
+    with [KitEcs, /mem/Read R].
+        KitEcs.registerRelation name kind
+
+;;; Stage adding or upserting typed component `comp` on entity `e` through `KitEcs`.
+public sdkAdd = fun e: EntityId, comp: Component $T, value: T -> () with [KitEcs].
+    sz = /refl/sizeOf T
+    if sz == 0.
+        dummy = local U8 0
+        KitEcs.addRaw e comp.id (/unsafe/eraseAction (rawBytesOf @dummy)[0 ..< 0])
+    else
+        loc = local value
+        KitEcs.addRaw e comp.id (/unsafe/eraseAction (rawBytesOf @loc))
+
+;;; Stage attaching a zero-sized tag component `comp` on entity `e` through `KitEcs`.
+public sdkAddTag = fun e: EntityId, comp: Component $T -> () with [KitEcs, /ctrl/Err].
+    /ctrl/assert 'InvalidArgument (/refl/sizeOf T == 0). "sdkAddTag requires a zero-sized component type"
+    dummy = local U8 0
+    KitEcs.addRaw e comp.id (/unsafe/eraseAction (rawBytesOf @dummy)[0 ..< 0])
+
+;;; Read a typed copy of component `comp` from entity `e` through `KitEcs` (`null` if absent).
+public sdkRead = fun e: EntityId, comp: Component $T -> opt T with [KitEcs].
+    sz = /refl/sizeOf T
+    when sz == 0.
+        if KitEcs.hasComp e comp.id.
+            return T undefined
+        else
+            return null
+    out = local T undefined
+    got = KitEcs.readRaw e comp.id (/unsafe/eraseAction (rawBytesOf @out))
+    when USize got != sz. return null
+    out
+
+;;; Write a typed component value in place on alive entity `e` through `KitEcs`.
+public sdkWrite = fun e: EntityId, comp: Component $T, value: T -> Bool with [KitEcs].
+    sz = /refl/sizeOf T
+    when sz == 0.
+        return KitEcs.hasComp e comp.id
+    loc = local value
+    KitEcs.writeRaw e comp.id (/unsafe/eraseAction (rawBytesOf @loc))
+
+;;; Insert or overwrite a typed portable singleton resource `res` through `KitEcs`.
+public sdkInsertResource = fun res: Resource $T, value: T -> () with [KitEcs].
+    sz = /refl/sizeOf T
+    if sz == 0.
+        dummy = local U8 0
+        KitEcs.insertResourceRaw res.id (/unsafe/eraseAction (rawBytesOf @dummy)[0 ..< 0])
+    else
+        loc = local value
+        KitEcs.insertResourceRaw res.id (/unsafe/eraseAction (rawBytesOf @loc))
+
+;;; Read a typed copy of portable singleton resource `res` through `KitEcs` (`null` if absent).
+public sdkReadResource = fun res: Resource $T -> opt T with [KitEcs].
+    sz = /refl/sizeOf T
+    when sz == 0.
+        if KitEcs.hasResource res.id.
+            return T undefined
+        else
+            return null
+    out = local T undefined
+    got = KitEcs.readResourceRaw res.id (/unsafe/eraseAction (rawBytesOf @out))
+    when USize got != sz. return null
+    out
+
+;;; Remove a typed portable singleton resource `res` through `KitEcs`.
+public sdkRemoveResource = fun res: Resource $T -> Bool with [KitEcs].
+    KitEcs.removeResourceRaw res.id
+
+private QueryCursor = struct {
+    .active: Bool = false
+    .spec: QuerySpec = QuerySpec{}
+    .next_arch: U32 = 0
+}
+
+private findMatchingChunk = fun
+    world: ptr $Rw (World $RM $RSlab)
+    cur: ptr $Rc QueryCursor
+-> opt ChunkDesc with [/mem/Read Rw, /mem/ReadWrite Rc, /mem/Read RM, /ctrl/Err].
+    archs = world.archetypesPtr ()
+    n = archs.len ()
+    f = local cur.spec.filter
+    while cur.next_arch < n.
+        aid = ArchetypeId cur.next_arch
+        cur.next_arch <- cur.next_arch + 1
+        arch = archs.getPtr aid
+        when arch.count == 0 or not f.matches arch. continue
+
+        c0_off = local U32 0
+        c1_off = local U32 0
+        c2_off = local U32 0
+        c3_off = local U32 0
+        matched = local true
+
+        when cur.spec.n_comps >= 1.
+            match arch.findColumn cur.spec.c0.
+                val idx0 => c0_off <- (arch.columns.get (/instr/castWrap USize idx0) catch unreachable).slab_offset
+                null => matched <- false
+        when matched, cur.spec.n_comps >= 2.
+            match arch.findColumn cur.spec.c1.
+                val idx1 => c1_off <- (arch.columns.get (/instr/castWrap USize idx1) catch unreachable).slab_offset
+                null => matched <- false
+        when matched, cur.spec.n_comps >= 3.
+            match arch.findColumn cur.spec.c2.
+                val idx2 => c2_off <- (arch.columns.get (/instr/castWrap USize idx2) catch unreachable).slab_offset
+                null => matched <- false
+        when matched, cur.spec.n_comps >= 4.
+            match arch.findColumn cur.spec.c3.
+                val idx3 => c3_off <- (arch.columns.get (/instr/castWrap USize idx3) catch unreachable).slab_offset
+                null => matched <- false
+
+        when matched.
+            return ChunkDesc{
+                .entities_off = arch.entities_offset
+                .col0_off = c0_off
+                .col1_off = c1_off
+                .col2_off = c2_off
+                .col3_off = c3_off
+                .count = arch.count
+            }
+    null
+
+;;; Discharge `KitEcs` natively against `world` via a zero-overhead `where` handler.
+public runWithWorld = fun
+    world: ptr $Rw (World $RM $RSlab)
+    body: fun () -> $Out with [KitEcs, ...$Rest]
+-> Out with [
+    /mem/Read Rw
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /ctrl/Err
+    ...Rest
+].
+    cursors = local (/mem/ArrayList RM QueryCursor).empty
+    defer cursors.deinit ()
+
+    do body () where
+        KitEcs.activeWorld () => world.worldId ()
+        KitEcs.registerComponent name lh sz al => world.registerComponentRaw name lh sz al
+        KitEcs.registerResource name lh sz al => world.registerResourceRaw name lh sz al
+        KitEcs.registerEvent name lh sz al => world.registerEventRaw name lh sz al
+        KitEcs.registerRelation name kind => world.registerRelation name kind
+        KitEcs.spawn () => world.spawn ()
+        KitEcs.despawn e => world.despawn e
+        KitEcs.addRaw e cid data => world.addRaw e cid data
+        KitEcs.removeRaw e cid => world.removeRaw e cid
+        KitEcs.readRaw e cid out_buf => world.readCompRaw e cid out_buf
+        KitEcs.writeRaw e cid data => world.writeCompRaw e cid data
+        KitEcs.hasComp e cid => world.hasCompId e cid
+        KitEcs.getCompOffset e cid => world.getCompOffset e cid
+        KitEcs.insertResourceRaw rid data => world.insertResourceRaw rid data
+        KitEcs.readResourceRaw rid out_buf => do
+            match world.readResourceRaw rid.
+                val src => do
+                    when src.len == 0. return 0
+                    /ctrl/assert 'BufferTooSmall (out_buf.len >= src.len). "readResourceRaw output buffer too small"
+                    /mem/move out_buf[0 ..< src.len] src
+                    /instr/castWrap U32 src.len
+                null => 0
+        KitEcs.removeResourceRaw rid => world.removeResourceId rid
+        KitEcs.hasResource rid => world.hasResourceId rid
+        KitEcs.getResourceOffset rid => world.getResourceOffset rid
+        KitEcs.link src rel dst => world.link src rel dst
+        KitEcs.unlink src rel dst => world.unlink src rel dst
+        KitEcs.unlinkAll src rel => world.unlinkAll src rel
+        KitEcs.targetOf src rel => world.targetOf src rel
+        KitEcs.hasEdge src rel dst => world.hasEdge src rel dst
+        KitEcs.flush () => world.flush ()
+        KitEcs.isAlive e => world.isAlive e
+        KitEcs.entityCount () => world.entityCount ()
+        KitEcs.queryBegin spec => do
+            i = local USize 0
+            while i < cursors.len ().
+                cp = cursors.getPtr i catch unreachable
+                when not cp.active.
+                    cp.* <- QueryCursor{ .active = true, .spec = spec, .next_arch = 0 }
+                    return /instr/castWrap U32 (i + 1)
+                i <- i + 1
+            idx = /instr/castWrap U32 (cursors.len ())
+            cursors.append QueryCursor{ .active = true, .spec = spec, .next_arch = 0 }
+            idx + 1
+        KitEcs.queryNext qh => do
+            when qh == 0. return null
+            idx = /instr/castWrap USize (qh - 1)
+            when idx >= cursors.len (). return null
+            cp = cursors.getPtr idx catch unreachable
+            when not cp.active. return null
+            findMatchingChunk world cp
+        KitEcs.queryEnd qh => do
+            when qh == 0. return
+            idx = /instr/castWrap USize (qh - 1)
+            when idx < cursors.len ().
+                cp = cursors.getPtr idx catch unreachable
+                cp.active <- false

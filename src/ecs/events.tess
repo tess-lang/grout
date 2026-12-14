@@ -1,0 +1,814 @@
+;;; Archetype-cached synchronous hierarchical `EventBus RM RSlab`.
+;;;
+;;; Handlers register against `(ComponentId, EventId, Priority)` with lower priority running
+;;; first and registration-order tie-breaking; per-archetype sorted `DispatchPlan`s compile
+;;; lazily before `fire`; traversal uses an owned `FixedBufferAllocator RM` with save/restore
+;;; stack discipline so dispatch is re-entrant without heap allocations.
+
+EntityId = ~/ecs/types/EntityId
+ComponentId = ~/ecs/types/ComponentId
+EventId = ~/ecs/types/EventId
+RelationId = ~/ecs/types/RelationId
+ArchetypeId = ~/ecs/types/ArchetypeId
+Component = ~/ecs/types/Component
+Event = ~/ecs/types/Event
+Relation = ~/ecs/types/Relation
+EventResult = ~/ecs/types/EventResult
+Priority = ~/ecs/types/Priority
+Propagation = ~/ecs/types/Propagation
+
+SlabAllocator = ~/ecs/slab/SlabAllocator
+TypeRegistry = ~/ecs/registry/TypeRegistry
+ArchetypeStore = ~/ecs/archetype/ArchetypeStore
+DispatchEntry = ~/ecs/archetype/DispatchEntry
+EntityAllocator = ~/ecs/commands/EntityAllocator
+CommandQueue = ~/ecs/commands/CommandQueue
+RelationStore = ~/ecs/relation/RelationStore
+
+;;; Maximum re-entrant event nesting depth.
+public max_event_nesting_depth : U32 = 32
+;;; Default event traversal scratch buffer size in bytes.
+public default_scratch_bytes : USize = 16384
+;;; Default command staging scratch buffer size in bytes during event dispatch.
+public default_cmd_scratch_bytes : USize = 16384
+
+;;; Internal thin function pointer used by `EventContext.fire` to re-enter `EventBus.fireRawWith`.
+public ErasedFireFn = fun RM: Region, RSlab: Region -> Type.
+    ptr 'Constant (fun (
+        ctx_raw: ptr RM Opaque
+        event_id: EventId
+        target: EntityId
+        payload_raw: ptr RM Opaque
+        prop: Propagation
+        depth: U32
+    ) -> EventResult with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite RM
+        /mem/ReadWrite RSlab
+        /host/Interop
+        /ctrl/Err
+    ])
+
+;;; Context passed to synchronous event handlers for zero-copy reads, relation queries,
+;;; deferred commands, and re-entrant nested event firing without ambient allocation.
+public EventContext = fun RM: Region, RSlab: Region -> Type.
+    ScratchAlloc = /mem/FixedBufferAllocator RM
+    Slab = SlabAllocator RM RSlab
+    Reg = TypeRegistry RM
+    Ents = EntityAllocator RM
+    Archs = ArchetypeStore RM RSlab
+    Rels = RelationStore RM
+    Cmds = CommandQueue RM
+    FireFn = ErasedFireFn RM RSlab
+
+    newtype struct {
+        .slab: ptr RM Slab
+        .registry: ptr RM Reg
+        .entities: ptr RM Ents
+        .archetypes: ptr RM Archs
+        .relations: ptr RM Rels
+        .commands: ptr RM Cmds
+        .cmd_alloc: ptr RM ScratchAlloc
+        .scratch: ptr RM ScratchAlloc
+        .bus_raw: ptr RM Opaque
+        .fire_fn: FireFn
+        .origin: EntityId
+        .current: EntityId
+        .event_id: EventId
+        .depth: U32
+    } with
+        ;;; Return `true` when `e` is currently alive.
+        isAlive = fun self: ptr $R Self, e: EntityId -> Bool with [/mem/Read R, /mem/Read RM].
+            self.entities.isAlive e
+
+        ;;; Borrow a typed zero-copy component pointer in `RSlab` for an alive entity.
+        get = fun self: ptr $R Self, e: EntityId, comp: Component $T -> opt ptr RSlab T
+            with [/mem/Read R, /mem/Read RM].
+                when self.entities.getSlotPtr e is val sp, sp.state == .alive.
+                    arch = self.archetypes.getPtr sp.archetype_id
+                    when arch.findColumn comp.id is val col_idx.
+                        return arch.columnPtrAt self.slab T col_idx sp.row
+                null
+
+        ;;; Return `true` when `e` is alive and has component `comp`.
+        has = fun self: ptr $R Self, e: EntityId, comp: Component $T -> Bool
+            with [/mem/Read R, /mem/Read RM].
+                when self.entities.getSlotPtr e is val sp, sp.state == .alive.
+                    return (self.archetypes.getPtr sp.archetype_id).hasComponent comp.id
+                false
+
+        ;;; Return the 32-bit slab byte offset of `comp_id` on entity `e` (`0` if absent or tag).
+        getCompOffset = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId -> U32
+            with [/mem/Read R, /mem/Read RM].
+                when self.entities.getSlotPtr e is val sp, sp.state == .alive.
+                    arch = self.archetypes.getPtr sp.archetype_id
+                    when arch.findColumn comp_id is val col_idx.
+                        col = arch.columns.get (/instr/castWrap USize col_idx) catch unreachable
+                        when col.elem_size == 0 or col.slab_offset == 0. return 0
+                        return col.slab_offset + sp.row * col.elem_size
+                0
+
+        ;;; Return `true` when `e` is alive and has raw `comp_id`.
+        hasCompId = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId -> Bool
+            with [/mem/Read R, /mem/Read RM].
+                when self.entities.getSlotPtr e is val sp, sp.state == .alive.
+                    return (self.archetypes.getPtr sp.archetype_id).hasComponent comp_id
+                false
+
+        ;;; Return all outgoing targets of `(src, rel)`.
+        targetsOf = fun self: ptr $R Self, src: EntityId, rel: Relation -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM].
+                self.relations.targetsOf src rel
+
+        ;;; Return the exclusive or first target of `(src, rel)`.
+        targetOf = fun self: ptr $R Self, src: EntityId, rel: Relation -> opt EntityId
+            with [/mem/Read R, /mem/Read RM].
+                self.relations.targetOf src rel
+
+        ;;; Return all incoming sources targeting `(dst, rel)`.
+        sourcesOf = fun self: ptr $R Self, dst: EntityId, rel: Relation -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM].
+                self.relations.sourcesOf dst rel
+
+        ;;; Return `true` when edge `src --rel--> dst` exists.
+        hasEdge = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> Bool
+            with [/mem/Read R, /mem/Read RM].
+                self.relations.hasEdge src rel dst
+
+        ;;; Stage spawning a new entity from preallocated slot headroom.
+        spawn = fun self: ptr $R Self -> EntityId
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.spawnPreallocated self.entities
+
+        ;;; Stage despawning entity `e`.
+        despawn = fun self: ptr $R Self, e: EntityId -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.despawn e
+
+        ;;; Stage adding or upserting component `comp` on entity `e`.
+        add = fun self: ptr $R Self, e: EntityId, comp: Component $T, value: T -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.add e comp value
+
+        ;;; Stage attaching a zero-sized tag component `comp` on entity `e`.
+        addTag = fun self: ptr $R Self, e: EntityId, comp: Component $T -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.addTag e comp
+
+        ;;; Stage removing component `comp` from entity `e`.
+        remove = fun self: ptr $R Self, e: EntityId, comp: Component $T -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.remove e comp
+
+        ;;; Stage adding raw component bytes for `comp_id` on entity `e`.
+        addRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, bytes: ptr $RB slice U8 -> ()
+            with [/mem/Read R, /mem/Read RB, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.addRaw e comp_id bytes
+
+        ;;; Stage removing raw `comp_id` from entity `e`.
+        removeRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.removeRaw e comp_id
+
+        ;;; Stage adding relationship edge `src --rel--> dst`.
+        link = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.link src rel dst
+
+        ;;; Stage removing relationship edge `src --rel--> dst`.
+        unlink = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.unlink src rel dst
+
+        ;;; Stage removing all outgoing edges `(src, rel, *)`.
+        unlinkAll = fun self: ptr $R Self, src: EntityId, rel: Relation -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.commands.unlinkAll src rel
+
+        ;;; Fire a re-entrant nested sub-event against `target`, mutating `payload` in place.
+        fire = fun
+            self: ptr $R Self
+            ev: Event $E
+            target: EntityId
+            payload: ptr $RP E
+            prop: Propagation
+        -> EventResult with [
+            /mem/Read R
+            /mem/ReadWrite RP
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /host/Interop
+            /ctrl/Err
+        ].
+            /ctrl/assert 'RecursionLimit (self.depth < max_event_nesting_depth).
+                "nested event dispatch exceeded max_event_nesting_depth"
+            mark = self.scratch.save ()
+            defer self.scratch.restore mark
+            staged = self.scratch.run. fun (). /mem/create RM E
+            staged.* <- payload.*
+            res = (self.fire_fn)
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) self))
+                ev.id
+                target
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged))
+                prop
+                (self.depth + 1)
+            payload.* <- staged.*
+            res
+
+        ;;; Fire a re-entrant nested sub-event using an opaque byte slice, mutating it in place.
+        fireRaw = fun
+            self: ptr $R Self
+            ev_id: EventId
+            target: EntityId
+            payload_bytes: ptr $RP slice U8
+            prop: Propagation
+        -> EventResult with [
+            /mem/Read R
+            /mem/ReadWrite RP
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /host/Interop
+            /ctrl/Err
+        ].
+            /ctrl/assert 'RecursionLimit (self.depth < max_event_nesting_depth).
+                "nested event dispatch exceeded max_event_nesting_depth"
+            mark = self.scratch.save ()
+            defer self.scratch.restore mark
+            nbytes : USize = if payload_bytes.len == 0. 1 else payload_bytes.len
+            staged = self.scratch.run. fun (). /mem/alloc RM U8 nbytes
+            when payload_bytes.len > 0.
+                /mem/move staged payload_bytes
+            res = (self.fire_fn)
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) self))
+                ev_id
+                target
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged.ptr))
+                prop
+                (self.depth + 1)
+            when payload_bytes.len > 0.
+                /mem/move payload_bytes staged
+            res
+
+;;; Type-erased thin function pointer stored per registered event handler.
+public ErasedHandlerFnFor = fun RM: Region, RSlab: Region, Ctx: Type -> Type.
+    ptr 'Constant (fun (
+        ctx: ptr RM Ctx
+        entity: EntityId
+        comp_raw: opt ptr RSlab Opaque
+        event_raw: ptr RM Opaque
+        user_data: U64
+    ) -> EventResult with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite RM
+        /mem/ReadWrite RSlab
+        /host/Interop
+        /ctrl/Err
+    ])
+
+;;; Typed synchronous event handler callback for a non-tag component `CompT`.
+public TypedHandlerFnFor = fun RM: Region, RSlab: Region, Ctx: Type, CompT: Type, EvT: Type -> Type.
+    ptr 'Constant (fun (
+        ctx: ptr RM Ctx
+        entity: EntityId
+        comp_ptr: ptr RSlab CompT
+        ev_ptr: ptr RM EvT
+    ) -> EventResult with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite RM
+        /mem/ReadWrite RSlab
+        /host/Interop
+        /ctrl/Err
+    ])
+
+;;; Typed synchronous event handler callback for a zero-sized tag component.
+public TagHandlerFnFor = fun RM: Region, RSlab: Region, Ctx: Type, EvT: Type -> Type.
+    ptr 'Constant (fun (
+        ctx: ptr RM Ctx
+        entity: EntityId
+        ev_ptr: ptr RM EvT
+    ) -> EventResult with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite RM
+        /mem/ReadWrite RSlab
+        /host/Interop
+        /ctrl/Err
+    ])
+
+;;; Shorthand erased handler pointer specialized for `EventContext RM RSlab`.
+public ErasedHandlerFn = fun RM: Region, RSlab: Region -> Type.
+    ErasedHandlerFnFor RM RSlab (EventContext RM RSlab)
+
+;;; Shorthand typed component handler pointer specialized for `EventContext RM RSlab`.
+public TypedHandlerFn = fun RM: Region, RSlab: Region, CompT: Type, EvT: Type -> Type.
+    TypedHandlerFnFor RM RSlab (EventContext RM RSlab) CompT EvT
+
+;;; Shorthand tag handler pointer specialized for `EventContext RM RSlab`.
+public TagHandlerFn = fun RM: Region, RSlab: Region, EvT: Type -> Type.
+    TagHandlerFnFor RM RSlab (EventContext RM RSlab) EvT
+
+private QueueNode = struct {
+    .entity: EntityId
+    .depth: U32
+}
+
+private dispatchEntryBefore = fun a: DispatchEntry, b: DispatchEntry -> Bool.
+    if a.priority != b.priority. a.priority < b.priority
+    else a.order < b.order
+
+private makeTypedThunk = fun RM: Region, RSlab: Region, erase Ctx: Type, erase CompT: Type, erase EvT: Type -> ErasedHandlerFnFor RM RSlab Ctx.
+    fun
+        ctx: ptr RM Ctx
+        entity: EntityId
+        comp_raw: opt ptr RSlab Opaque
+        event_raw: ptr RM Opaque
+        user_data: U64
+    -> EventResult with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite RM
+        /mem/ReadWrite RSlab
+        /host/Interop
+        /ctrl/Err
+    ].
+        raw_p = comp_raw orelse /ctrl/fail 'InvalidState "non-tag event handler invoked with null component pointer"
+        c_ptr : ptr RSlab CompT = /unsafe/eraseAction (/refl/bitCast raw_p)
+        e_ptr : ptr RM EvT = /unsafe/eraseAction (/refl/bitCast event_raw)
+        fn_ptr : TypedHandlerFnFor RM RSlab Ctx CompT EvT = /unsafe/eraseAction (/refl/bitCast (/instr/castWrap USize user_data))
+        fn_ptr ctx entity c_ptr e_ptr
+
+private makeTagThunk = fun RM: Region, RSlab: Region, erase Ctx: Type, erase EvT: Type -> ErasedHandlerFnFor RM RSlab Ctx.
+    fun
+        ctx: ptr RM Ctx
+        entity: EntityId
+        comp_raw: opt ptr RSlab Opaque
+        event_raw: ptr RM Opaque
+        user_data: U64
+    -> EventResult with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite RM
+        /mem/ReadWrite RSlab
+        /host/Interop
+        /ctrl/Err
+    ].
+        e_ptr : ptr RM EvT = /unsafe/eraseAction (/refl/bitCast event_raw)
+        fn_ptr : TagHandlerFnFor RM RSlab Ctx EvT = /unsafe/eraseAction (/refl/bitCast (/instr/castWrap USize user_data))
+        fn_ptr ctx entity e_ptr
+
+;;; Archetype-cached synchronous hierarchical event bus parameterized over `RM` and `RSlab`.
+public EventBus = fun RM: Region, RSlab: Region -> Type.
+    ScratchAlloc = /mem/FixedBufferAllocator RM
+    Slab = SlabAllocator RM RSlab
+    Reg = TypeRegistry RM
+    Ents = EntityAllocator RM
+    Archs = ArchetypeStore RM RSlab
+    Rels = RelationStore RM
+    Cmds = CommandQueue RM
+    Ctx = EventContext RM RSlab
+    FireFn = ErasedFireFn RM RSlab
+    HandlerFn = ErasedHandlerFnFor RM RSlab Ctx
+    Entry = struct {
+        .comp_id: ComponentId
+        .event_id: EventId
+        .priority: Priority
+        .order: U32
+        .func: HandlerFn
+        .user_data: U64
+        .owner_id: U32 = 0
+        .active: Bool = true
+    }
+    HandlerList = /mem/ArrayList RM Entry
+    U32List = /mem/ArrayList RM U32
+    U32ListPool = /mem/ArrayList RM U32List
+    EventIdList = /mem/ArrayList RM EventId
+    EventHandlerIndexMap = /mem/HashMap RM EventId U32
+    QueueList = /mem/ArrayList RM QueueNode
+    VisitedMap = /mem/HashMap RM EntityId Bool
+
+    newtype struct {
+        .handlers: HandlerList = HandlerList.empty
+        .event_ids: EventIdList = EventIdList.empty
+        .event_buckets: U32ListPool = U32ListPool.empty
+        .by_event: EventHandlerIndexMap = EventHandlerIndexMap.empty
+        .version: U64 = 1
+        .built_version: U64 = 0
+        .built_arch_count: U32 = 0
+        .plan_rebuilds: U64 = 0
+        .plan_cache_hits: U64 = 0
+        .scratch_buf: ptr RM slice U8 = /mem/emptySlice RM U8
+        .scratch: ScratchAlloc = ScratchAlloc.init (/mem/emptySlice RM U8)
+        .cmd_buf: ptr RM slice U8 = /mem/emptySlice RM U8
+        .cmd_alloc: ScratchAlloc = ScratchAlloc.init (/mem/emptySlice RM U8)
+    } with
+        ;;; Initialize an empty `EventBus` (scratch buffers allocate lazily on first `fireBus`).
+        init = fun () -> Self.
+            Self{}
+
+        ;;; Release all handler tables and scratch buffers.
+        deinit = fun self: ptr $R Self -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            bn = self.event_buckets.len ()
+            bi = local USize 0
+            while bi < bn.
+                bp = self.event_buckets.getPtr bi catch unreachable
+                bp.deinit ()
+                bi <- bi + 1
+            self.handlers.deinit ()
+            self.event_ids.deinit ()
+            self.event_buckets.deinit ()
+            self.by_event.deinit ()
+            when self.scratch_buf.len > 0.
+                /mem/free self.scratch_buf
+                self.scratch_buf <- /mem/emptySlice RM U8
+            when self.cmd_buf.len > 0.
+                /mem/free self.cmd_buf
+                self.cmd_buf <- /mem/emptySlice RM U8
+
+        ;;; Return total registered handler slots.
+        handlerCount = fun self: ptr $R Self -> U32 with [/mem/Read R].
+            /instr/castWrap U32 (self.handlers.len ())
+
+        ;;; Register an erased handler tagged with `owner_id` (`0` = host, `> 0` = extension ID).
+        onEventRawOwned = fun
+            self: ptr $R Self
+            comp_id: ComponentId
+            event_id: EventId
+            priority: Priority
+            func: HandlerFn
+            user_data: U64
+            owner_id: U32
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            order = /instr/castWrap U32 (self.handlers.len ())
+            self.handlers.append Entry{
+                .comp_id = comp_id
+                .event_id = event_id
+                .priority = priority
+                .order = order
+                .func = func
+                .user_data = user_data
+                .owner_id = owner_id
+                .active = true
+            }
+            match self.by_event.get event_id.
+                val b_idx => do
+                    bp = self.event_buckets.getPtr (/instr/castWrap USize b_idx) catch unreachable
+                    bp.append order
+                null => do
+                    new_b_idx = /instr/castWrap U32 (self.event_buckets.len ())
+                    self.event_ids.append event_id
+                    self.event_buckets.append U32List.empty
+                    self.by_event.put event_id new_b_idx
+                    bp = self.event_buckets.getPtr (/instr/castWrap USize new_b_idx) catch unreachable
+                    bp.append order
+            self.version <- self.version + 1
+
+        ;;; Register an erased handler (`owner_id = 0`).
+        onEventRaw = fun
+            self: ptr $R Self
+            comp_id: ComponentId
+            event_id: EventId
+            priority: Priority
+            func: HandlerFn
+            user_data: U64
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            self.onEventRawOwned comp_id event_id priority func user_data 0
+
+        ;;; Deactivate all handlers owned by `owner_id` and invalidate cached dispatch plans.
+        removeHandlersByOwner = fun self: ptr $R Self, owner_id: U32 -> U32
+            with [/mem/ReadWrite R, /mem/ReadWrite RM].
+                n = self.handlers.len ()
+                removed = local U32 0
+                i = local USize 0
+                while i < n.
+                    hp = self.handlers.getPtr i catch unreachable
+                    when hp.active, hp.owner_id == owner_id.
+                        hp.active <- false
+                        removed <- removed + 1
+                    i <- i + 1
+                when removed > 0.
+                    self.version <- self.version + 1
+                removed
+
+        ;;; Register a typed synchronous event handler for a non-tag component.
+        onEvent = fun
+            self: ptr $R Self
+            comp: Component $CompT
+            ev: Event $EvT
+            priority: Priority
+            handler: TypedHandlerFnFor RM RSlab Ctx CompT EvT
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            fn_bits = /instr/castWrap U64 (/unsafe/eraseAction (/refl/bitCast USize handler))
+            self.onEventRaw comp.id ev.id priority (makeTypedThunk RM RSlab Ctx CompT EvT) fn_bits
+
+        ;;; Register a typed synchronous event handler for a zero-sized tag component.
+        onTagEvent = fun
+            self: ptr $R Self
+            comp: Component $CompT
+            ev: Event $EvT
+            priority: Priority
+            handler: TagHandlerFnFor RM RSlab Ctx EvT
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            fn_bits = /instr/castWrap U64 (/unsafe/eraseAction (/refl/bitCast USize handler))
+            self.onEventRaw comp.id ev.id priority (makeTagThunk RM RSlab Ctx EvT) fn_bits
+
+        ;;; Lazily compile/refresh cached per-archetype dispatch plans when handlers or archetypes change.
+        ensurePlans = fun self: ptr $R Self, archetypes: ptr RM Archs -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                arch_n = archetypes.len ()
+                when self.built_version == self.version, self.built_arch_count == arch_n.
+                    return
+
+                ev_n = self.event_ids.len ()
+                ai = local U32 0
+                while ai < arch_n.
+                    arch = archetypes.getPtr (ArchetypeId ai)
+                    when arch.count > 0.
+                        ei = local USize 0
+                        while ei < ev_n.
+                            event_id = self.event_ids.get ei catch unreachable
+                            plan = arch.getOrCreateDispatchPlan event_id
+                            when plan.version != self.version.
+                                self.plan_rebuilds <- self.plan_rebuilds + 1
+                                plan.entries.clear ()
+                                when self.by_event.get event_id is val b_idx.
+                                    bucket = self.event_buckets.getPtr (/instr/castWrap USize b_idx) catch unreachable
+                                    bn = bucket.len ()
+                                    bi = local USize 0
+                                    while bi < bn.
+                                        h_idx = bucket.get bi catch unreachable
+                                        h = self.handlers.get (/instr/castWrap USize h_idx) catch unreachable
+                                        when h.active, arch.findColumn h.comp_id is val col_idx.
+                                            col = arch.columns.get (/instr/castWrap USize col_idx) catch unreachable
+                                            entry = DispatchEntry{
+                                                .col_idx = col_idx
+                                                .handler_idx = h_idx
+                                                .priority = h.priority
+                                                .order = h.order
+                                                .is_tag = col.elem_size == 0
+                                            }
+                                            plan.entries.append entry
+                                            sl = plan.entries.slice ()
+                                            k = local sl.len - 1
+                                            while k > 0.
+                                                prev = sl[k - 1]
+                                                if dispatchEntryBefore entry prev.
+                                                    sl[k] <- prev
+                                                    k <- k - 1
+                                                else break
+                                            sl[k] <- entry
+                                        bi <- bi + 1
+                                plan.version <- self.version
+                            ei <- ei + 1
+                    ai <- ai + 1
+
+                self.built_version <- self.version
+                self.built_arch_count <- arch_n
+
+        private dispatchOnEntity = fun
+            self: ptr RM Self
+            slab: ptr RM Slab
+            registry: ptr RM Reg
+            entities: ptr RM Ents
+            archetypes: ptr RM Archs
+            relations: ptr RM Rels
+            commands: ptr RM Cmds
+            cmd_alloc: ptr RM ScratchAlloc
+            event_id: EventId
+            origin: EntityId
+            entity: EntityId
+            payload_raw: ptr RM Opaque
+            depth: U32
+            fire_fn: FireFn
+        -> EventResult with [
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /host/Interop
+            /ctrl/Err
+        ].
+            sp = entities.getSlotPtr entity orelse return .continue
+            when sp.state != .alive. return .continue
+
+            arch = archetypes.getPtr sp.archetype_id
+            plan_idx = arch.dispatch_plan_index.get event_id orelse return .continue
+            plan = arch.dispatch_plans.getPtr (/instr/castWrap USize plan_idx) catch unreachable
+            self.plan_cache_hits <- self.plan_cache_hits + 1
+
+            en = plan.entries.len ()
+            when en == 0. return .continue
+
+            mark = self.scratch.save ()
+            defer self.scratch.restore mark
+            ctx_ptr = (@self.scratch).run. fun (). /mem/create RM Ctx
+            ctx_ptr.* <- Ctx{
+                .slab = slab
+                .registry = registry
+                .entities = entities
+                .archetypes = archetypes
+                .relations = relations
+                .commands = commands
+                .cmd_alloc = cmd_alloc
+                .scratch = @self.scratch
+                .bus_raw = /unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) self)
+                .fire_fn = fire_fn
+                .origin = origin
+                .current = entity
+                .event_id = event_id
+                .depth = depth
+            }
+
+            row = sp.row
+            ei = local USize 0
+            while ei < en.
+                de = plan.entries.get ei catch unreachable
+                h = self.handlers.get (/instr/castWrap USize de.handler_idx) catch unreachable
+                col = arch.columns.get (/instr/castWrap USize de.col_idx) catch unreachable
+                comp_raw = if de.is_tag. null else slab.opaquePtrAt col.slab_offset col.elem_size row
+                res = (h.func) ctx_ptr entity comp_raw payload_raw h.user_data
+                when res != .continue. return res
+                ei <- ei + 1
+
+            .continue
+
+        ;;; Cycle-safe, re-entrant BFS event propagation from `target` according to `prop`.
+        fireRawWith = fun
+            self: ptr RM Self
+            slab: ptr RM Slab
+            registry: ptr RM Reg
+            entities: ptr RM Ents
+            archetypes: ptr RM Archs
+            relations: ptr RM Rels
+            commands: ptr RM Cmds
+            cmd_alloc: ptr RM ScratchAlloc
+            event_id: EventId
+            target: EntityId
+            payload_raw: ptr RM Opaque
+            prop: Propagation
+            depth: U32
+            fire_fn: FireFn
+        -> EventResult with [
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /host/Interop
+            /ctrl/Err
+        ].
+            unless entities.isAlive target. return .continue
+
+            when prop.kind == .self_only.
+                if prop.include_self.
+                    return self.dispatchOnEntity slab registry entities archetypes relations commands cmd_alloc event_id target target payload_raw depth fire_fn
+                else return .continue
+
+            mark = self.scratch.save ()
+            defer self.scratch.restore mark
+            (@self.scratch).run. fun ().
+                prop_loc = local prop
+                queue = local QueueList.empty
+                visited = local VisitedMap.empty
+
+                queue.append QueueNode{ .entity = target, .depth = 0 }
+                visited.put target true
+
+                head = local USize 0
+                while head < queue.len ().
+                    node = queue.get head catch unreachable
+                    head <- head + 1
+
+                    when node.depth > 0 or prop_loc.include_self.
+                        res = self.dispatchOnEntity slab registry entities archetypes relations commands cmd_alloc event_id target node.entity payload_raw depth fire_fn
+                        when res != .continue. return res
+
+                    when node.depth < prop_loc.max_depth.
+                        next_depth = node.depth + 1
+                        rel_n = /instr/castWrap USize (prop_loc.rels.len ())
+                        ri = local USize 0
+                        while ri < rel_n.
+                            rel_id = prop_loc.rels.get (/instr/castWrap U32 ri) catch unreachable
+
+                            when prop_loc.kind == .cascade_down or prop_loc.kind == .both.
+                                srcs = relations.sourcesOfId node.entity rel_id
+                                si = local USize 0
+                                while si < srcs.len.
+                                    nb = srcs[si]
+                                    when not visited.contains nb, entities.isAlive nb.
+                                        visited.put nb true
+                                        queue.append QueueNode{ .entity = nb, .depth = next_depth }
+                                    si <- si + 1
+
+                            when prop_loc.kind == .bubble_up or prop_loc.kind == .both.
+                                dsts = relations.targetsOfId node.entity rel_id
+                                di = local USize 0
+                                while di < dsts.len.
+                                    nb = dsts[di]
+                                    when not visited.contains nb, entities.isAlive nb.
+                                        visited.put nb true
+                                        queue.append QueueNode{ .entity = nb, .depth = next_depth }
+                                    di <- di + 1
+
+                            ri <- ri + 1
+
+                .continue
+
+        private fireRawEntry : FireFn = fun
+            ctx_raw: ptr RM Opaque
+            event_id: EventId
+            target: EntityId
+            payload_raw: ptr RM Opaque
+            prop: Propagation
+            depth: U32
+        -> EventResult with [
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /host/Interop
+            /ctrl/Err
+        ].
+            ctx : ptr RM Ctx = /unsafe/eraseAction (/refl/bitCast ctx_raw)
+            bus : ptr RM Self = /unsafe/eraseAction (/refl/bitCast ctx.bus_raw)
+            bus.fireRawWith
+                ctx.slab
+                ctx.registry
+                ctx.entities
+                ctx.archetypes
+                ctx.relations
+                ctx.commands
+                ctx.cmd_alloc
+                event_id
+                target
+                payload_raw
+                prop
+                depth
+                ctx.fire_fn
+
+        ;;; Top-level entry point called by `World.fire` / `World.fireRaw`.
+        fireBus = fun
+            self: ptr RM Self
+            slab: ptr RM Slab
+            registry: ptr RM Reg
+            entities: ptr RM Ents
+            archetypes: ptr RM Archs
+            relations: ptr RM Rels
+            commands: ptr RM Cmds
+            event_id: EventId
+            target: EntityId
+            payload_raw: ptr RM Opaque
+            prop: Propagation
+            depth: U32
+        -> EventResult with [
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /mem/Alloc RM
+            /host/Interop
+            /ctrl/Err
+        ].
+            ;; Lazily allocate traversal and command scratch buffers on first event dispatch.
+            when self.scratch_buf.len == 0.
+                s_buf = /mem/alloc RM U8 default_scratch_bytes
+                self.scratch_buf <- s_buf
+                self.scratch <- ScratchAlloc.init s_buf
+            when self.cmd_buf.len == 0.
+                c_buf = /mem/alloc RM U8 default_cmd_scratch_bytes
+                self.cmd_buf <- c_buf
+                self.cmd_alloc <- ScratchAlloc.init c_buf
+
+            self.ensurePlans archetypes
+            entities.slots.ensureCapacity (entities.slots.len () + 256)
+
+            self.cmd_alloc.reset ()
+            defer self.cmd_alloc.reset ()
+            staged_cmds = /mem/create RM Cmds
+            defer /mem/destroy staged_cmds
+            staged_cmds.* <- Cmds.empty
+            res = self.fireRawWith
+                slab
+                registry
+                entities
+                archetypes
+                relations
+                staged_cmds
+                @self.cmd_alloc
+                event_id
+                target
+                payload_raw
+                prop
+                depth
+                fireRawEntry
+            unless staged_cmds.isEmpty ().
+                commands.appendFrom staged_cmds
+            res

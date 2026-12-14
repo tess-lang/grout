@@ -1,0 +1,237 @@
+;;; Freestanding unit tests for Layer 2 `AssetServer` (`/kit/asset`):
+;;; - Mounting embedded `'Constant` and heap-owned `.tesspack` bundles and single blobs
+;;; - Resolving `"res://..."` paths, bare paths, `AssetId`, and typed `/asset/Handle T`
+;;; - Priority shadowing across mounts and clean unmount fallback
+;;; - Atomic `reloadPackBytes` (corrupt input leaves prior pack intact; valid reload updates & bumps gens)
+;;; - Explicit path/mount invalidation and mounting `AssetServer` as a `MetaWorld` host `Resource`
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+asset = ~/asset
+ecs = ~/ecs
+
+private RelicDef = struct {
+    .name: /asset/RelStr = ""
+    .id: U32 = 0
+    .power: U32 = 0
+    .weight: F32 = 1.0
+}
+
+private ItemConfig = struct {
+    .id: U32 = 0
+    .power: U32 = 0
+    .weight: F32 = 1.0
+}
+
+private WrongConfig = struct {
+    .a: U64 = 0
+    .b: U64 = 0
+}
+
+private embedded_relic : ptr 'Constant RelicDef = /comptime/embedAsset "fixtures/relic.asset.tess"
+private embedded_note : ptr 'Constant slice U8 = "embedded-readme"
+
+private test_heap = shared (array 262144 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 262144]
+    fl.run body
+
+private writeU16Le = fun dst: ptr $R slice U8, off: USize, v: U16 -> () with [/mem/Write R].
+    dst[off] <- /instr/castWrap U8 v
+    dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+
+private writeU32Le = fun dst: ptr $R slice U8, off: USize, v: U32 -> () with [/mem/Write R].
+    dst[off] <- /instr/castWrap U8 v
+    dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+    dst[off + 2] <- /instr/castWrap U8 (v bshr 16)
+    dst[off + 3] <- /instr/castWrap U8 (v bshr 24)
+
+private writeU64Le = fun dst: ptr $R slice U8, off: USize, v: U64 -> () with [/mem/Write R].
+    writeU32Le dst off (/instr/castWrap U32 v)
+    writeU32Le dst (off + 4) (/instr/castWrap U32 (v bshr 32))
+
+;;; Build a valid 1-entry `.tesspack` containing a typed `ItemConfig` at `path`.
+private buildSingleItemPack = fun
+    path: ptr $Rp slice U8
+    item: ItemConfig
+    out: ptr $Ro (/mem/ArrayList 'Shared U8)
+-> () with [/mem/Read Rp, /mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+    ;; Layout: header (32B) + 1 dir entry (40B) + path + pad to 16B + ItemConfig payload.
+    path_off : USize = 72
+    after_path = path_off + path.len + 1
+    data_off = /mem/alignForwardT after_path (USize 16)
+    item_sz = /refl/sizeOf ItemConfig
+    total_sz = /mem/alignForwardT (data_off + item_sz) (USize 16)
+
+    out.clear ()
+    i = local USize 0
+    while i < total_sz.
+        out.append 0
+        i <- i + 1
+
+    s = out.slice ()
+    s[0] <- 'T'
+    s[1] <- 'E'
+    s[2] <- 'S'
+    s[3] <- 'S'
+    s[4] <- 'P'
+    s[5] <- 'A'
+    s[6] <- 'C'
+    s[7] <- 'K'
+    writeU32Le s 8 /asset/pack_version
+    writeU32Le s 12 0
+    writeU32Le s 16 1
+    writeU32Le s 20 32
+    writeU32Le s 24 (/instr/castWrap U32 total_sz)
+    writeU32Le s 28 16
+
+    aid = /asset/AssetId.fromPath path
+    writeU64Le s 32 (aid.raw ())
+    writeU64Le s 40 (/refl/layoutHash ItemConfig)
+    writeU32Le s 48 (/instr/castWrap U32 path_off)
+    writeU32Le s 52 (/instr/castWrap U32 path.len)
+    writeU32Le s 56 (/instr/castWrap U32 data_off)
+    writeU32Le s 60 (/instr/castWrap U32 item_sz)
+    writeU32Le s 64 (/instr/castWrap U32 item_sz)
+    writeU16Le s 68 (/instr/castWrap U16 (USize (/refl/alignOf ItemConfig)))
+    s[70] <- 1
+    s[71] <- 0
+
+    /mem/move s[path_off ..< path_off + path.len] path
+    loc = local item
+    item_bytes = /unsafe/eraseAction (/mem/asBytes @loc)
+    /mem/move s[data_off ..< data_off + item_sz] item_bytes
+
+test asset_server_packs_priority_and_handles = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        srv = local (asset/AssetServer 'Shared).init ()
+        defer srv.deinit ()
+
+        ;; Mount embedded typed asset (compiled via `/comptime/embedAsset`) & embedded raw blob.
+        m_emb = srv.mountEmbeddedTyped RelicDef "res://items/relic.asset.tess" embedded_relic 0
+        _ = srv.mountEmbeddedRaw "res://docs/readme.txt" embedded_note 0
+        /testing/expect. m_emb.isValid ()
+        /testing/expect. srv.contains "res://items/relic.asset.tess"
+        /testing/expect. srv.contains "items/relic.asset.tess"
+
+        h_relic = (/asset/Handle RelicDef).fromPath "res://items/relic.asset.tess"
+        relic_ref = srv.getTypedByHandle RelicDef h_relic
+        /testing/expect. relic_ref.isEmbedded ()
+        relic_ptr = relic_ref.asEmbedded () orelse /ctrl/fail 'TestFailed "expected embedded relic pointer"
+        /testing/expectEqualStrings "Sunstone Relic" (relic_ptr.name.asSlice ())
+        /testing/expectEqual (U32 99) relic_ptr.id
+        /testing/expectEqual (U32 500) relic_ptr.power
+
+        note_bytes = srv.getBytes "docs/readme.txt"
+        /testing/expect. note_bytes.eql "embedded-readme"
+
+        ;; Layout mismatch on embedded typed blob must fail cleanly.
+        bad_hash = local false
+        do
+            _ = srv.getTyped WrongConfig "res://items/relic.asset.tess"
+            ()
+        where
+            /ctrl/Err => fun _e. bad_hash <- true
+        /testing/expect bad_hash
+
+        ;; Mount base `.tesspack` at priority 0 and mod override `.tesspack` at priority 10.
+        base_pack = local (/mem/ArrayList 'Shared U8).empty
+        defer base_pack.deinit ()
+        buildSingleItemPack "items/sword.asset.tess" ItemConfig{ .id = 1, .power = 20, .weight = 3.0 } @base_pack
+
+        mod_pack = local (/mem/ArrayList 'Shared U8).empty
+        defer mod_pack.deinit ()
+        buildSingleItemPack "items/sword.asset.tess" ItemConfig{ .id = 1, .power = 85, .weight = 2.0 } @mod_pack
+
+        m_base = srv.mountPackBytes "base" (base_pack.slice ()) 0
+        h_sword = (/asset/Handle ItemConfig).fromPath "res://items/sword.asset.tess"
+        /testing/expectEqual (U32 20) (srv.getTypedByHandle ItemConfig h_sword).read().power
+
+        m_mod = srv.mountPackBytes "combat_mod" (mod_pack.slice ()) 10
+        /testing/expectEqual (U32 85) (srv.getTypedByHandle ItemConfig h_sword).read().power
+
+        ;; Unmounting higher-priority mod falls back cleanly to base pack.
+        /testing/expect. srv.unmount m_mod
+        /testing/expectEqual (U32 20) (srv.getTypedByHandle ItemConfig h_sword).read().power
+        /testing/expect. srv.mountInfo m_base is val bi and bi.active
+
+test asset_server_hot_reload_invalidation_and_ecs_resource = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        mw = local (ecs/MetaWorld 'Shared).init ()
+        defer (mw.deinit () catch ())
+        wp = mw.worldPtr ()
+
+        r_srv = wp.registerHostResource (asset/AssetServer 'Shared) "kit.AssetServer"
+        wp.insertHostResource r_srv ((asset/AssetServer 'Shared).init ())
+
+        srv = wp.getHostResource r_srv orelse /ctrl/fail 'TestFailed "expected AssetServer host resource"
+        defer srv.deinit ()
+
+        pack_v1 = local (/mem/ArrayList 'Shared U8).empty
+        defer pack_v1.deinit ()
+        buildSingleItemPack "items/shield.asset.tess" ItemConfig{ .id = 7, .power = 40, .weight = 5.0 } @pack_v1
+
+        m_id = srv.mountPackBytes "live_pack" (pack_v1.slice ()) 0
+        gen_v1 = srv.pathGeneration "res://items/shield.asset.tess"
+        epoch_v1 = srv.reloadEpoch ()
+        /testing/expectEqual (U32 40) (srv.getTyped ItemConfig "res://items/shield.asset.tess").read().power
+
+        ;; Corrupt reload must fail AND preserve v1 data intact.
+        corrupt = local [U8 0xDE, 0xAD, 0xBE, 0xEF]
+        corrupt_rejected = local false
+        do
+            _ = srv.reloadPackBytes m_id corrupt[0 ..< 4]
+            ()
+        where
+            /ctrl/Err => fun _e. corrupt_rejected <- true
+        /testing/expect corrupt_rejected
+        /testing/expectEqual (U32 40) (srv.getTyped ItemConfig "res://items/shield.asset.tess").read().power
+        /testing/expectEqual epoch_v1 (srv.reloadEpoch ())
+
+        ;; Valid v2 reload updates payload, bumps generation and epoch, and emits `.reloaded`.
+        srv.clearEvents ()
+        pack_v2 = local (/mem/ArrayList 'Shared U8).empty
+        defer pack_v2.deinit ()
+        buildSingleItemPack "items/shield.asset.tess" ItemConfig{ .id = 7, .power = 120, .weight = 4.0 } @pack_v2
+
+        new_mount_gen = srv.reloadPackBytes m_id (pack_v2.slice ())
+        /testing/expectEqual (U32 2) new_mount_gen
+        /testing/expectEqual (U32 120) (srv.getTyped ItemConfig "res://items/shield.asset.tess").read().power
+        /testing/expect. srv.pathGeneration "res://items/shield.asset.tess" > gen_v1
+        /testing/expect. srv.reloadEpoch () > epoch_v1
+        /testing/expectEqual (USize 1) (srv.eventsSlice ()).len
+        /testing/expect. (srv.eventsSlice ())[0].kind == .reloaded
+
+        ;; Explicit invalidation bumps generation and records `.invalidated` event.
+        gen_before_inv = srv.pathGeneration "res://items/shield.asset.tess"
+        gen_after_inv = srv.invalidatePath "res://items/shield.asset.tess"
+        /testing/expect. gen_after_inv > gen_before_inv
+        /testing/expectEqual (USize 2) (srv.eventsSlice ()).len
+        /testing/expect. (srv.eventsSlice ())[1].kind == .invalidated
+
+        ;; Synchronize `AssetRegistry` summary entity inside MetaWorld.
+        reg_e = wp.spawn ()
+        wp.add reg_e mw.handles.asset_registry ecs/AssetRegistry{
+            .mount_count = srv.activeMountCount ()
+            .asset_count = srv.totalEntryCount ()
+            .reload_epoch = srv.reloadEpoch ()
+        }
+        wp.flush ()
+        reg = wp.get reg_e mw.handles.asset_registry orelse unreachable
+        /testing/expectEqual (U32 1) reg.mount_count
+        /testing/expectEqual (U32 1) reg.asset_count
+        /testing/expectEqual (srv.reloadEpoch ()) reg.reload_epoch

@@ -1,0 +1,43 @@
+# `kit` — Portable Layer 2 App Kit for Tess
+
+First-party portable Layer 2 workspace package built on Tess Core (`tess/std`).
+Designed for native desktop (`x86_64` / `aarch64`) and browser (`wasm32`) hosts alike.
+
+## Module Map
+
+Import `kit` from another package via `package.tess`:
+
+```tess
+{
+    .name = "my_app"
+    .src = "src"
+    .entry = "src/main.tess"
+    .deps = {
+        .kit = "../kit"
+    }
+}
+```
+
+| Module | Status | Role |
+| --- | --- | --- |
+| `/kit/ecs` | Implemented (M5) | Multi-World archetypal SoA ECS (`World RM RSlab`), shared `SlabAllocator`, comptime `/refl` `TypeSchema`/`FieldSchema`, `Resource` singletons, entity/subtree transfer, self-describing world snapshots, Host `MetaWorld`, and `effect [/attr/abi "kit.ecs"]`. |
+| `/kit/asset` | Implemented (M5) | Layer 2 `AssetServer RM` resource mounting `.tesspack` bundles & embedded blobs, resolving `res://` handles with priority shadowing, and atomic hot-reload invalidation. |
+| `/kit/mod` | Scaffolded (M6) | Two-tier guest mod manifest (`mod.data.tess` / `tess.mod`) and `declare` -> `wire` -> `ready` orchestrator. |
+| `/kit/app` | Scaffolded (M6) | Concrete realtime app schedules (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`). |
+| `/kit/reload` | Scaffolded (M7) | Unified guest/host hot reload and `/refl` `FieldSchema` migration. |
+| `/kit/gfx` | Scaffolded (M8) | Portable shader/resource loader contract across Vulkan and WebGPU. |
+| `/kit/window` | Scaffolded (M8) | Zero-external-dep desktop windowing (vendored GLFW 3.4) and browser canvas shim. |
+
+## Verification Commands
+
+```sh
+# Run unit tests on native and wasm32
+(cd kit && ../tess/tess-out/bin/tess test --target=native --stdlib-root ../tess/std)
+(cd kit && ../tess/tess-out/bin/tess test --target=wasm32 --stdlib-root ../tess/std)
+
+# Run default build script (native + wasm32 tests)
+(cd kit && ../tess/tess-out/bin/tess build --stdlib-root ../tess/std)
+
+# Verify canonical formatting
+(cd kit && ../tess/tess-out/bin/tess fmt --check src test build.tess package.tess)
+```

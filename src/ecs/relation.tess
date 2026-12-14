@@ -1,0 +1,282 @@
+;;; Non-fragmenting bidirectional typed entity-to-entity relationship store (`RelationStore`).
+;;;
+;;; `.exclusive` relations replace any prior target in both forward and reverse indices;
+;;; `.multi` relations store deduplicated many-to-many edges; `removeAllForEntity` removes
+;;; all incident edges in O(incident edges) on despawn.
+
+EntityId = ~/ecs/types/EntityId
+RelationId = ~/ecs/types/RelationId
+Relation = ~/ecs/types/Relation
+
+;;; Composite map key `(entity, relation)` indexing forward and reverse adjacency lists.
+public RelationKey = newtype struct {
+    ;;; Subject or target entity.
+    .entity: EntityId
+    ;;; Relationship identifier.
+    .rel: RelationId
+} with
+    instance /ops/Eq Self.
+        eq = fun a, b.
+            a.entity.raw () == b.entity.raw () and a.rel.raw () == b.rel.raw ()
+
+    instance /hash/Hash Self.
+        hash = fun k.
+            h = /hash/fnvMixU64 /hash/fnv_offset (k.entity.raw ())
+            /hash/fnvMixU32 h (k.rel.raw ())
+        eql = fun a, b.
+            a.entity.raw () == b.entity.raw () and a.rel.raw () == b.rel.raw ()
+
+;;; Bidirectional adjacency index for entity-to-entity relationships in region `RM`.
+public RelationStore = fun RM: Region -> Type.
+    EntityList = /mem/ArrayList RM EntityId
+    EntityListPool = /mem/ArrayList RM EntityList
+    RelIdList = /mem/ArrayList RM RelationId
+    RelIdListPool = /mem/ArrayList RM RelIdList
+    RelKeyIndexMap = /mem/HashMap RM RelationKey U32
+    EntityRelIndexMap = /mem/HashMap RM EntityId U32
+
+    entityListContains = fun list: ptr RM EntityList, e: EntityId -> Bool with [/mem/Read RM].
+        sl = list.slice ()
+        i = local USize 0
+        while i < sl.len.
+            when sl[i].raw () == e.raw (). return true
+            i <- i + 1
+        false
+
+    entityListRemove = fun list: ptr RM EntityList, e: EntityId -> Bool with [/mem/ReadWrite RM].
+        n = list.len ()
+        i = local USize 0
+        while i < n.
+            cur = list.get i catch unreachable
+            when cur.raw () == e.raw ().
+                list.swapRemove i catch unreachable
+                return true
+            i <- i + 1
+        false
+
+    relIdListAppendUnique = fun list: ptr RM RelIdList, rel_id: RelationId -> ()
+        with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            sl = list.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].raw () == rel_id.raw (). return
+                i <- i + 1
+            list.append rel_id
+
+    newtype struct {
+        .edge_lists: EntityListPool = EntityListPool.empty
+        .forward: RelKeyIndexMap = RelKeyIndexMap.empty
+        .reverse: RelKeyIndexMap = RelKeyIndexMap.empty
+        .rel_id_lists: RelIdListPool = RelIdListPool.empty
+        .out_rels: EntityRelIndexMap = EntityRelIndexMap.empty
+        .in_rels: EntityRelIndexMap = EntityRelIndexMap.empty
+    } with
+        ;;; Empty relationship store.
+        empty = Self{}
+
+        ;;; Release all edge lists and index maps.
+        deinit = fun self: ptr $R Self -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            en = self.edge_lists.len ()
+            ei = local USize 0
+            while ei < en.
+                lp = self.edge_lists.getPtr ei catch unreachable
+                lp.deinit ()
+                ei <- ei + 1
+
+            rn = self.rel_id_lists.len ()
+            ri = local USize 0
+            while ri < rn.
+                rp = self.rel_id_lists.getPtr ri catch unreachable
+                rp.deinit ()
+                ri <- ri + 1
+
+            self.edge_lists.deinit ()
+            self.forward.deinit ()
+            self.reverse.deinit ()
+            self.rel_id_lists.deinit ()
+            self.out_rels.deinit ()
+            self.in_rels.deinit ()
+
+        private getOrCreateForwardList = fun self: ptr $R Self, key: RelationKey -> ptr RM EntityList
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when self.forward.get key is val idx.
+                    return self.edge_lists.getPtr (/instr/castWrap USize idx) catch unreachable
+                new_idx = /instr/castWrap U32 (self.edge_lists.len ())
+                self.edge_lists.append EntityList.empty
+                self.forward.put key new_idx
+                self.edge_lists.getPtr (/instr/castWrap USize new_idx) catch unreachable
+
+        private getOrCreateReverseList = fun self: ptr $R Self, key: RelationKey -> ptr RM EntityList
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when self.reverse.get key is val idx.
+                    return self.edge_lists.getPtr (/instr/castWrap USize idx) catch unreachable
+                new_idx = /instr/castWrap U32 (self.edge_lists.len ())
+                self.edge_lists.append EntityList.empty
+                self.reverse.put key new_idx
+                self.edge_lists.getPtr (/instr/castWrap USize new_idx) catch unreachable
+
+        private trackOutRel = fun self: ptr $R Self, src: EntityId, rel_id: RelationId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when self.out_rels.get src is val idx.
+                    lp = self.rel_id_lists.getPtr (/instr/castWrap USize idx) catch unreachable
+                    relIdListAppendUnique lp rel_id
+                    return
+                new_idx = /instr/castWrap U32 (self.rel_id_lists.len ())
+                self.rel_id_lists.append RelIdList.empty
+                self.out_rels.put src new_idx
+                lp = self.rel_id_lists.getPtr (/instr/castWrap USize new_idx) catch unreachable
+                lp.append rel_id
+
+        private trackInRel = fun self: ptr $R Self, dst: EntityId, rel_id: RelationId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when self.in_rels.get dst is val idx.
+                    lp = self.rel_id_lists.getPtr (/instr/castWrap USize idx) catch unreachable
+                    relIdListAppendUnique lp rel_id
+                    return
+                new_idx = /instr/castWrap U32 (self.rel_id_lists.len ())
+                self.rel_id_lists.append RelIdList.empty
+                self.in_rels.put dst new_idx
+                lp = self.rel_id_lists.getPtr (/instr/castWrap USize new_idx) catch unreachable
+                lp.append rel_id
+
+        ;;; Return the slice of relation IDs with outgoing edges from `src`.
+        outgoingRelsOf = fun self: ptr $R Self, src: EntityId -> ptr RM slice RelationId
+            with [/mem/Read R, /mem/Read RM].
+                when self.out_rels.get src is val idx.
+                    lp = self.rel_id_lists.getPtr (/instr/castWrap USize idx) catch unreachable
+                    return lp.slice ()
+                /mem/emptySlice RM RelationId
+
+        ;;; Return all outgoing targets of `(src, rel_id)`.
+        targetsOfId = fun self: ptr $R Self, src: EntityId, rel_id: RelationId -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM].
+                when self.forward.get RelationKey{ .entity = src, .rel = rel_id } is val idx.
+                    lp = self.edge_lists.getPtr (/instr/castWrap USize idx) catch unreachable
+                    return lp.slice ()
+                /mem/emptySlice RM EntityId
+
+        ;;; Return all outgoing targets of `(src, rel)`.
+        targetsOf = fun self: ptr $R Self, src: EntityId, rel: Relation -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM].
+                self.targetsOfId src rel.id
+
+        ;;; Return the single target of an exclusive (or first target of a multi) relation.
+        targetOf = fun self: ptr $R Self, src: EntityId, rel: Relation -> opt EntityId
+            with [/mem/Read R, /mem/Read RM].
+                sl = self.targetsOfId src rel.id
+                when sl.len == 0. return null
+                sl[0]
+
+        ;;; Return all incoming sources targeting `(dst, rel_id)`.
+        sourcesOfId = fun self: ptr $R Self, dst: EntityId, rel_id: RelationId -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM].
+                when self.reverse.get RelationKey{ .entity = dst, .rel = rel_id } is val idx.
+                    lp = self.edge_lists.getPtr (/instr/castWrap USize idx) catch unreachable
+                    return lp.slice ()
+                /mem/emptySlice RM EntityId
+
+        ;;; Return all incoming sources targeting `(dst, rel)`.
+        sourcesOf = fun self: ptr $R Self, dst: EntityId, rel: Relation -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM].
+                self.sourcesOfId dst rel.id
+
+        ;;; Return `true` when directed edge `src --rel--> dst` exists.
+        hasEdge = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> Bool
+            with [/mem/Read R, /mem/Read RM].
+                sl = self.targetsOfId src rel.id
+                i = local USize 0
+                while i < sl.len.
+                    when sl[i].raw () == dst.raw (). return true
+                    i <- i + 1
+                false
+
+        ;;; Remove a single directed edge `src --rel_id--> dst` from forward and reverse indices.
+        unlinkById = fun self: ptr $R Self, src: EntityId, rel_id: RelationId, dst: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM].
+                when self.forward.get RelationKey{ .entity = src, .rel = rel_id } is val fidx.
+                    flp = self.edge_lists.getPtr (/instr/castWrap USize fidx) catch unreachable
+                    _ = entityListRemove flp dst
+                when self.reverse.get RelationKey{ .entity = dst, .rel = rel_id } is val ridx.
+                    rlp = self.edge_lists.getPtr (/instr/castWrap USize ridx) catch unreachable
+                    _ = entityListRemove rlp src
+
+        ;;; Remove directed edge `src --rel--> dst`.
+        unlink = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM].
+                self.unlinkById src rel.id dst
+
+        ;;; Remove all outgoing edges `(src, rel_id, *)`.
+        unlinkAllById = fun self: ptr $R Self, src: EntityId, rel_id: RelationId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM].
+                when self.forward.get RelationKey{ .entity = src, .rel = rel_id } is val fidx.
+                    flp = self.edge_lists.getPtr (/instr/castWrap USize fidx) catch unreachable
+                    n = flp.len ()
+                    i = local USize 0
+                    while i < n.
+                        dst = flp.get i catch unreachable
+                        when self.reverse.get RelationKey{ .entity = dst, .rel = rel_id } is val ridx.
+                            rlp = self.edge_lists.getPtr (/instr/castWrap USize ridx) catch unreachable
+                            _ = entityListRemove rlp src
+                        i <- i + 1
+                    flp.clear ()
+
+        ;;; Remove all outgoing edges `(src, rel, *)`.
+        unlinkAll = fun self: ptr $R Self, src: EntityId, rel: Relation -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM].
+                self.unlinkAllById src rel.id
+
+        ;;; Add directed edge `src --rel--> dst`.
+        link = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when rel.kind == .exclusive.
+                    when self.targetOf src rel is val existing, existing.raw () == dst.raw ().
+                        return
+                    self.unlinkAllById src rel.id
+
+                fwd = self.getOrCreateForwardList RelationKey{ .entity = src, .rel = rel.id }
+                when entityListContains fwd dst. return
+                fwd.append dst
+
+                rev = self.getOrCreateReverseList RelationKey{ .entity = dst, .rel = rel.id }
+                unless entityListContains rev src.
+                    rev.append src
+
+                self.trackOutRel src rel.id
+                self.trackInRel dst rel.id
+
+        ;;; Remove every outgoing and incoming edge touching `e`.
+        removeAllForEntity = fun self: ptr $R Self, e: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM].
+                when self.out_rels.get e is val out_idx.
+                    out_list = self.rel_id_lists.getPtr (/instr/castWrap USize out_idx) catch unreachable
+                    n = out_list.len ()
+                    i = local USize 0
+                    while i < n.
+                        rel_id = out_list.get i catch unreachable
+                        self.unlinkAllById e rel_id
+                        i <- i + 1
+                    out_list.clear ()
+
+                when self.in_rels.get e is val in_idx.
+                    in_list = self.rel_id_lists.getPtr (/instr/castWrap USize in_idx) catch unreachable
+                    n = in_list.len ()
+                    i = local USize 0
+                    while i < n.
+                        rel_id = in_list.get i catch unreachable
+                        when self.reverse.get RelationKey{ .entity = e, .rel = rel_id } is val ridx.
+                            rlp = self.edge_lists.getPtr (/instr/castWrap USize ridx) catch unreachable
+                            rn = rlp.len ()
+                            ri = local USize 0
+                            while ri < rn.
+                                src = rlp.get ri catch unreachable
+                                when self.forward.get RelationKey{ .entity = src, .rel = rel_id } is val fidx.
+                                    flp = self.edge_lists.getPtr (/instr/castWrap USize fidx) catch unreachable
+                                    _ = entityListRemove flp e
+                                ri <- ri + 1
+                            rlp.clear ()
+                        i <- i + 1
+                    in_list.clear ()

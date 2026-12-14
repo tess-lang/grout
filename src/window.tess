@@ -1,0 +1,7 @@
+;;; Layer 2 portable windowing and input module (`/kit/window`).
+;;;
+;;; Placeholder facade reserved for Milestone 8 (vendored GLFW 3.4 on desktop and browser
+;;; canvas/input backend on `wasm32`).
+
+;;; Version tag of the `/kit/window` module contract.
+public module_version : U32 = 0

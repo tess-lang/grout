@@ -1,0 +1,457 @@
+;;; Self-describing binary snapshot codec (`serializeWorld` / `deserializeWorld`) for `World RM RSlab`.
+;;;
+;;; Produces deterministic little-endian snapshots (`"KITWORLD"` v1) embedding full `/refl`-derived
+;;; `TypeSchema` records for every portable component and singleton resource, dense SoA archetype
+;;; tables, and live entity-to-entity relationship edges. Host-only components and resources are
+;;; excluded so Simulation World snapshots remain completely pure and target-neutral.
+
+EntityId = ~/ecs/types/EntityId
+WorldId = ~/ecs/types/WorldId
+ComponentId = ~/ecs/types/ComponentId
+ResourceId = ~/ecs/types/ResourceId
+RelationId = ~/ecs/types/RelationId
+ArchetypeId = ~/ecs/types/ArchetypeId
+Relation = ~/ecs/types/Relation
+RelationKind = ~/ecs/types/RelationKind
+SlabAllocator = ~/ecs/slab/SlabAllocator
+TypeSchema = ~/ecs/schema/TypeSchema
+TypeRegistry = ~/ecs/registry/TypeRegistry
+ArchetypeStore = ~/ecs/archetype/ArchetypeStore
+EntityAllocator = ~/ecs/commands/EntityAllocator
+RelationStore = ~/ecs/relation/RelationStore
+ResourceStore = ~/ecs/resources/ResourceStore
+
+;;; Eight-byte snapshot file header magic (`"KITWORLD"`).
+public snapshot_magic : ptr 'Constant slice U8 = "KITWORLD"
+
+;;; Current snapshot binary format version.
+public snapshot_version : U32 = 1
+
+;;; Decoded header summary of a `"KITWORLD"` binary snapshot.
+public SnapshotHeader = struct {
+    ;;; Format version (`snapshot_version`).
+    .version: U32 = 0
+    ;;; Source `WorldId` recorded when the snapshot was written.
+    .world_id: WorldId = WorldId.invalid
+    ;;; Reserved header flags (`0`).
+    .flags: U32 = 0
+    ;;; Total number of serialized alive entities.
+    .entity_count: U32 = 0
+}
+
+private appendU32Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+        out.append (/instr/castWrap U8 (v bshr 16))
+        out.append (/instr/castWrap U8 (v bshr 24))
+
+private appendU64Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        appendU32Le out (/instr/castWrap U32 v)
+        appendU32Le out (/instr/castWrap U32 (v bshr 32))
+
+private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        when pos.* >= src.len.
+            /ctrl/fail 'CorruptSnapshot "unexpected end of world snapshot"
+        b = src[pos.*]
+        pos.* <- pos.* + 1
+        b
+
+private readU32LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U32
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        b0 = readU8Checked src pos
+        b1 = readU8Checked src pos
+        b2 = readU8Checked src pos
+        b3 = readU8Checked src pos
+        U32 b0 bor (U32 b1 bshl 8) bor (U32 b2 bshl 16) bor (U32 b3 bshl 24)
+
+private readU64LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U64
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        lo = readU32LeChecked src pos
+        hi = readU32LeChecked src pos
+        U64 lo bor (U64 hi bshl 32)
+
+private readBytesChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize, len: USize -> ptr R slice U8
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        when len > src.len - pos.*.
+            /ctrl/fail 'CorruptSnapshot "snapshot payload extends past end of buffer"
+        start = pos.*
+        pos.* <- start + len
+        src[start ..< start + len]
+
+private sortCompIdsAsc = fun ids: ptr $R slice ComponentId -> () with [/mem/ReadWrite R].
+    i = local USize 1
+    while i < ids.len.
+        key = ids[i]
+        j = local i
+        while j > 0, ids[j - 1].raw () > key.raw ().
+            ids[j] <- ids[j - 1]
+            j <- j - 1
+        ids[j] <- key
+        i <- i + 1
+
+;;; Validate and parse the 24-byte `"KITWORLD"` snapshot header without modifying any world.
+public inspectSnapshotHeader = fun bytes: ptr $R slice U8 -> SnapshotHeader
+    with [/mem/Read R, /ctrl/Err].
+        when bytes.len < 24.
+            /ctrl/fail 'CorruptSnapshot "snapshot buffer smaller than 24-byte header"
+        unless /str/eql bytes[0 ..< 8] snapshot_magic.
+            /ctrl/fail 'InvalidSnapshotMagic "invalid world snapshot magic"
+        pos = local USize 8
+        ver = readU32LeChecked bytes @pos
+        when ver != snapshot_version.
+            /ctrl/fail 'UnsupportedSnapshotVersion "unsupported world snapshot version"
+        wid = WorldId (readU32LeChecked bytes @pos)
+        flags = readU32LeChecked bytes @pos
+        when flags != 0.
+            /ctrl/fail 'CorruptSnapshot "unsupported non-zero world snapshot flags"
+        ecount = readU32LeChecked bytes @pos
+        SnapshotHeader{
+            .version = ver
+            .world_id = wid
+            .flags = flags
+            .entity_count = ecount
+        }
+
+;;; Serialize the portable state of a world's stores into a self-describing binary snapshot in `out`.
+public serializeWorldStores = fun
+    world_id: WorldId
+    slab: ptr $RS (SlabAllocator $RM $RSlab)
+    registry: ptr $RR (TypeRegistry RM)
+    entities: ptr $RE (EntityAllocator RM)
+    archetypes: ptr $RA (ArchetypeStore RM RSlab)
+    relations: ptr $RRel (RelationStore RM)
+    resources: ptr $RRes (ResourceStore RM RSlab)
+    out: ptr $Ro (/mem/ArrayList RM U8)
+-> () with [
+    /mem/Read RS
+    /mem/Read RR
+    /mem/Read RE
+    /mem/Read RA
+    /mem/Read RRel
+    /mem/Read RRes
+    /mem/Read RSlab
+    /mem/ReadWrite Ro
+    /mem/ReadWrite RM
+    /mem/Alloc RM
+    /ctrl/Err
+].
+    ;; Header: magic(8) + version(4) + world_id(4) + flags(4) + entity_count(4)
+    out.appendSlice snapshot_magic
+    appendU32Le out snapshot_version
+    appendU32Le out (world_id.raw ())
+    appendU32Le out 0
+    appendU32Le out (entities.aliveCount ())
+
+    ;; Section 1: Portable component schemas and dense `comp_id -> snap_comp_idx` map.
+    comp_to_snap = local (/mem/HashMap RM ComponentId U32).empty
+    defer comp_to_snap.deinit ()
+    portable_comps = local (/mem/ArrayList RM ComponentId).empty
+    defer portable_comps.deinit ()
+
+    comp_n = registry.componentCount ()
+    ci = local U32 0
+    while ci < comp_n.
+        cid = ComponentId ci
+        info = registry.getComponentInfo cid
+        when info.is_portable.
+            snap_idx = /instr/castWrap U32 (portable_comps.len ())
+            portable_comps.append cid
+            comp_to_snap.put cid snap_idx
+        ci <- ci + 1
+
+    appendU32Le out (/instr/castWrap U32 (portable_comps.len ()))
+    pci = local USize 0
+    while pci < portable_comps.len ().
+        cid = portable_comps.get pci catch unreachable
+        sc = registry.getComponentSchema cid
+        sc.encodeBinary out
+        pci <- pci + 1
+
+    ;; Section 2: Live portable singleton resources (schema + raw payload bytes).
+    live_res_slots = local (/mem/ArrayList RM USize).empty
+    defer live_res_slots.deinit ()
+    rslot_n = resources.slots.len ()
+    ri = local USize 0
+    while ri < rslot_n.
+        sp = resources.slots.get ri catch unreachable
+        when sp.present, sp.is_portable.
+            live_res_slots.append ri
+        ri <- ri + 1
+
+    appendU32Le out (/instr/castWrap U32 (live_res_slots.len ()))
+    lri = local USize 0
+    while lri < live_res_slots.len ().
+        sidx = live_res_slots.get lri catch unreachable
+        sp = resources.slots.get sidx catch unreachable
+        sc = registry.getResourceSchema sp.res_id
+        sc.encodeBinary out
+        appendU32Le out sp.size
+        when sp.size > 0.
+            out.appendSlice (slab.rawSlice sp.slab_offset sp.size)
+        lri <- lri + 1
+
+    ;; Section 3: Registered relation definitions.
+    rel_n = registry.relationCount ()
+    appendU32Le out rel_n
+    rli = local U32 0
+    while rli < rel_n.
+        rinfo = registry.getRelationInfo (RelationId rli)
+        rname = registry.nameSlice rinfo.name_off rinfo.name_len
+        appendU32Le out (/instr/castWrap U32 rname.len)
+        out.appendSlice rname
+        out.append (U8 rinfo.kind)
+        rli <- rli + 1
+
+    ;; Section 4: Non-empty archetypes (SoA entity IDs and portable component columns).
+    non_empty_archs = local (/mem/ArrayList RM ArchetypeId).empty
+    defer non_empty_archs.deinit ()
+    arch_n = archetypes.len ()
+    ai = local U32 0
+    while ai < arch_n.
+        aid = ArchetypeId ai
+        arch = archetypes.getPtr aid
+        when arch.count > 0.
+            non_empty_archs.append aid
+        ai <- ai + 1
+
+    appendU32Le out (/instr/castWrap U32 (non_empty_archs.len ()))
+    port_cols = local (/mem/ArrayList RM USize).empty
+    defer port_cols.deinit ()
+    nai = local USize 0
+    while nai < non_empty_archs.len ().
+        aid = non_empty_archs.get nai catch unreachable
+        arch = archetypes.getPtr aid
+        port_cols.clear ()
+        cn = arch.columns.len ()
+        col_i = local USize 0
+        while col_i < cn.
+            col = arch.columns.get col_i catch unreachable
+            when comp_to_snap.get col.comp_id != null.
+                port_cols.append col_i
+            col_i <- col_i + 1
+
+        appendU32Le out arch.count
+        appendU32Le out (/instr/castWrap U32 (port_cols.len ()))
+        pc_i = local USize 0
+        while pc_i < port_cols.len ().
+            c_idx = port_cols.get pc_i catch unreachable
+            col = arch.columns.get c_idx catch unreachable
+            snap_c = comp_to_snap.get col.comp_id orelse unreachable
+            appendU32Le out snap_c
+            pc_i <- pc_i + 1
+
+        ents_sl = arch.entitySlice slab
+        ei = local USize 0
+        while ei < ents_sl.len.
+            appendU64Le out (ents_sl[ei].raw ())
+            ei <- ei + 1
+
+        pc_j = local USize 0
+        while pc_j < port_cols.len ().
+            c_idx = port_cols.get pc_j catch unreachable
+            col = arch.columns.get c_idx catch unreachable
+            byte_len = arch.count * col.elem_size
+            appendU32Le out byte_len
+            when byte_len > 0.
+                out.appendSlice (slab.rawSlice col.slab_offset byte_len)
+            pc_j <- pc_j + 1
+
+        nai <- nai + 1
+
+    ;; Section 5: Live relationship edges between alive entities.
+    EdgeRec = struct {
+        .src: U64
+        .rel_idx: U32
+        .dst: U64
+    }
+    edge_list = local (/mem/ArrayList RM EdgeRec).empty
+    defer edge_list.deinit ()
+
+    eai = local USize 0
+    while eai < non_empty_archs.len ().
+        aid = non_empty_archs.get eai catch unreachable
+        arch = archetypes.getPtr aid
+        ents_sl = arch.entitySlice slab
+        ei = local USize 0
+        while ei < ents_sl.len.
+            src_e = ents_sl[ei]
+            out_rels = relations.outgoingRelsOf src_e
+            ori = local USize 0
+            while ori < out_rels.len.
+                rel_id = out_rels[ori]
+                targets = relations.targetsOfId src_e rel_id
+                ti = local USize 0
+                while ti < targets.len.
+                    dst_e = targets[ti]
+                    when entities.isAlive dst_e.
+                        edge_list.append EdgeRec{
+                            .src = src_e.raw ()
+                            .rel_idx = rel_id.raw ()
+                            .dst = dst_e.raw ()
+                        }
+                    ti <- ti + 1
+                ori <- ori + 1
+            ei <- ei + 1
+        eai <- eai + 1
+
+    appendU32Le out (/instr/castWrap U32 (edge_list.len ()))
+    eli = local USize 0
+    while eli < edge_list.len ().
+        er = edge_list.get eli catch unreachable
+        appendU64Le out er.src
+        appendU32Le out er.rel_idx
+        appendU64Le out er.dst
+        eli <- eli + 1
+
+;;; Deserialize a `"KITWORLD"` binary snapshot into `world`'s stores, returning `old -> new` `EntityId` remappings.
+public deserializeWorldStores = fun
+    world_id: WorldId
+    slab: ptr $RS (SlabAllocator $RM $RSlab)
+    registry: ptr $RR (TypeRegistry RM)
+    entities: ptr $RE (EntityAllocator RM)
+    archetypes: ptr $RA (ArchetypeStore RM RSlab)
+    relations: ptr $RRel (RelationStore RM)
+    resources: ptr $RRes (ResourceStore RM RSlab)
+    bytes: ptr $RB slice U8
+    remap_out: ptr $RMap (/mem/HashMap RM EntityId EntityId)
+-> SnapshotHeader with [
+    /mem/Read RB
+    /mem/ReadWrite RS
+    /mem/ReadWrite RR
+    /mem/ReadWrite RE
+    /mem/ReadWrite RA
+    /mem/ReadWrite RRel
+    /mem/ReadWrite RRes
+    /mem/ReadWrite RMap
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /ctrl/Err
+].
+    hdr = inspectSnapshotHeader bytes
+    pos = local USize 24
+
+    ;; Section 1: Component schemas -> local `ComponentId`s.
+    snap_comp_count = USize (readU32LeChecked bytes @pos)
+    snap_to_comp = local (/mem/ArrayList RM ComponentId).empty
+    defer snap_to_comp.deinit ()
+    ci = local USize 0
+    while ci < snap_comp_count.
+        sc = (TypeSchema RM).decodeBinary bytes @pos
+        cid = registry.registerComponentWithSchema sc
+        snap_to_comp.append cid
+        ci <- ci + 1
+
+    ;; Section 2: Portable singleton resources.
+    snap_res_count = USize (readU32LeChecked bytes @pos)
+    ri = local USize 0
+    while ri < snap_res_count.
+        sc = (TypeSchema RM).decodeBinary bytes @pos
+        rid = registry.registerResourceWithSchema sc
+        payload_len = USize (readU32LeChecked bytes @pos)
+        payload = readBytesChecked bytes @pos payload_len
+        resources.insertRaw slab world_id registry rid payload
+        ri <- ri + 1
+
+    ;; Section 3: Relation definitions -> local `Relation` handles.
+    snap_rel_count = USize (readU32LeChecked bytes @pos)
+    snap_to_rel = local (/mem/ArrayList RM Relation).empty
+    defer snap_to_rel.deinit ()
+    rli = local USize 0
+    while rli < snap_rel_count.
+        rname_len = USize (readU32LeChecked bytes @pos)
+        rname = readBytesChecked bytes @pos rname_len
+        rkind_raw = readU8Checked bytes @pos
+        rkind : RelationKind = match rkind_raw.
+            0 => .exclusive
+            1 => .multi
+            _ => /ctrl/fail 'CorruptSnapshot "invalid RelationKind in world snapshot"
+        rel = registry.registerRelation rname rkind
+        snap_to_rel.append rel
+        rli <- rli + 1
+
+    ;; Section 4: Archetypes & SoA component data.
+    arch_count = USize (readU32LeChecked bytes @pos)
+    col_cids = local (/mem/ArrayList RM ComponentId).empty
+    defer col_cids.deinit ()
+    sorted_cids = local (/mem/ArrayList RM ComponentId).empty
+    defer sorted_cids.deinit ()
+    new_ents = local (/mem/ArrayList RM EntityId).empty
+    defer new_ents.deinit ()
+    new_rows = local (/mem/ArrayList RM U32).empty
+    defer new_rows.deinit ()
+
+    ai = local USize 0
+    while ai < arch_count.
+        row_count = readU32LeChecked bytes @pos
+        col_count = USize (readU32LeChecked bytes @pos)
+        col_cids.clear ()
+        sorted_cids.clear ()
+        c_i = local USize 0
+        while c_i < col_count.
+            snap_ci = USize (readU32LeChecked bytes @pos)
+            when snap_ci >= snap_to_comp.len ().
+                /ctrl/fail 'CorruptSnapshot "archetype column references out-of-range component schema"
+            cid = snap_to_comp.get snap_ci catch unreachable
+            col_cids.append cid
+            sorted_cids.append cid
+            c_i <- c_i + 1
+
+        sortCompIdsAsc (sorted_cids.slice ())
+        dst_arch_id = archetypes.getOrCreate (sorted_cids.slice ()) registry
+
+        new_ents.clear ()
+        new_rows.clear ()
+        r_i = local U32 0
+        while r_i < row_count.
+            old_e = EntityId (readU64LeChecked bytes @pos)
+            new_e = entities.reserve ()
+            dst_arch = archetypes.getPtr dst_arch_id
+            row = dst_arch.pushEntityRow slab world_id new_e
+            entities.activate new_e dst_arch_id row
+            remap_out.put old_e new_e
+            new_ents.append new_e
+            new_rows.append row
+            r_i <- r_i + 1
+
+        c_j = local USize 0
+        while c_j < col_count.
+            col_bytes_len = USize (readU32LeChecked bytes @pos)
+            col_bytes = readBytesChecked bytes @pos col_bytes_len
+            cid = col_cids.get c_j catch unreachable
+            cinfo = registry.getComponentInfo cid
+            expected_bytes = USize row_count * USize cinfo.size
+            when col_bytes_len != expected_bytes.
+                /ctrl/fail 'CorruptSnapshot "archetype column byte size mismatch"
+            when cinfo.size > 0.
+                dst_arch = archetypes.getPtr dst_arch_id
+                dst_col_idx = dst_arch.findColumn cid orelse unreachable
+                esize = USize cinfo.size
+                rr = local USize 0
+                while rr < USize row_count.
+                    row = new_rows.get rr catch unreachable
+                    src_slice = col_bytes[rr * esize ..< (rr + 1) * esize]
+                    dst_arch.writeColumnRaw slab dst_col_idx row src_slice
+                    rr <- rr + 1
+            c_j <- c_j + 1
+
+        ai <- ai + 1
+
+    ;; Section 5: Relationship edges remapped to new `EntityId`s.
+    edge_count = USize (readU32LeChecked bytes @pos)
+    ei = local USize 0
+    while ei < edge_count.
+        old_src = EntityId (readU64LeChecked bytes @pos)
+        snap_ri = USize (readU32LeChecked bytes @pos)
+        old_dst = EntityId (readU64LeChecked bytes @pos)
+        when snap_ri >= snap_to_rel.len ().
+            /ctrl/fail 'CorruptSnapshot "relation edge references out-of-range relation definition"
+        rel = snap_to_rel.get snap_ri catch unreachable
+        when remap_out.get old_src is val new_src, remap_out.get old_dst is val new_dst.
+            relations.link new_src rel new_dst
+        ei <- ei + 1
+
+    hdr

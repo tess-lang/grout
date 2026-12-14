@@ -1,0 +1,13 @@
+RelicDef = struct {
+    .name: /asset/RelStr = ""
+    .id: U32 = 0
+    .power: U32 = 0
+    .weight: F32 = 1.0
+}
+
+RelicDef{
+    .name = "Sunstone Relic"
+    .id = 99
+    .power = 500
+    .weight = 2.5
+}

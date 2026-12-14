@@ -1,0 +1,374 @@
+;;; Host/App Meta-World (`MetaWorld RM`, canonical host alias `HostMetaWorld = MetaWorld 'C`)
+;;; backed by `World RM RM`.
+;;;
+;;; Models the running application itself as ECS entities—loaded extensions, OS windows,
+;;; active simulation worlds, capability permission policies, registered hooks, loaded asset
+;;; packs, and the asset registry—connected via `DependsOn`, `OwnedBy`, `OverridesHook`, and
+;;; `ProvidesCap` relations so inspection, validation, and clean mod unload are relational queries.
+
+EntityId = ~/ecs/types/EntityId
+WorldId = ~/ecs/types/WorldId
+Component = ~/ecs/types/Component
+Relation = ~/ecs/types/Relation
+Priority = ~/ecs/types/Priority
+World = ~/ecs/world/World
+
+;;; Fixed-capacity inline UTF-8 label (up to 64 bytes) with target-invariant portable layout.
+public ShortName = newtype struct {
+    ;;; Inline UTF-8 byte buffer.
+    .buf: /mem/BoundedArray U8 64 = (/mem/BoundedArray U8 64).empty
+} with
+    ;;; Empty label.
+    empty = Self{}
+
+    ;;; Construct a `ShortName` from a UTF-8 slice (truncating cleanly at 64 bytes if longer).
+    fromSlice = fun s: ptr $R slice U8 -> Self with [/mem/Read R].
+        out = local Self{}
+        n = if s.len > 64. USize 64 else s.len
+        i = local USize 0
+        while i < n.
+            out.buf.append s[i] catch unreachable
+            i <- i + 1
+        out
+
+    ;;; Borrow the stored UTF-8 bytes as a slice.
+    asSlice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
+        self.buf.slice ()
+
+    ;;; Return `true` when the stored label equals `other`.
+    eqlSlice = fun self: ptr $R Self, other: ptr $Ro slice U8 -> Bool
+        with [/mem/Read R, /mem/Read Ro].
+            /str/eql (self.buf.slice ()) other
+
+;;; Execution model of a loaded extension entity in the Meta-World.
+public ExtensionKind = enum [/attr/backing U8] {
+    ;;; Built-in host subsystem.
+    .builtin = 0
+    ;;; Statically or dynamically linked trusted native plugin.
+    .native = 1
+    ;;; Sandboxed Wasm32 guest module.
+    .wasm = 2
+}
+
+;;; Lifecycle state of an extension entity across two-tier mod orchestration.
+public ExtensionState = enum [/attr/backing U8] {
+    ;;; Manifest discovered and entity created.
+    .declared = 0
+    ;;; Tier-1/Tier-2 dependencies wired.
+    .wired = 1
+    ;;; Active and running.
+    .ready = 2
+    ;;; Cleanly unloaded.
+    .unloaded = 3
+    ;;; Failed validation or startup.
+    .failed = 4
+}
+
+;;; Component describing a loaded native or Wasm extension in the Host Meta-World.
+public ExtensionMeta = struct {
+    ;;; Deterministic 64-bit hash of the extension ID.
+    .id_hash: U64 = 0
+    ;;; Human-readable extension identifier (up to 64 bytes).
+    .name: ShortName = ShortName.empty
+    ;;; SemVer major version.
+    .version_major: U16 = 0
+    ;;; SemVer minor version.
+    .version_minor: U16 = 1
+    ;;; SemVer patch version.
+    .version_patch: U16 = 0
+    ;;; Execution kind (`.builtin`, `.native`, `.wasm`).
+    .kind: ExtensionKind = .native
+    ;;; Current orchestration lifecycle state.
+    .state: ExtensionState = .declared
+    ;;; Topological dependency rank (`0` = root/host).
+    .dep_rank: I32 = 0
+    ;;; Unique numeric owner ID used by HookRegistry and EventBus cleanup.
+    .owner_id: U32 = 0
+}
+
+;;; Component representing an active OS or web canvas window in the Host Meta-World.
+public WindowHandle = struct {
+    ;;; Logical window identifier.
+    .window_id: U32 = 0
+    ;;; Window width in pixels.
+    .width: U32 = 0
+    ;;; Window height in pixels.
+    .height: U32 = 0
+    ;;; Whether this is the primary application window.
+    .is_primary: Bool = false
+    ;;; Whether the window is currently open.
+    .is_open: Bool = true
+    ;;; Opaque host handle token (`0` on headless/web).
+    .native_handle: U64 = 0
+}
+
+;;; Component representing an active Simulation World tracked by the Host Meta-World.
+public SimWorldHandle = struct {
+    ;;; Unique `WorldId` of the simulation world.
+    .world_id: WorldId = WorldId.sim_first
+    ;;; Human-readable world name.
+    .name: ShortName = ShortName.empty
+    ;;; Opaque host pointer token for the live `World` instance.
+    .world_ptr_raw: U64 = 0
+    ;;; Whether the simulation world is currently stepping.
+    .active: Bool = true
+    ;;; Fixed update tick rate in Hz (`0` = variable only).
+    .fixed_hz: U32 = 60
+}
+
+;;; Component recording capability permission policy attached to an extension entity.
+public PermissionPolicy = struct {
+    ;;; Owner extension identifier.
+    .owner_id: U32 = 0
+    ;;; Default policy applied to unmentioned capabilities.
+    .default_policy: /ext/CapPolicy = .deny
+    ;;; Whether filesystem read capability is permitted.
+    .allow_fs_read: Bool = false
+    ;;; Whether filesystem write capability is permitted.
+    .allow_fs_write: Bool = false
+    ;;; Whether network capability is permitted.
+    .allow_net: Bool = false
+    ;;; Whether mutable ECS writes are permitted.
+    .allow_ecs_write: Bool = true
+    ;;; Whether GPU shader/resource registration is permitted.
+    .allow_gpu: Bool = false
+    ;;; Deterministic policy digest for reload change detection.
+    .policy_hash: U64 = 0
+}
+
+;;; Component representing a hook entry registered in a Layer 1 `HookRegistry`.
+public RegisteredHook = struct {
+    ;;; FNV-1a hash of the target hook point name.
+    .hook_point_hash: U64 = 0
+    ;;; Target hook point name.
+    .hook_name: ShortName = ShortName.empty
+    ;;; Hook execution phase (`.before`, `.around`, `.after`).
+    .phase: /ext/HookPhase = .before
+    ;;; Priority within the extension's dependency rank.
+    .priority: Priority = 0
+    ;;; Monotonic registration sequence assigned by `HookRegistry`.
+    .reg_seq: U64 = 0
+    ;;; Owner extension identifier.
+    .owner_id: U32 = 0
+    ;;; Whether this hook is currently active.
+    .active: Bool = true
+}
+
+;;; Component representing a mounted `.tesspack` bundle or blob in the Host Meta-World.
+public LoadedPack = struct {
+    ;;; Identifier returned by `AssetServer`.
+    .mount_id: U32 = 0
+    ;;; Human-readable mount name.
+    .name: ShortName = ShortName.empty
+    ;;; Number of entries in the mounted pack.
+    .entry_count: U32 = 0
+    ;;; Total byte length of the mounted pack.
+    .byte_len: U32 = 0
+    ;;; Reload generation counter of this mount.
+    .generation: U32 = 1
+    ;;; Whether this mount points to compile-time embedded `'Constant` bytes.
+    .embedded: Bool = false
+}
+
+;;; Component summarizing the host `AssetServer` state inside the Meta-World.
+public AssetRegistry = struct {
+    ;;; Number of active mounts in `AssetServer`.
+    .mount_count: U32 = 0
+    ;;; Total indexed asset entries across mounts.
+    .asset_count: U32 = 0
+    ;;; Monotonic hot-reload epoch counter.
+    .reload_epoch: U64 = 0
+}
+
+;;; Pre-registered component and relation handles for a `MetaWorld`.
+public MetaHandles = struct {
+    ;;; `ExtensionMeta` component handle.
+    .extension_meta: Component ExtensionMeta
+    ;;; `WindowHandle` component handle.
+    .window_handle: Component WindowHandle
+    ;;; `SimWorldHandle` component handle.
+    .sim_world_handle: Component SimWorldHandle
+    ;;; `PermissionPolicy` component handle.
+    .permission_policy: Component PermissionPolicy
+    ;;; `RegisteredHook` component handle.
+    .registered_hook: Component RegisteredHook
+    ;;; `LoadedPack` component handle.
+    .loaded_pack: Component LoadedPack
+    ;;; `AssetRegistry` component handle.
+    .asset_registry: Component AssetRegistry
+    ;;; Many-to-many dependency edge (`dependent --DependsOn--> dependency`).
+    .depends_on: Relation
+    ;;; Exclusive ownership edge (`resource/hook/pack --OwnedBy--> owner_extension`).
+    .owned_by: Relation
+    ;;; Many-to-many hook interception edge (`hook_entity --OverridesHook--> target_entity`).
+    .overrides_hook: Relation
+    ;;; Many-to-many capability provision edge (`provider_extension --ProvidesCap--> capability_entity`).
+    .provides_cap: Relation
+}
+
+;;; Host/App Meta-World parameterized by region `RM` (backed by `World RM RM`).
+public MetaWorld = fun RM: Region -> Type.
+    InnerWorld = World RM RM
+
+    newtype struct {
+        ;;; Backing ECS world storing all host/app metadata entities.
+        .world: InnerWorld
+        ;;; Pre-registered handles for standard Meta-World components and relations.
+        .handles: MetaHandles
+    } with
+        ;;; Initialize a new `MetaWorld` with `WorldId.meta_world` and all standard components and relations registered.
+        init = fun () -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            w = local InnerWorld.initWithId WorldId.meta_world
+            unwind defer (w.deinit () catch ())
+
+            c_ext = w.registerComponentWithDefault ExtensionMeta "kit.meta.ExtensionMeta" ExtensionMeta{}
+            c_win = w.registerComponentWithDefault WindowHandle "kit.meta.WindowHandle" WindowHandle{}
+            c_sim = w.registerComponentWithDefault SimWorldHandle "kit.meta.SimWorldHandle" SimWorldHandle{}
+            c_pol = w.registerComponentWithDefault PermissionPolicy "kit.meta.PermissionPolicy" PermissionPolicy{}
+            c_hook = w.registerComponentWithDefault RegisteredHook "kit.meta.RegisteredHook" RegisteredHook{}
+            c_pack = w.registerComponentWithDefault LoadedPack "kit.meta.LoadedPack" LoadedPack{}
+            c_areg = w.registerComponentWithDefault AssetRegistry "kit.meta.AssetRegistry" AssetRegistry{}
+
+            r_dep = w.registerRelation "kit.meta.DependsOn" .multi
+            r_own = w.registerRelation "kit.meta.OwnedBy" .exclusive
+            r_ovr = w.registerRelation "kit.meta.OverridesHook" .multi
+            r_cap = w.registerRelation "kit.meta.ProvidesCap" .multi
+
+            Self{
+                .world = w
+                .handles = MetaHandles{
+                    .extension_meta = c_ext
+                    .window_handle = c_win
+                    .sim_world_handle = c_sim
+                    .permission_policy = c_pol
+                    .registered_hook = c_hook
+                    .loaded_pack = c_pack
+                    .asset_registry = c_areg
+                    .depends_on = r_dep
+                    .owned_by = r_own
+                    .overrides_hook = r_ovr
+                    .provides_cap = r_cap
+                }
+            }
+
+        ;;; Release all Meta-World storage.
+        deinit = fun self: ptr $R Self -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.world.deinit ()
+
+        ;;; Borrow the underlying `World RM RM` for direct queries, commands, and resources.
+        worldPtr = fun self: ptr $R Self -> ptr R InnerWorld with [/mem/Read R].
+            @self.world
+
+        ;;; Apply staged commands in the Meta-World.
+        flush = fun self: ptr $R Self -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.world.flush ()
+
+        ;;; Spawn an extension entity with `ExtensionMeta` and `PermissionPolicy`, flushing immediately.
+        spawnExtension = fun
+            self: ptr $R Self
+            meta: ExtensionMeta
+            policy: PermissionPolicy
+        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            e = self.world.spawn ()
+            self.world.add e self.handles.extension_meta meta
+            self.world.add e self.handles.permission_policy policy
+            self.world.flush ()
+            e
+
+        ;;; Spawn a Simulation World descriptor entity, optionally linked via `OwnedBy`.
+        spawnSimWorld = fun
+            self: ptr $R Self
+            sim: SimWorldHandle
+            owner: opt EntityId
+        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            e = self.world.spawn ()
+            self.world.add e self.handles.sim_world_handle sim
+            when owner is val ow.
+                self.world.link e self.handles.owned_by ow
+            self.world.flush ()
+            e
+
+        ;;; Spawn a Window descriptor entity, optionally linked via `OwnedBy`.
+        spawnWindow = fun
+            self: ptr $R Self
+            win: WindowHandle
+            owner: opt EntityId
+        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            e = self.world.spawn ()
+            self.world.add e self.handles.window_handle win
+            when owner is val ow.
+                self.world.link e self.handles.owned_by ow
+            self.world.flush ()
+            e
+
+        ;;; Spawn a `RegisteredHook` entity owned by `owner`.
+        spawnHook = fun
+            self: ptr $R Self
+            hook: RegisteredHook
+            owner: EntityId
+        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            e = self.world.spawn ()
+            self.world.add e self.handles.registered_hook hook
+            self.world.link e self.handles.owned_by owner
+            self.world.flush ()
+            e
+
+        ;;; Spawn a `LoadedPack` entity owned by `owner`.
+        spawnLoadedPack = fun
+            self: ptr $R Self
+            pack: LoadedPack
+            owner: EntityId
+        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            e = self.world.spawn ()
+            self.world.add e self.handles.loaded_pack pack
+            self.world.link e self.handles.owned_by owner
+            self.world.flush ()
+            e
+
+        ;;; Link `dependent --DependsOn--> dependency` and flush.
+        addDependency = fun self: ptr $R Self, dependent: EntityId, dependency: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.world.link dependent self.handles.depends_on dependency
+                self.world.flush ()
+
+        ;;; Link `hook_entity --OverridesHook--> target_entity` and flush.
+        addHookOverride = fun self: ptr $R Self, hook_entity: EntityId, target_entity: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.world.link hook_entity self.handles.overrides_hook target_entity
+                self.world.flush ()
+
+        ;;; Link `provider --ProvidesCap--> capability_entity` and flush.
+        addCapabilityProvider = fun self: ptr $R Self, provider: EntityId, cap_entity: EntityId -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.world.link provider self.handles.provides_cap cap_entity
+                self.world.flush ()
+
+        ;;; Return all entities directly owned by `owner` (`entity --OwnedBy--> owner`).
+        ownedBy = fun self: ptr $R Self, owner: EntityId -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                self.world.sourcesOf owner self.handles.owned_by
+
+        ;;; Return all extensions that directly depend on `ext` (`other --DependsOn--> ext`).
+        dependentsOf = fun self: ptr $R Self, ext: EntityId -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                self.world.sourcesOf ext self.handles.depends_on
+
+        ;;; Return all dependencies of `ext` (`ext --DependsOn--> dep`).
+        dependenciesOf = fun self: ptr $R Self, ext: EntityId -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                self.world.targetsOf ext self.handles.depends_on
+
+        ;;; Return all hook entities overriding `target`.
+        hookOverridesOf = fun self: ptr $R Self, target: EntityId -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                self.world.sourcesOf target self.handles.overrides_hook
+
+        ;;; Return all capabilities provided by `provider`.
+        capabilitiesProvidedBy = fun self: ptr $R Self, provider: EntityId -> ptr RM slice EntityId
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                self.world.targetsOf provider self.handles.provides_cap
+
+;;; Canonical Host/App Meta-World living in `'C` (`World 'C 'C`).
+public HostMetaWorld = MetaWorld 'C

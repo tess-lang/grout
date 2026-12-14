@@ -1,0 +1,7 @@
+;;; Layer 2 two-tier mod orchestration (`/kit/mod`).
+;;;
+;;; Placeholder facade reserved for Milestone 6 (`ModManifest`, `tess.mod` custom section,
+;;; DAG ABI wiring, and `declare` -> `wire` -> `ready` mutual coordination).
+
+;;; Version tag of the `/kit/mod` module contract.
+public module_version : U32 = 0

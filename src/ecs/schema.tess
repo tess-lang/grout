@@ -1,0 +1,518 @@
+;;; Comptime `/refl`-derived runtime type and field schemas (`TypeSchema`, `FieldSchema`).
+;;;
+;;; Captures field names, type names, byte/bit offsets, sizes, alignments, scalar categories,
+;;; `/refl/defaults` byte slices, and canonical `/refl/layoutHash` values for self-describing
+;;; ECS snapshots and hot-reload schema migration.
+
+;;; Structural category of a reflected field type (enables lossless numeric widening during migration).
+public ScalarKind = enum [/attr/backing U8] {
+    ;;; Zero-sized unit `()`.
+    .unit = 0
+    ;;; Boolean `Bool`.
+    .bool = 1
+    ;;; Unsigned integer (`U8`, `U16`, `U32`, `U64`, etc.).
+    .uint = 2
+    ;;; Signed integer (`I8`, `I16`, `I32`, `I64`, etc.).
+    .sint = 3
+    ;;; IEEE-754 floating-point scalar (`F16`, `F32`, `F64`, `F128`).
+    .float = 4
+    ;;; Enumerated tag type.
+    .enum_val = 5
+    ;;; Nested struct type.
+    .struct_val = 6
+    ;;; Union type.
+    .union_val = 7
+    ;;; Fixed-length array type.
+    .array_val = 8
+    ;;; SIMD vector type.
+    .vec_val = 9
+    ;;; Optional `opt T` type.
+    .opt_val = 10
+    ;;; Nominal `newtype` wrapper.
+    .newtype_val = 11
+    ;;; Pointer, slice, or other non-scalar type.
+    .opaque_other = 12
+}
+
+;;; Metadata describing one field of a reflected `struct` or `newtype` struct.
+public FieldSchema = struct {
+    ;;; Byte offset of the field name inside `TypeSchema.string_pool`.
+    .name_off: U32 = 0
+    ;;; Byte length of the field name.
+    .name_len: U32 = 0
+    ;;; Byte offset of the field's `/refl/typeName` inside `TypeSchema.string_pool`.
+    .type_name_off: U32 = 0
+    ;;; Byte length of the field's type name.
+    .type_name_len: U32 = 0
+    ;;; Byte offset of the field within its enclosing struct.
+    .offset: U32 = 0
+    ;;; Bit offset of the field within its enclosing struct (for bitpacked structs).
+    .bit_offset: U32 = 0
+    ;;; Byte size of the field type.
+    .size: U32 = 0
+    ;;; Required byte alignment of the field type.
+    .align: U32 = 1
+    ;;; Canonical `/refl/layoutHash` of the field type.
+    .layout_hash: U64 = 0
+    ;;; Structural category of the field type.
+    .kind: ScalarKind = .opaque_other
+    ;;; Bit width for integer/float fields (`0` for non-numeric fields).
+    .bit_width: U16 = 0
+    ;;; Whether the field declaration specified a default value.
+    .has_default: Bool = false
+    ;;; Byte offset of captured default value bytes in `TypeSchema.default_pool`.
+    .default_off: U32 = 0
+    ;;; Byte length of captured default value bytes (`0` when not captured).
+    .default_len: U32 = 0
+}
+
+private TypeMeta = interface.
+    kind : fun () -> ScalarKind
+    bitWidth : fun () -> U16
+    isBitpacked : fun () -> Bool
+
+private makeTypeMeta = fun T: Type, erase k: ScalarKind, erase bw: U16, erase bp: Bool -> TypeMeta T.
+    instance TypeMeta T.
+        kind = fun (). k
+        bitWidth = fun (). bw
+        isBitpacked = fun (). bp
+
+private metaFor = fun T: Type -> TypeMeta T.
+    match /refl/typeInfo T.
+        .unit _ => makeTypeMeta T .unit (U16 0) false
+        .bool _ => makeTypeMeta T .bool (U16 1) false
+        .int_info ii => makeTypeMeta T (if ii.signed. .sint else .uint) ii.bits false
+        .float_info fi => makeTypeMeta T .float fi.bits false
+        .enum_info _ => makeTypeMeta T .enum_val (U16 0) false
+        .struct_info si => makeTypeMeta T .struct_val (U16 0) si.is_bitpacked
+        .union_info _ => makeTypeMeta T .union_val (U16 0) false
+        .array_info _ => makeTypeMeta T .array_val (U16 0) false
+        .vec_info _ => makeTypeMeta T .vec_val (U16 0) false
+        .opt_info _ => makeTypeMeta T .opt_val (U16 0) false
+        .newtype_info ni => match /refl/typeInfo ni.underlying.
+            .struct_info si => makeTypeMeta T .newtype_val (U16 0) si.is_bitpacked
+            _ => makeTypeMeta T .newtype_val (U16 0) false
+        _ => makeTypeMeta T .opaque_other (U16 0) false
+
+private appendU16Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U16 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+
+private appendU32Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+        out.append (/instr/castWrap U8 (v bshr 16))
+        out.append (/instr/castWrap U8 (v bshr 24))
+
+private appendU64Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        appendU32Le out (/instr/castWrap U32 v)
+        appendU32Le out (/instr/castWrap U32 (v bshr 32))
+
+private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        when pos.* >= src.len.
+            /ctrl/fail 'CorruptSchema "unexpected end of TypeSchema binary stream"
+        b = src[pos.*]
+        pos.* <- pos.* + 1
+        b
+
+private readU16LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U16
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        b0 = readU8Checked src pos
+        b1 = readU8Checked src pos
+        U16 b0 bor (U16 b1 bshl 8)
+
+private readU32LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U32
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        b0 = readU8Checked src pos
+        b1 = readU8Checked src pos
+        b2 = readU8Checked src pos
+        b3 = readU8Checked src pos
+        U32 b0 bor (U32 b1 bshl 8) bor (U32 b2 bshl 16) bor (U32 b3 bshl 24)
+
+private readU64LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U64
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        lo = readU32LeChecked src pos
+        hi = readU32LeChecked src pos
+        U64 lo bor (U64 hi bshl 32)
+
+private readBytesChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize, len: USize -> ptr R slice U8
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        when len > src.len - pos.*.
+            /ctrl/fail 'CorruptSchema "TypeSchema payload slice exceeds input bounds"
+        start = pos.*
+        pos.* <- start + len
+        src[start ..< start + len]
+
+private scalarKindFromU8 = fun raw: U8 -> ScalarKind with [/ctrl/Err].
+    match raw.
+        0 => .unit
+        1 => .bool
+        2 => .uint
+        3 => .sint
+        4 => .float
+        5 => .enum_val
+        6 => .struct_val
+        7 => .union_val
+        8 => .array_val
+        9 => .vec_val
+        10 => .opt_val
+        11 => .newtype_val
+        12 => .opaque_other
+        _ => /ctrl/fail 'CorruptSchema "invalid ScalarKind discriminant in TypeSchema"
+
+;;; Runtime schema descriptor derived at compile time via `/refl/*` for a registered ECS type.
+public TypeSchema = fun RM: Region -> Type.
+    FieldList = /mem/ArrayList RM FieldSchema
+    ByteList = /mem/ArrayList RM U8
+
+    newtype struct {
+        ;;; Byte offset of the stable registered name in `string_pool`.
+        .name_off: U32 = 0
+        ;;; Byte length of the stable registered name.
+        .name_len: U32 = 0
+        ;;; Byte offset of `/refl/typeName T` in `string_pool`.
+        .type_name_off: U32 = 0
+        ;;; Byte length of `/refl/typeName T`.
+        .type_name_len: U32 = 0
+        ;;; Canonical `/refl/layoutHash` of the type.
+        .layout_hash: U64 = 0
+        ;;; Byte size of the type.
+        .size: U32 = 0
+        ;;; Required byte alignment of the type.
+        .align: U32 = 1
+        ;;; Whether the type has a target-invariant portable layout.
+        .is_portable: Bool = true
+        ;;; Whether the type is zero-sized (tag component).
+        .is_tag: Bool = false
+        ;;; Whether the underlying struct is `/attr/bitpacked`.
+        .is_bitpacked: Bool = false
+        ;;; Whether full default instance bytes were captured in `default_pool`.
+        .has_default_instance: Bool = false
+        ;;; Byte offset of the full default instance bytes in `default_pool`.
+        .default_instance_off: U32 = 0
+        ;;; Byte length of the full default instance bytes.
+        .default_instance_len: U32 = 0
+        ;;; Reflected field descriptors in declaration order.
+        .fields: FieldList = FieldList.empty
+        ;;; Concatenated UTF-8 string pool for names and type names.
+        .string_pool: ByteList = ByteList.empty
+        ;;; Concatenated default value byte pool for the struct and its fields.
+        .default_pool: ByteList = ByteList.empty
+    } with
+        ;;; Release all heap buffers owned by this schema.
+        deinit = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/Alloc RM].
+            self.fields.deinit ()
+            self.string_pool.deinit ()
+            self.default_pool.deinit ()
+
+        private internStr = fun self: ptr $R Self, s: ptr $Rs slice U8 -> U32
+            with [/mem/ReadWrite R, /mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                off = /instr/castWrap U32 (self.string_pool.len ())
+                when s.len > 0.
+                    self.string_pool.appendSlice s
+                off
+
+        ;;; Construct a `TypeSchema` from compile-time `/refl/*` metadata for type `T`.
+        fromType = fun erase T: Type, stable_name: ptr $Rn slice U8 -> Self
+            with [/mem/Read Rn, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                tm = metaFor T
+                sc = local Self{
+                    .layout_hash = /refl/layoutHash T
+                    .size = /instr/castWrap U32 (/refl/sizeOf T)
+                    .align = /instr/castWrap U32 (USize (/refl/alignOf T))
+                    .is_portable = /refl/isPortableLayout T
+                    .is_tag = /refl/sizeOf T == 0
+                    .is_bitpacked = tm.isBitpacked ()
+                }
+                unwind defer sc.deinit ()
+
+                sc.name_off <- sc.internStr stable_name
+                sc.name_len <- /instr/castWrap U32 stable_name.len
+                tname = /refl/typeName T
+                sc.type_name_off <- sc.internStr tname
+                sc.type_name_len <- /instr/castWrap U32 tname.len
+
+                erase while f in /refl/fields T.
+                    fname = /refl/strify f.name
+                    ftname = /refl/typeName f.ty
+                    fn_off = sc.internStr fname
+                    ft_off = sc.internStr ftname
+                    fm = metaFor f.ty
+                    sc.fields.append FieldSchema{
+                        .name_off = fn_off
+                        .name_len = /instr/castWrap U32 fname.len
+                        .type_name_off = ft_off
+                        .type_name_len = /instr/castWrap U32 ftname.len
+                        .offset = /instr/castWrap U32 f.offset
+                        .bit_offset = /instr/castWrap U32 f.bit_offset
+                        .size = /instr/castWrap U32 (/refl/sizeOf f.ty)
+                        .align = /instr/castWrap U32 (USize (/refl/alignOf f.ty))
+                        .layout_hash = /refl/layoutHash f.ty
+                        .kind = fm.kind ()
+                        .bit_width = fm.bitWidth ()
+                        .has_default = f.has_default
+                    }
+                sc
+
+        ;;; Construct a `TypeSchema` for `T` and capture exact per-field default bytes from `default_val` (e.g. `T{}` / `T{ .../refl/defaults }`).
+        fromTypeWithDefault = fun erase T: Type, stable_name: ptr $Rn slice U8, default_val: T -> Self
+            with [/mem/Read Rn, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                sc = local fromType T stable_name
+                unwind defer sc.deinit ()
+
+                sz = /refl/sizeOf T
+                if sz > 0.
+                    loc = local default_val
+                    raw = /unsafe/eraseAction (/mem/asBytes @loc)
+                    base_off = /instr/castWrap U32 (sc.default_pool.len ())
+                    sc.default_pool.appendSlice raw
+                    sc.has_default_instance <- true
+                    sc.default_instance_off <- base_off
+                    sc.default_instance_len <- /instr/castWrap U32 sz
+
+                    ;; Map each field's default slice directly into the captured default instance bytes.
+                    n = sc.fields.len ()
+                    i = local USize 0
+                    while i < n.
+                        fp = sc.fields.getPtr i catch unreachable
+                        when fp.size > 0, U64 fp.offset + U64 fp.size <= U64 sz.
+                            fp.default_off <- base_off + fp.offset
+                            fp.default_len <- fp.size
+                        i <- i + 1
+                else
+                    sc.has_default_instance <- true
+                sc
+
+        ;;; Construct a minimal raw schema (0 fields) for dynamic or guest-registered types.
+        fromRaw = fun
+            stable_name: ptr $Rn slice U8
+            layout_hash: U64
+            size: U32
+            align: U32
+        -> Self with [/mem/Read Rn, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            sc = local Self{
+                .layout_hash = layout_hash
+                .size = size
+                .align = if align == 0. 1 else align
+                .is_portable = true
+                .is_tag = size == 0
+            }
+            unwind defer sc.deinit ()
+            sc.name_off <- sc.internStr stable_name
+            sc.name_len <- /instr/castWrap U32 stable_name.len
+            sc.type_name_off <- sc.name_off
+            sc.type_name_len <- sc.name_len
+            sc
+
+        ;;; Deep-copy this schema into a fresh `TypeSchema RM`.
+        clone = fun self: ptr $R Self -> Self
+            with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                out = local Self{
+                    .name_off = self.name_off
+                    .name_len = self.name_len
+                    .type_name_off = self.type_name_off
+                    .type_name_len = self.type_name_len
+                    .layout_hash = self.layout_hash
+                    .size = self.size
+                    .align = self.align
+                    .is_portable = self.is_portable
+                    .is_tag = self.is_tag
+                    .is_bitpacked = self.is_bitpacked
+                    .has_default_instance = self.has_default_instance
+                    .default_instance_off = self.default_instance_off
+                    .default_instance_len = self.default_instance_len
+                }
+                unwind defer out.deinit ()
+                out.fields.appendSlice (self.fields.slice ())
+                out.string_pool.appendSlice (self.string_pool.slice ())
+                out.default_pool.appendSlice (self.default_pool.slice ())
+                out
+
+        private poolSlice = fun self: ptr $R Self, off: U32, len: U32 -> ptr RM slice U8
+            with [/mem/Read R].
+                when len == 0. return /mem/emptySlice RM U8
+                sl = self.string_pool.slice ()
+                start = /instr/castWrap USize off
+                sl[start ..< start + /instr/castWrap USize len]
+
+        ;;; Return the stable registered name of this schema.
+        name = fun self: ptr $R Self -> ptr RM slice U8 with [/mem/Read R].
+            self.poolSlice self.name_off self.name_len
+
+        ;;; Return the reflected `/refl/typeName` string of this schema.
+        typeName = fun self: ptr $R Self -> ptr RM slice U8 with [/mem/Read R].
+            self.poolSlice self.type_name_off self.type_name_len
+
+        ;;; Return the number of reflected fields.
+        fieldCount = fun self: ptr $R Self -> USize with [/mem/Read R].
+            self.fields.len ()
+
+        ;;; Return field descriptor `idx`.
+        fieldAt = fun self: ptr $R Self, idx: USize -> FieldSchema with [
+            /mem/Read R
+            /mem/Read RM
+            /ctrl/Err
+        ].
+            self.fields.get idx catch /ctrl/fail 'OutOfBounds "field index out of bounds"
+
+        ;;; Return the UTF-8 name of field `f`.
+        fieldName = fun self: ptr $R Self, f: FieldSchema -> ptr RM slice U8 with [/mem/Read R].
+            self.poolSlice f.name_off f.name_len
+
+        ;;; Return the reflected type name of field `f`.
+        fieldTypeName = fun self: ptr $R Self, f: FieldSchema -> ptr RM slice U8 with [/mem/Read R].
+            self.poolSlice f.type_name_off f.type_name_len
+
+        ;;; Return the captured default byte slice for field `f` (empty if not captured).
+        fieldDefaultBytes = fun self: ptr $R Self, f: FieldSchema -> ptr RM slice U8 with [/mem/Read R].
+            when f.default_len == 0. return /mem/emptySlice RM U8
+            sl = self.default_pool.slice ()
+            start = /instr/castWrap USize f.default_off
+            sl[start ..< start + /instr/castWrap USize f.default_len]
+
+        ;;; Return the captured default bytes for the whole struct (empty if not captured).
+        defaultInstanceBytes = fun self: ptr $R Self -> ptr RM slice U8 with [/mem/Read R].
+            when not self.has_default_instance or self.default_instance_len == 0.
+                return /mem/emptySlice RM U8
+            sl = self.default_pool.slice ()
+            start = /instr/castWrap USize self.default_instance_off
+            sl[start ..< start + /instr/castWrap USize self.default_instance_len]
+
+        ;;; Find a field descriptor by exact UTF-8 field name.
+        findFieldByName = fun self: ptr $R Self, target: ptr $Rt slice U8 -> opt FieldSchema
+            with [/mem/Read R, /mem/Read Rt, /mem/Read RM].
+                sl = self.fields.slice ()
+                i = local USize 0
+                while i < sl.len.
+                    f = sl[i]
+                    when /str/eql (self.fieldName f) target. return f
+                    i <- i + 1
+                null
+
+        ;;; Encode this `TypeSchema` in canonical little-endian binary format onto `out`.
+        encodeBinary = fun self: ptr $R Self, out: ptr $Ro (/mem/ArrayList RM U8) -> ()
+            with [/mem/Read R, /mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                nm = self.name ()
+                tnm = self.typeName ()
+                appendU32Le out (/instr/castWrap U32 nm.len)
+                out.appendSlice nm
+                appendU32Le out (/instr/castWrap U32 tnm.len)
+                out.appendSlice tnm
+                appendU64Le out self.layout_hash
+                appendU32Le out self.size
+                appendU32Le out self.align
+                flags : U8 = (if self.is_portable. U8 1 else 0)
+                    bor (if self.is_tag. U8 2 else 0)
+                    bor (if self.is_bitpacked. U8 4 else 0)
+                    bor (if self.has_default_instance. U8 8 else 0)
+                out.append flags
+
+                def_inst = self.defaultInstanceBytes ()
+                appendU32Le out (/instr/castWrap U32 def_inst.len)
+                out.appendSlice def_inst
+
+                fs = self.fields.slice ()
+                appendU32Le out (/instr/castWrap U32 fs.len)
+                i = local USize 0
+                while i < fs.len.
+                    f = fs[i]
+                    fnm = self.fieldName f
+                    ftnm = self.fieldTypeName f
+                    fdef = self.fieldDefaultBytes f
+                    appendU32Le out (/instr/castWrap U32 fnm.len)
+                    out.appendSlice fnm
+                    appendU32Le out (/instr/castWrap U32 ftnm.len)
+                    out.appendSlice ftnm
+                    appendU32Le out f.offset
+                    appendU32Le out f.bit_offset
+                    appendU32Le out f.size
+                    appendU32Le out f.align
+                    appendU64Le out f.layout_hash
+                    out.append (U8 f.kind)
+                    appendU16Le out f.bit_width
+                    out.append (if f.has_default. U8 1 else 0)
+                    appendU32Le out (/instr/castWrap U32 fdef.len)
+                    out.appendSlice fdef
+                    i <- i + 1
+
+        ;;; Decode a `TypeSchema` from `src` starting at `pos.*`, advancing `pos.*`.
+        decodeBinary = fun src: ptr $R slice U8, pos: ptr $Rp USize -> Self
+            with [/mem/Read R, /mem/ReadWrite Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                nm_len = USize (readU32LeChecked src pos)
+                nm = readBytesChecked src pos nm_len
+                tnm_len = USize (readU32LeChecked src pos)
+                tnm = readBytesChecked src pos tnm_len
+                layout_hash = readU64LeChecked src pos
+                size = readU32LeChecked src pos
+                align = readU32LeChecked src pos
+                flags = readU8Checked src pos
+                def_inst_len = USize (readU32LeChecked src pos)
+                def_inst = readBytesChecked src pos def_inst_len
+
+                sc = local Self{
+                    .layout_hash = layout_hash
+                    .size = size
+                    .align = if align == 0. 1 else align
+                    .is_portable = flags band 1 != 0
+                    .is_tag = flags band 2 != 0
+                    .is_bitpacked = flags band 4 != 0
+                    .has_default_instance = flags band 8 != 0
+                }
+                unwind defer sc.deinit ()
+
+                sc.name_off <- sc.internStr nm
+                sc.name_len <- /instr/castWrap U32 nm.len
+                sc.type_name_off <- sc.internStr tnm
+                sc.type_name_len <- /instr/castWrap U32 tnm.len
+
+                when def_inst.len > 0.
+                    sc.default_instance_off <- /instr/castWrap U32 (sc.default_pool.len ())
+                    sc.default_instance_len <- /instr/castWrap U32 def_inst.len
+                    sc.default_pool.appendSlice def_inst
+
+                fcount = USize (readU32LeChecked src pos)
+                fi = local USize 0
+                while fi < fcount.
+                    fn_len = USize (readU32LeChecked src pos)
+                    fnm = readBytesChecked src pos fn_len
+                    ft_len = USize (readU32LeChecked src pos)
+                    ftnm = readBytesChecked src pos ft_len
+                    f_off = readU32LeChecked src pos
+                    f_boff = readU32LeChecked src pos
+                    f_sz = readU32LeChecked src pos
+                    f_al = readU32LeChecked src pos
+                    f_hash = readU64LeChecked src pos
+                    f_kind = scalarKindFromU8 (readU8Checked src pos)
+                    f_bw = readU16LeChecked src pos
+                    f_hdef = readU8Checked src pos != 0
+                    f_dlen = USize (readU32LeChecked src pos)
+                    f_dbytes = readBytesChecked src pos f_dlen
+
+                    fn_off = sc.internStr fnm
+                    ft_off = sc.internStr ftnm
+                    fd_off = /instr/castWrap U32 (sc.default_pool.len ())
+                    when f_dbytes.len > 0.
+                        sc.default_pool.appendSlice f_dbytes
+
+                    sc.fields.append FieldSchema{
+                        .name_off = fn_off
+                        .name_len = /instr/castWrap U32 fnm.len
+                        .type_name_off = ft_off
+                        .type_name_len = /instr/castWrap U32 ftnm.len
+                        .offset = f_off
+                        .bit_offset = f_boff
+                        .size = f_sz
+                        .align = if f_al == 0. 1 else f_al
+                        .layout_hash = f_hash
+                        .kind = f_kind
+                        .bit_width = f_bw
+                        .has_default = f_hdef
+                        .default_off = if f_dbytes.len > 0. fd_off else 0
+                        .default_len = /instr/castWrap U32 f_dbytes.len
+                    }
+                    fi <- fi + 1
+                sc

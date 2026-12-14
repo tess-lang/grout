@@ -1,0 +1,472 @@
+;;; Offset-addressed multi-world linear slab allocator (`SlabAllocator RM RSlab`).
+;;;
+;;; SoA entity arrays, component columns, and portable resources store 32-bit byte offsets
+;;; relative to `base` rather than raw host pointers. Multiple concurrent `World RM RSlab`
+;;; instances can safely share a single host-managed linear memory (such as `'Ecs` in Wasmtime)
+;;; with per-`WorldId` ownership tracking, optional quotas, and coalescing free-list reuse.
+
+WorldId = ~/ecs/types/WorldId
+
+;;; Reserved prefix bytes (`0..15`) so offset `0` is always the sentinel for unallocated/ZST blocks.
+public guard_prefix_bytes : U32 = 16
+
+;;; Default initial backing slab capacity in bytes (64 KiB).
+public default_initial_bytes : U32 = 65536
+
+;;; One free byte range inside the linear slab.
+public FreeBlock = struct {
+    ;;; Byte offset from the start of the slab.
+    .offset: U32 = 0
+    ;;; Size of this free block in bytes.
+    .size: U32 = 0
+}
+
+;;; Ownership metadata recorded for each live slab allocation.
+public SlabAllocMeta = struct {
+    ;;; World that owns this block.
+    .owner: WorldId = WorldId.invalid
+    ;;; Byte size of the allocation.
+    .size: U32 = 0
+}
+
+;;; Offset-addressed coalescing slab allocator parameterized by metadata region `RM` and data region `RSlab`.
+public SlabAllocator = fun RM: Region, RSlab: Region -> Type.
+    FreeList = /mem/ArrayList RM FreeBlock
+    OwnerMap = /mem/HashMap RM U32 SlabAllocMeta
+    WorldBytesMap = /mem/HashMap RM WorldId U32
+    OffsetList = /mem/ArrayList RM U32
+
+    newtype struct {
+        ;;; Base pointer to the contiguous linear buffer in `RSlab`.
+        .base: opt ptr RSlab buffer U8 = null
+        ;;; Total capacity of the linear buffer in bytes.
+        .capacity: U32 = 0
+        ;;; Whether this allocator owns the backing buffer via `/mem/Alloc RM`.
+        .owns_backing: Bool = false
+        ;;; Total currently allocated bytes across all worlds.
+        .bytes_used: U32 = 0
+        ;;; Offset-sorted coalesced list of free regions.
+        .free_blocks: FreeList = FreeList.empty
+        ;;; Live allocation table keyed by byte offset for per-world ownership verification.
+        .alloc_owners: OwnerMap = OwnerMap.empty
+        ;;; Per-world live byte usage accounting.
+        .world_bytes: WorldBytesMap = WorldBytesMap.empty
+        ;;; Optional per-world byte quotas (`0` or absent = unlimited).
+        .world_quotas: WorldBytesMap = WorldBytesMap.empty
+        ;;; Tracked live offsets to support `freeAllForWorld` reclamation.
+        .live_offsets: OffsetList = OffsetList.empty
+    } with
+        ;;; Create an owned growable `RSlab` linear heap allocated via ambient `/mem/Alloc RM`.
+        initOwned = fun initial_bytes: U32 -> Self with [
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            cap_raw : U32 = if initial_bytes < 1024. 1024 else initial_bytes
+            cap = /mem/alignForwardT cap_raw (U32 16)
+            raw_m = /mem/alloc RM U8 (/instr/castWrap USize cap)
+            ;; Backing bytes are allocated in `RM` and uniquely governed by this `SlabAllocator` under `RSlab`.
+            slab_base : ptr RSlab buffer U8 = /unsafe/eraseAction (/refl/bitCast raw_m.ptr)
+            fb = local FreeList.empty
+            fb.append FreeBlock{
+                .offset = guard_prefix_bytes
+                .size = cap - guard_prefix_bytes
+            }
+            Self{
+                .base = slab_base
+                .capacity = cap
+                .owns_backing = true
+                .bytes_used = 0
+                .free_blocks = fb
+            }
+
+        ;;; Wrap an externally owned `RSlab` linear memory buffer (e.g., a Wasmtime linear memory).
+        initExternal = fun buf: ptr RSlab slice U8 -> Self with [
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            /ctrl/assert 'InvalidArgument (buf.len >= 32). "external SlabAllocator buffer must be at least 32 bytes"
+            cap = /instr/castWrap U32 buf.len
+            fb = local FreeList.empty
+            fb.append FreeBlock{
+                .offset = guard_prefix_bytes
+                .size = cap - guard_prefix_bytes
+            }
+            Self{
+                .base = buf.ptr
+                .capacity = cap
+                .owns_backing = false
+                .bytes_used = 0
+                .free_blocks = fb
+            }
+
+        ;;; Release all allocator metadata and owned backing memory.
+        deinit = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/Alloc RM].
+            when self.owns_backing, self.base is val b, self.capacity > 0.
+                sl = /unsafe/eraseAction do
+                    m_buf : ptr RM buffer U8 = /refl/bitCast b
+                    m_buf[0 ..< /instr/castWrap USize self.capacity]
+                /mem/free sl
+            self.base <- null
+            self.capacity <- 0
+            self.owns_backing <- false
+            self.bytes_used <- 0
+            self.free_blocks.deinit ()
+            self.alloc_owners.deinit ()
+            self.world_bytes.deinit ()
+            self.world_quotas.deinit ()
+            self.live_offsets.deinit ()
+
+        ;;; Update external `RSlab` base pointer and capacity after the host grows linear memory.
+        syncExternalBacking = fun self: ptr $R Self, buf: ptr RSlab slice U8 -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                /ctrl/assert 'InvalidState (not self.owns_backing). "syncExternalBacking is only valid for external SlabAllocator"
+                new_cap = /instr/castWrap U32 buf.len
+                /ctrl/assert 'InvalidArgument (new_cap >= self.capacity). "external SlabAllocator cannot shrink"
+                old_cap = self.capacity
+                self.base <- buf.ptr
+                self.capacity <- new_cap
+                when new_cap > old_cap.
+                    self.insertFreeBlock old_cap (new_cap - old_cap)
+
+        ;;; Return the current base pointer into `RSlab`.
+        basePtr = fun self: ptr $R Self -> opt ptr RSlab buffer U8 with [/mem/Read R].
+            self.base
+
+        ;;; Return total allocated bytes across all worlds.
+        bytesUsed = fun self: ptr $R Self -> U32 with [/mem/Read R].
+            self.bytes_used
+
+        ;;; Return live bytes currently owned by `world_id`.
+        bytesUsedBy = fun self: ptr $R Self, world_id: WorldId -> U32 with [
+            /mem/Read R
+            /mem/Read RM
+        ].
+            self.world_bytes.get world_id orelse U32 0
+
+        ;;; Set an optional maximum byte quota for `world_id` (`0` clears the quota).
+        setWorldQuota = fun self: ptr $R Self, world_id: WorldId, max_bytes: U32 -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.world_quotas.put world_id max_bytes
+
+        ;;; Return the total linear slab capacity in bytes.
+        bytesCapacity = fun self: ptr $R Self -> U32 with [/mem/Read R].
+            self.capacity
+
+        ;;; Return the number of coalesced free blocks.
+        freeBlockCount = fun self: ptr $R Self -> USize with [/mem/Read R].
+            self.free_blocks.len ()
+
+        ;;; Return the sum of all free block sizes in bytes.
+        bytesFree = fun self: ptr $R Self -> U32 with [/mem/Read R, /mem/Read RM].
+            total = local U32 0
+            sl = self.free_blocks.slice ()
+            i = local USize 0
+            while i < sl.len.
+                total <- total + sl[i].size
+                i <- i + 1
+            total
+
+        ;;; Return the `WorldId` that owns the allocation starting at `off`, or `null` if unallocated.
+        ownerOf = fun self: ptr $R Self, off: U32 -> opt WorldId with [/mem/Read R, /mem/Read RM].
+            when self.alloc_owners.get off is val meta.
+                return meta.owner
+            null
+
+        private trackLiveOffset = fun self: ptr $R Self, off: U32 -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                self.live_offsets.append off
+
+        private untrackLiveOffset = fun self: ptr $R Self, off: U32 -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM].
+                n = self.live_offsets.len ()
+                i = local USize 0
+                while i < n.
+                    cur = self.live_offsets.get i catch unreachable
+                    when cur == off.
+                        self.live_offsets.swapRemove i catch unreachable
+                        return
+                    i <- i + 1
+
+        private addWorldBytes = fun self: ptr $R Self, world_id: WorldId, delta: U32 -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                cur = self.world_bytes.get world_id orelse U32 0
+                next = cur + delta
+                when self.world_quotas.get world_id is val quota, quota > 0.
+                    /ctrl/assert 'QuotaExceeded (next <= quota). "world exceeded its SlabAllocator byte quota"
+                self.world_bytes.put world_id next
+
+        private subWorldBytes = fun self: ptr $R Self, world_id: WorldId, delta: U32 -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                cur = self.world_bytes.get world_id orelse U32 0
+                next : U32 = if delta >= cur. 0 else cur - delta
+                self.world_bytes.put world_id next
+
+        private checkWorldQuota = fun self: ptr $R Self, world_id: WorldId, extra: U32 -> ()
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                when self.world_quotas.get world_id is val quota, quota > 0.
+                    cur = self.world_bytes.get world_id orelse U32 0
+                    /ctrl/assert 'QuotaExceeded (cur + extra <= quota). "world exceeded its SlabAllocator byte quota"
+
+        ;;; Insert `[off, off + size)` into the offset-sorted free list and coalesce neighbors.
+        insertFreeBlock = fun self: ptr $R Self, off: U32, size: U32 -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when size == 0. return
+                n = self.free_blocks.len ()
+
+                pos = local USize 0
+                while pos < n.
+                    b = self.free_blocks.get pos catch unreachable
+                    when b.offset >= off. break
+                    pos <- pos + 1
+
+                self.free_blocks.append FreeBlock{ .offset = off, .size = size }
+                sl = self.free_blocks.slice ()
+                k = local n
+                while k > pos.
+                    sl[k] <- sl[k - 1]
+                    k <- k - 1
+                sl[pos] <- FreeBlock{ .offset = off, .size = size }
+
+                cur_idx = local pos
+                when cur_idx + 1 < self.free_blocks.len ().
+                    cur = self.free_blocks.get cur_idx catch unreachable
+                    right = self.free_blocks.get (cur_idx + 1) catch unreachable
+                    when cur.offset + cur.size == right.offset.
+                        self.free_blocks.set cur_idx FreeBlock{
+                            .offset = cur.offset
+                            .size = cur.size + right.size
+                        } catch unreachable
+                        self.removeFreeBlockAt (cur_idx + 1)
+
+                when cur_idx > 0.
+                    left = self.free_blocks.get (cur_idx - 1) catch unreachable
+                    cur = self.free_blocks.get cur_idx catch unreachable
+                    when left.offset + left.size == cur.offset.
+                        self.free_blocks.set (cur_idx - 1) FreeBlock{
+                            .offset = left.offset
+                            .size = left.size + cur.size
+                        } catch unreachable
+                        self.removeFreeBlockAt cur_idx
+
+        private removeFreeBlockAt = fun self: ptr $R Self, idx: USize -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM].
+                n = self.free_blocks.len ()
+                j = local idx
+                while j + 1 < n.
+                    nxt = self.free_blocks.get (j + 1) catch unreachable
+                    self.free_blocks.set j nxt catch unreachable
+                    j <- j + 1
+                _ = self.free_blocks.pop ()
+
+        private growOwned = fun self: ptr $R Self, min_extra: U32 -> ()
+            with [
+                /mem/ReadWrite R
+                /mem/ReadWrite RM
+                /mem/ReadWrite RSlab
+                /mem/Alloc RM
+                /ctrl/Err
+            ].
+                /ctrl/assert 'OutOfMemory self.owns_backing. "external SlabAllocator buffer exhausted"
+                old_cap = self.capacity
+                init_cap : U32 = if old_cap == 0. 1024 else old_cap * 2
+                new_cap = local init_cap
+                needed = old_cap + min_extra
+                while new_cap < needed.
+                    next = new_cap * 2
+                    /ctrl/assert 'OutOfMemory (next > new_cap). "SlabAllocator capacity overflow"
+                    new_cap <- next
+
+                fresh_m = /mem/alloc RM U8 (/instr/castWrap USize new_cap)
+                fresh_slab : ptr RSlab buffer U8 = /unsafe/eraseAction (/refl/bitCast fresh_m.ptr)
+
+                when self.base is val old_base, old_cap > 0.
+                    old_sz = /instr/castWrap USize old_cap
+                    fresh_sl = /unsafe/eraseAction fresh_slab[0 ..< old_sz]
+                    old_sl = /unsafe/eraseAction old_base[0 ..< old_sz]
+                    /mem/move fresh_sl old_sl
+                    old_m_sl = /unsafe/eraseAction do
+                        old_m : ptr RM buffer U8 = /refl/bitCast old_base
+                        old_m[0 ..< old_sz]
+                    /mem/free old_m_sl
+
+                self.base <- fresh_slab
+                self.capacity <- new_cap
+                self.insertFreeBlock old_cap (new_cap - old_cap)
+
+        ;;; Allocate `byte_len` aligned bytes owned by `world_id` (`0` when `byte_len == 0`).
+        allocBytesFor = fun self: ptr $R Self, world_id: WorldId, byte_len: U32, align: U32 -> U32
+            with [
+                /mem/ReadWrite R
+                /mem/ReadWrite RM
+                /mem/ReadWrite RSlab
+                /mem/Alloc RM
+                /ctrl/Err
+            ].
+                when byte_len == 0. return 0
+                self.checkWorldQuota world_id byte_len
+                al : U32 = if align == 0. 1 else align
+
+                attempt = local U32 0
+                while attempt < 2.
+                    n = self.free_blocks.len ()
+                    i = local USize 0
+                    while i < n.
+                        blk = self.free_blocks.get i catch unreachable
+                        aligned_off = /mem/alignForwardT blk.offset al
+                        pad = aligned_off - blk.offset
+                        when pad <= blk.size, blk.size - pad >= byte_len.
+                            tail_off = aligned_off + byte_len
+                            tail_sz = blk.size - pad - byte_len
+                            if pad > 0, tail_sz > 0.
+                                self.free_blocks.set i FreeBlock{ .offset = blk.offset, .size = pad } catch unreachable
+                                self.insertFreeBlock tail_off tail_sz
+                            else if pad > 0.
+                                self.free_blocks.set i FreeBlock{ .offset = blk.offset, .size = pad } catch unreachable
+                            else if tail_sz > 0.
+                                self.free_blocks.set i FreeBlock{ .offset = tail_off, .size = tail_sz } catch unreachable
+                            else
+                                self.removeFreeBlockAt i
+                            self.bytes_used <- self.bytes_used + byte_len
+                            self.alloc_owners.put aligned_off SlabAllocMeta{ .owner = world_id, .size = byte_len }
+                            self.trackLiveOffset aligned_off
+                            self.addWorldBytes world_id byte_len
+                            return aligned_off
+                        i <- i + 1
+
+                    self.growOwned (byte_len + al)
+                    attempt <- attempt + 1
+
+                /ctrl/fail 'OutOfMemory "SlabAllocator failed to allocate block"
+
+        ;;; Return `[off, off + byte_len)` owned by `world_id` to the coalescing free list.
+        freeBytesFor = fun self: ptr $R Self, world_id: WorldId, off: U32, byte_len: U32 -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when byte_len == 0 or off == 0. return
+                meta = self.alloc_owners.get off orelse /ctrl/fail 'InvalidFree "attempted to free unallocated slab offset"
+                /ctrl/assert 'OwnershipViolation (meta.owner == world_id). "world attempted to free a slab block owned by another world"
+                /ctrl/assert 'InvalidFree (meta.size == byte_len). "slab free byte_len mismatch"
+                _ = self.alloc_owners.remove off
+                self.untrackLiveOffset off
+                self.bytes_used <- self.bytes_used - byte_len
+                self.subWorldBytes world_id byte_len
+                self.insertFreeBlock off byte_len
+
+        ;;; Resize a block owned by `world_id`, extending in-place into an adjacent free block when possible.
+        reallocBytesFor = fun
+            self: ptr $R Self
+            world_id: WorldId
+            old_off: U32
+            old_len: U32
+            new_len: U32
+            align: U32
+        -> U32 with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when old_len == 0 or old_off == 0.
+                return self.allocBytesFor world_id new_len align
+            when new_len == 0.
+                self.freeBytesFor world_id old_off old_len
+                return 0
+            meta = self.alloc_owners.get old_off orelse /ctrl/fail 'InvalidFree "attempted to realloc unallocated slab offset"
+            /ctrl/assert 'OwnershipViolation (meta.owner == world_id). "world attempted to realloc a slab block owned by another world"
+            /ctrl/assert 'InvalidFree (meta.size == old_len). "slab realloc old_len mismatch"
+
+            when new_len <= old_len.
+                shrink = old_len - new_len
+                when shrink > 0.
+                    self.alloc_owners.put old_off SlabAllocMeta{ .owner = world_id, .size = new_len }
+                    self.bytes_used <- self.bytes_used - shrink
+                    self.subWorldBytes world_id shrink
+                    self.insertFreeBlock (old_off + new_len) shrink
+                return old_off
+
+            extra = new_len - old_len
+            self.checkWorldQuota world_id extra
+            end_off = old_off + old_len
+            n = self.free_blocks.len ()
+            i = local USize 0
+            while i < n.
+                blk = self.free_blocks.get i catch unreachable
+                when blk.offset == end_off.
+                    when blk.size >= extra.
+                        if blk.size == extra.
+                            self.removeFreeBlockAt i
+                        else
+                            self.free_blocks.set i FreeBlock{
+                                .offset = blk.offset + extra
+                                .size = blk.size - extra
+                            } catch unreachable
+                        self.alloc_owners.put old_off SlabAllocMeta{ .owner = world_id, .size = new_len }
+                        self.bytes_used <- self.bytes_used + extra
+                        self.addWorldBytes world_id extra
+                        return old_off
+                    break
+                when blk.offset > end_off. break
+                i <- i + 1
+
+            ;; Allocate fresh block, copy old contents, and release old block.
+            new_off = self.allocBytesFor world_id new_len align
+            b = self.base orelse unreachable
+            dst = /unsafe/eraseAction b[/instr/castWrap USize new_off ..< /instr/castWrap USize (new_off + old_len)]
+            src = /unsafe/eraseAction b[/instr/castWrap USize old_off ..< /instr/castWrap USize (old_off + old_len)]
+            /mem/move dst src
+            self.freeBytesFor world_id old_off old_len
+            new_off
+
+        ;;; Reclaim every live allocation owned by `world_id` without disturbing sibling worlds.
+        freeAllForWorld = fun self: ptr $R Self, world_id: WorldId -> U32
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                freed_count = local U32 0
+                i = local USize 0
+                while i < self.live_offsets.len ().
+                    off = self.live_offsets.get i catch unreachable
+                    if self.alloc_owners.get off is val meta, meta.owner == world_id.
+                        _ = self.alloc_owners.remove off
+                        self.live_offsets.swapRemove i catch unreachable
+                        self.bytes_used <- self.bytes_used - meta.size
+                        self.subWorldBytes world_id meta.size
+                        self.insertFreeBlock off meta.size
+                        freed_count <- freed_count + 1
+                    else
+                        i <- i + 1
+                freed_count
+
+        ;;; Borrow a raw `RSlab` byte slice starting at `off`.
+        rawSlice = fun self: ptr $R Self, off: U32, byte_len: U32 -> ptr RSlab slice U8
+            with [/mem/Read R].
+                when byte_len == 0 or off == 0.
+                    return /mem/emptySlice RSlab U8
+                b = self.base orelse unreachable
+                start = /instr/castWrap USize off
+                /unsafe/eraseAction b[start ..< start + /instr/castWrap USize byte_len]
+
+        ;;; Borrow a typed zero-copy `RSlab` slice of `count` elements of `T` starting at `off`.
+        sliceAt = fun self: ptr $R Self, erase T: Type, off: U32, count: U32 -> ptr RSlab slice T
+            with [/mem/Read R].
+                when count == 0 or off == 0 or /refl/sizeOf T == 0.
+                    return /mem/emptySlice RSlab T
+                b = self.base orelse unreachable
+                /unsafe/eraseAction do
+                    elem_ptr = @b[/instr/castWrap USize off]
+                    typed_buf : ptr RSlab buffer T = /refl/bitCast elem_ptr
+                    typed_buf[0 ..< /instr/castWrap USize count]
+
+        ;;; Borrow a typed pointer to element `index` of a `T` column at `off`.
+        ptrAt = fun self: ptr $R Self, erase T: Type, off: U32, index: U32 -> ptr RSlab T
+            with [/mem/Read R].
+                sl = self.sliceAt T off (index + 1)
+                @sl[/instr/castWrap USize index]
+
+        ;;; Borrow an opaque pointer to element `index` of a column with stride `elem_size`.
+        opaquePtrAt = fun self: ptr $R Self, off: U32, elem_size: U32, index: U32 -> opt ptr RSlab Opaque
+            with [/mem/Read R].
+                when elem_size == 0 or off == 0. return null
+                b = self.base orelse unreachable
+                byte_off = /instr/castWrap USize off + (/instr/castWrap USize index * /instr/castWrap USize elem_size)
+                /unsafe/eraseAction (/refl/bitCast (opt ptr RSlab Opaque) @b[byte_off])

@@ -1,0 +1,496 @@
+;;; Freestanding unit tests for Layer 2 Multi-World ECS (`/kit/ecs`):
+;;; - Shared `SlabAllocator RM 'Ecs` multi-world isolation, growth, quotas, and external buffers
+;;; - Comptime `/refl` `TypeSchema` & `FieldSchema` derivation, `/refl/defaults` capture, and codec
+;;; - Bevy-style portable and host-only `Resource` singletons
+;;; - Cross-world `transferEntity` and `transferSubtree` (with internal relations & cycle safety)
+;;; - Self-describing `serializeWorld` / `deserializeWorld` snapshot round-trips
+;;; - Batch queries and hierarchical `EventBus` dispatch
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+ecs = ~/ecs
+
+private Position = struct {
+    .x: F32 = 1.5
+    .y: F32 = -2.5
+}
+
+private Velocity = struct {
+    .dx: F32 = 0.0
+    .dy: F32 = 0.0
+}
+
+private Health = struct {
+    .cur: I32 = 100
+    .max: I32 = 100
+    .shield: U16 = 25
+    .alive: Bool = true
+}
+
+private PositionMismatch = struct {
+    .x: F64 = 0.0
+    .y: F64 = 0.0
+}
+
+private ActiveTag = struct {}
+private FrozenTag = struct {}
+
+private WorldTime = struct {
+    .tick: U64 = 0
+    .dt: F32 = 0.016
+}
+
+private HostMetrics = struct {
+    .label: ptr 'Constant slice U8 = "host"
+    .calls: U32 = 0
+}
+
+private DamageEvent = struct {
+    .amount: I32 = 0
+    .hits: U32 = 0
+}
+
+private test_heap = shared (array 262144 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'Ecs
+        /host/Interop
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'Ecs, /host/Interop, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 262144]
+    fl.run body
+
+test multi_world_shared_slab_isolation_and_growth = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /host/Interop
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Start with a small 1 KiB owned slab so spawning entities in World A forces growth.
+        slab = /mem/create 'Shared (ecs/SlabAllocator 'Shared 'Ecs)
+        defer /mem/destroy slab
+        slab.* <- (ecs/SlabAllocator 'Shared 'Ecs).initOwned 1024
+        defer slab.deinit ()
+
+        w_a = local (ecs/World 'Shared 'Ecs).initWithSharedSlab (ecs/WorldId 2) slab
+        defer (w_a.deinit () catch ())
+        w_b = local (ecs/World 'Shared 'Ecs).initWithSharedSlab (ecs/WorldId 3) slab
+        defer (w_b.deinit () catch ())
+
+        pos_a = w_a.registerComponent Position "game.Position"
+        pos_b = w_b.registerComponent Position "game.Position"
+
+        eb0 = w_b.spawn ()
+        w_b.add eb0 pos_b Position{ .x = 42.0, .y = 99.0 }
+        w_b.flush ()
+        b_bytes_before = slab.bytesUsedBy (ecs/WorldId 3)
+        /testing/expect. b_bytes_before > 0
+
+        ;; Spawn 128 entities in World A to force multiple owned-slab doublings.
+        i = local U32 0
+        while i < 128.
+            ea = w_a.spawn ()
+            w_a.add ea pos_a Position{ .x = /instr/intToFloat F32 i, .y = -1.0 }
+            i <- i + 1
+        w_a.flush ()
+
+        /testing/expectEqual (U32 128) (w_a.entityCount ())
+        /testing/expectEqual (U32 1) (w_b.entityCount ())
+        /testing/expect. slab.bytesCapacity () > 1024
+        /testing/expect. slab.bytesUsedBy (ecs/WorldId 2) > 0
+        /testing/expectEqual b_bytes_before (slab.bytesUsedBy (ecs/WorldId 3))
+
+        ;; World B's data remains intact after World A triggered slab growth.
+        pb = w_b.get eb0 pos_b orelse /ctrl/fail 'TestFailed "expected World B position"
+        /testing/expect. pb.x == 42.0 and pb.y == 99.0
+
+        ;; Cross-world ownership violation on free must fail cleanly.
+        off_b = w_b.getCompOffset eb0 pos_b.id
+        /testing/expect. off_b != 0
+        /testing/expect. (slab.ownerOf off_b orelse ecs/WorldId.invalid) == ecs/WorldId 3
+        wrong_owner_caught = local false
+        do
+            slab.freeBytesFor (ecs/WorldId 2) off_b 64
+        where
+            /ctrl/Err => fun _e. wrong_owner_caught <- true
+        /testing/expect wrong_owner_caught
+
+        ;; Deiniting World A reclaims 100% of World A's bytes while preserving World B.
+        w_a.deinit ()
+        /testing/expectEqual (U32 0) (slab.bytesUsedBy (ecs/WorldId 2))
+        /testing/expectEqual b_bytes_before (slab.bytesUsedBy (ecs/WorldId 3))
+        pb_after = w_b.get eb0 pos_b orelse /ctrl/fail 'TestFailed "World B position lost after World A deinit"
+        /testing/expect. pb_after.x == 42.0 and pb_after.y == 99.0
+
+        ;; Per-world quota enforcement on World B.
+        slab.setWorldQuota (ecs/WorldId 3) b_bytes_before
+        quota_caught = local false
+        do
+            _ = slab.allocBytesFor (ecs/WorldId 3) 64 8
+            ()
+        where
+            /ctrl/Err => fun _e. quota_caught <- true
+        /testing/expect quota_caught
+        slab.setWorldQuota (ecs/WorldId 3) 0
+
+        ;; External backing buffer initialization and growth via `syncExternalBacking`.
+        :'Ext do
+            ext_buf = local (array 512 U8) undefined
+            ext_slab = local (ecs/SlabAllocator 'Shared 'Ext).initExternal ext_buf[0 ..< 128]
+            defer ext_slab.deinit ()
+            o0 = ext_slab.allocBytesFor (ecs/WorldId 2) 64 16
+            /testing/expect. o0 >= ecs/guard_prefix_bytes
+            ext_slab.syncExternalBacking ext_buf[0 ..< 512]
+            /testing/expectEqual (U32 512) (ext_slab.bytesCapacity ())
+            o1 = ext_slab.allocBytesFor (ecs/WorldId 3) 256 16
+            /testing/expect. o1 >= o0 + 64 and o1 + 256 <= 512
+            /testing/expectEqual (U32 1) (ext_slab.freeAllForWorld (ecs/WorldId 2))
+            /testing/expectEqual (U32 0) (ext_slab.bytesUsedBy (ecs/WorldId 2))
+            /testing/expectEqual (U32 256) (ext_slab.bytesUsedBy (ecs/WorldId 3))
+
+test refl_type_schema_defaults_and_binary_roundtrip = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /host/Interop
+    /ctrl/Err
+].
+    withHeap. fun ().
+        sc = local (ecs/TypeSchema 'Shared).fromTypeWithDefault Health "game.Health" Health{}
+        defer sc.deinit ()
+
+        /testing/expectEqualStrings "game.Health" (sc.name ())
+        /testing/expectEqual (U64 (/refl/layoutHash Health)) sc.layout_hash
+        /testing/expectEqual (U32 (/refl/sizeOf Health)) sc.size
+        /testing/expect. sc.is_portable
+        /testing/expect. not sc.is_tag
+        /testing/expect. sc.has_default_instance
+        /testing/expectEqual (USize 4) (sc.fieldCount ())
+
+        f_cur = sc.findFieldByName "cur" orelse /ctrl/fail 'TestFailed "missing cur field"
+        /testing/expect. f_cur.kind == .sint
+        /testing/expectEqual (U16 32) f_cur.bit_width
+        /testing/expect. f_cur.has_default
+        /testing/expectEqual (USize 4) (sc.fieldDefaultBytes f_cur).len
+
+        f_shield = sc.findFieldByName "shield" orelse /ctrl/fail 'TestFailed "missing shield field"
+        /testing/expect. f_shield.kind == .uint
+        /testing/expectEqual (U16 16) f_shield.bit_width
+        f_shield_bytes = sc.fieldDefaultBytes f_shield
+        /testing/expectEqual (USize 2) f_shield_bytes.len
+        /testing/expectEqual (U8 25) f_shield_bytes[0]
+        /testing/expectEqual (U8 0) f_shield_bytes[1]
+
+        f_alive = sc.findFieldByName "alive" orelse /ctrl/fail 'TestFailed "missing alive field"
+        /testing/expect. f_alive.kind == .bool
+        /testing/expectEqual (U16 1) f_alive.bit_width
+
+        ;; Binary encode -> decode round-trip preserves every field and default slice.
+        buf = local (/mem/ArrayList 'Shared U8).empty
+        defer buf.deinit ()
+        sc.encodeBinary @buf
+
+        pos = local USize 0
+        decoded = local (ecs/TypeSchema 'Shared).decodeBinary (buf.slice ()) @pos
+        defer decoded.deinit ()
+
+        /testing/expectEqual (buf.len ()) pos
+        /testing/expectEqualStrings "game.Health" (decoded.name ())
+        /testing/expectEqual sc.layout_hash decoded.layout_hash
+        /testing/expectEqual (USize 4) (decoded.fieldCount ())
+        df_shield = decoded.findFieldByName "shield" orelse /ctrl/fail 'TestFailed "decoded shield missing"
+        /testing/expectEqual f_shield.offset df_shield.offset
+        /testing/expectEqual (U8 25) (decoded.fieldDefaultBytes df_shield)[0]
+
+test resource_singletons_portable_and_host = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /host/Interop
+    /ctrl/Err
+].
+    withHeap. fun ().
+        w = local (ecs/World 'Shared 'Ecs).initWithId (ecs/WorldId 2)
+        defer (w.deinit () catch ())
+
+        r_time = w.registerResourceWithDefault WorldTime "game.WorldTime" WorldTime{}
+        r_host = w.registerHostResource HostMetrics "host.Metrics"
+
+        /testing/expect. not w.hasResource r_time
+        /testing/expect. w.getResource r_time == null
+
+        w.insertResource r_time WorldTime{ .tick = 10, .dt = 0.032 }
+        /testing/expect. w.hasResource r_time
+        /testing/expectEqual (U32 1) (w.resourceCount ())
+
+        tp = w.getResource r_time orelse /ctrl/fail 'TestFailed "expected WorldTime resource"
+        /testing/expectEqual (U64 10) tp.tick
+        tp.tick <- 11
+        /testing/expectEqual (U64 11) ((w.getResource r_time orelse unreachable).tick)
+
+        ;; Host-only resource lives in RM without polluting 'Ecs slab.
+        slab_before = (w.slabPtr ()).bytesUsedBy (ecs/WorldId 2)
+        w.insertHostResource r_host HostMetrics{ .label = "metrics", .calls = 7 }
+        /testing/expectEqual slab_before ((w.slabPtr ()).bytesUsedBy (ecs/WorldId 2))
+        hp = w.getHostResource r_host orelse /ctrl/fail 'TestFailed "expected HostMetrics resource"
+        /testing/expectEqualStrings "metrics" hp.label
+        /testing/expectEqual (U32 7) hp.calls
+        hp.calls <- 9
+        /testing/expectEqual (U32 9) ((w.getHostResource r_host orelse unreachable).calls)
+
+        /testing/expect. w.removeResource r_time
+        /testing/expect. not w.hasResource r_time
+        /testing/expect. not w.removeResource r_time
+        /testing/expect. w.removeResource r_host
+        /testing/expectEqual (U32 0) (w.resourceCount ())
+
+test cross_world_entity_and_subtree_transfer = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /host/Interop
+    /ctrl/Err
+].
+    withHeap. fun ().
+        slab = /mem/create 'Shared (ecs/SlabAllocator 'Shared 'Ecs)
+        defer /mem/destroy slab
+        slab.* <- (ecs/SlabAllocator 'Shared 'Ecs).initOwned 4096
+        defer slab.deinit ()
+
+        w_src = local (ecs/World 'Shared 'Ecs).initWithSharedSlab (ecs/WorldId 2) slab
+        defer (w_src.deinit () catch ())
+        w_dst = local (ecs/World 'Shared 'Ecs).initWithSharedSlab (ecs/WorldId 3) slab
+        defer (w_dst.deinit () catch ())
+
+        pos_s = w_src.registerComponent Position "game.Position"
+        hp_s = w_src.registerComponent Health "game.Health"
+        tag_s = w_src.registerComponent ActiveTag "game.Active"
+        child_of_s = w_src.registerRelation "ChildOf" .exclusive
+        linked_s = w_src.registerRelation "LinkedTo" .multi
+
+        ;; Build a 4-entity hierarchy plus an unrelated entity that must remain in `w_src`.
+        stay = w_src.spawn ()
+        w_src.add stay pos_s Position{ .x = 999.0, .y = 999.0 }
+
+        root = w_src.spawn ()
+        w_src.add root pos_s Position{ .x = 1.0, .y = 2.0 }
+        w_src.addTag root tag_s
+
+        c1 = w_src.spawn ()
+        w_src.add c1 pos_s Position{ .x = 3.0, .y = 4.0 }
+        w_src.add c1 hp_s Health{ .cur = 50, .max = 100, .shield = 10, .alive = true }
+        w_src.link c1 child_of_s root
+
+        c2 = w_src.spawn ()
+        w_src.add c2 pos_s Position{ .x = 5.0, .y = 6.0 }
+        w_src.link c2 child_of_s root
+
+        gc = w_src.spawn ()
+        w_src.add gc pos_s Position{ .x = 7.0, .y = 8.0 }
+        w_src.link gc child_of_s c1
+
+        ;; Secondary internal relation + edge to outside entity `stay`.
+        w_src.link c1 linked_s c2
+        w_src.link c2 linked_s stay
+        w_src.flush ()
+
+        /testing/expectEqual (U32 5) (w_src.entityCount ())
+
+        ;; Transfer entire `root` subtree into `w_dst`.
+        remap = local (/mem/HashMap 'Shared ecs/EntityId ecs/EntityId).empty
+        defer remap.deinit ()
+        new_root = ecs/transferSubtreeWithMap @w_src @w_dst root child_of_s @remap
+
+        /testing/expectEqual (U32 1) (w_src.entityCount ())
+        /testing/expect. w_src.isAlive stay
+        /testing/expect. not w_src.isAlive root
+        /testing/expect. not w_src.isAlive c1
+        /testing/expectEqual (U32 4) (w_dst.entityCount ())
+        /testing/expect. w_dst.isAlive new_root
+
+        ;; Bind typed handles on `w_dst` (idempotent against schemas created during transfer).
+        pos_d = w_dst.registerComponent Position "game.Position"
+        hp_d = w_dst.registerComponent Health "game.Health"
+        tag_d = w_dst.registerComponent ActiveTag "game.Active"
+        child_of_d = w_dst.registerRelation "ChildOf" .exclusive
+        linked_d = w_dst.registerRelation "LinkedTo" .multi
+
+        new_c1 = remap.get c1 orelse /ctrl/fail 'TestFailed "missing remapped c1"
+        new_c2 = remap.get c2 orelse /ctrl/fail 'TestFailed "missing remapped c2"
+        new_gc = remap.get gc orelse /ctrl/fail 'TestFailed "missing remapped gc"
+
+        /testing/expect. w_dst.has new_root tag_d
+        /testing/expect. (w_dst.get new_root pos_d orelse unreachable).x == 1.0
+        /testing/expectEqual (I32 50) (w_dst.get new_c1 hp_d orelse unreachable).cur
+        /testing/expect. (w_dst.get new_gc pos_d orelse unreachable).y == 8.0
+
+        ;; Verify internal relations preserved and external edge dropped cleanly.
+        /testing/expect. (w_dst.targetOf new_c1 child_of_d orelse ecs/EntityId.null_entity) == new_root
+        /testing/expect. (w_dst.targetOf new_c2 child_of_d orelse ecs/EntityId.null_entity) == new_root
+        /testing/expect. (w_dst.targetOf new_gc child_of_d orelse ecs/EntityId.null_entity) == new_c1
+        /testing/expect. w_dst.hasEdge new_c1 linked_d new_c2
+        /testing/expectEqual (USize 0) (w_dst.targetsOf new_c2 linked_d).len
+
+        ;; Transfer single remaining entity `stay`.
+        new_stay = ecs/transferEntity @w_src @w_dst stay
+        /testing/expectEqual (U32 0) (w_src.entityCount ())
+        /testing/expectEqual (U32 5) (w_dst.entityCount ())
+        /testing/expect. (w_dst.get new_stay pos_d orelse unreachable).x == 999.0
+
+test world_snapshot_serialize_and_deserialize_roundtrip = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /host/Interop
+    /ctrl/Err
+].
+    withHeap. fun ().
+        w1 = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 7) 4096
+        defer (w1.deinit () catch ())
+
+        c_pos = w1.registerComponentWithDefault Position "game.Position" Position{}
+        c_vel = w1.registerComponent Velocity "game.Velocity"
+        c_tag = w1.registerComponent ActiveTag "game.Active"
+        c_host = w1.registerHostComponent HostMetrics "host.Debug"
+        r_time = w1.registerResourceWithDefault WorldTime "game.WorldTime" WorldTime{}
+        r_host = w1.registerHostResource HostMetrics "host.Metrics"
+        rel_child = w1.registerRelation "ChildOf" .exclusive
+
+        w1.insertResource r_time WorldTime{ .tick = 777, .dt = 0.02 }
+        w1.insertHostResource r_host HostMetrics{ .label = "skip-me", .calls = 3 }
+
+        e0 = w1.spawn ()
+        w1.add e0 c_pos Position{ .x = 10.0, .y = 20.0 }
+        w1.add e0 c_vel Velocity{ .dx = 1.0, .dy = -1.0 }
+        w1.addTag e0 c_tag
+        w1.add e0 c_host HostMetrics{ .label = "transient", .calls = 1 }
+
+        e1 = w1.spawn ()
+        w1.add e1 c_pos Position{ .x = 30.0, .y = 40.0 }
+        w1.link e1 rel_child e0
+        w1.flush ()
+
+        snap = local (/mem/ArrayList 'Shared U8).empty
+        defer snap.deinit ()
+        ecs/serializeWorld @w1 @snap
+
+        hdr = ecs/inspectSnapshotHeader (snap.slice ())
+        /testing/expectEqual ecs/snapshot_version hdr.version
+        /testing/expect. hdr.world_id == ecs/WorldId 7
+        /testing/expectEqual (U32 2) hdr.entity_count
+
+        ;; Deserialize into a brand-new empty world without pre-registering any types.
+        w2 = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 8) 4096
+        defer (w2.deinit () catch ())
+        remap = local (/mem/HashMap 'Shared ecs/EntityId ecs/EntityId).empty
+        defer remap.deinit ()
+        _ = ecs/deserializeWorld @w2 (snap.slice ()) @remap
+
+        /testing/expectEqual (U32 2) (w2.entityCount ())
+        /testing/expectEqual (U32 1) (w2.resourceCount ())
+
+        ;; Typed re-registration matches embedded schemas idempotently.
+        c_pos2 = w2.registerComponent Position "game.Position"
+        c_vel2 = w2.registerComponent Velocity "game.Velocity"
+        c_tag2 = w2.registerComponent ActiveTag "game.Active"
+        r_time2 = w2.registerResource WorldTime "game.WorldTime"
+        rel_child2 = w2.registerRelation "ChildOf" .exclusive
+
+        ne0 = remap.get e0 orelse /ctrl/fail 'TestFailed "missing remapped e0"
+        ne1 = remap.get e1 orelse /ctrl/fail 'TestFailed "missing remapped e1"
+
+        p0 = w2.get ne0 c_pos2 orelse /ctrl/fail 'TestFailed "missing ne0 position"
+        v0 = w2.get ne0 c_vel2 orelse /ctrl/fail 'TestFailed "missing ne0 velocity"
+        /testing/expect. p0.x == 10.0 and p0.y == 20.0
+        /testing/expect. v0.dx == 1.0 and v0.dy == -1.0
+        /testing/expect. w2.has ne0 c_tag2
+
+        p1 = w2.get ne1 c_pos2 orelse /ctrl/fail 'TestFailed "missing ne1 position"
+        /testing/expect. p1.x == 30.0 and p1.y == 40.0
+        /testing/expect. (w2.targetOf ne1 rel_child2 orelse ecs/EntityId.null_entity) == ne0
+
+        rt = w2.getResource r_time2 orelse /ctrl/fail 'TestFailed "missing restored WorldTime"
+        /testing/expectEqual (U64 777) rt.tick
+
+        ;; Deserializing into a world with a conflicting layout must fail with 'LayoutMismatch.
+        w_bad = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 9) 4096
+        defer (w_bad.deinit () catch ())
+        _ = w_bad.registerComponent PositionMismatch "game.Position"
+        remap_bad = local (/mem/HashMap 'Shared ecs/EntityId ecs/EntityId).empty
+        defer remap_bad.deinit ()
+        mismatch_caught = local false
+        do
+            _ = ecs/deserializeWorld @w_bad (snap.slice ()) @remap_bad
+            ()
+        where
+            /ctrl/Err => fun _e. mismatch_caught <- true
+        /testing/expect mismatch_caught
+
+private onDamage = fun
+    _ctx: ptr 'Shared (ecs/EventContext 'Shared 'Ecs)
+    _e: ecs/EntityId
+    hp: ptr 'Ecs Health
+    ev: ptr 'Shared DamageEvent
+-> ecs/EventResult with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /host/Interop
+    /ctrl/Err
+].
+    hp.cur <- hp.cur - ev.amount
+    ev.hits <- ev.hits + 1
+    .continue
+
+test batch_queries_and_hierarchical_events = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /host/Interop
+    /ctrl/Err
+].
+    withHeap. fun ().
+        w = local (ecs/World 'Shared 'Ecs).initWithId (ecs/WorldId 2)
+        defer (w.deinit () catch ())
+
+        c_pos = w.registerComponent Position "game.Position"
+        c_vel = w.registerComponent Velocity "game.Velocity"
+        c_hp = w.registerComponent Health "game.Health"
+        c_frz = w.registerComponent FrozenTag "game.Frozen"
+        ev_dmg = w.registerEvent DamageEvent "game.Damage"
+        r_child = w.registerRelation "ChildOf" .exclusive
+
+        w.onEvent c_hp ev_dmg ecs/priority_normal onDamage
+
+        parent = w.spawn ()
+        w.add parent c_pos Position{ .x = 1.0, .y = 0.0 }
+        w.add parent c_vel Velocity{ .dx = 2.0, .dy = 3.0 }
+        w.add parent c_hp Health{ .cur = 100, .max = 100, .shield = 0, .alive = true }
+
+        child = w.spawn ()
+        w.add child c_pos Position{ .x = 10.0, .y = 0.0 }
+        w.add child c_vel Velocity{ .dx = 5.0, .dy = 0.0 }
+        w.add child c_hp Health{ .cur = 50, .max = 50, .shield = 0, .alive = true }
+        w.addTag child c_frz
+        w.link child r_child parent
+        w.flush ()
+
+        ;; Filtered batch query excluding `FrozenTag` updates only `parent`.
+        flt = ecs/QueryFilter.none.withoutComp c_frz
+        w.query2Filtered c_pos c_vel flt. fun _ents, ps, vs.
+            i = local USize 0
+            while i < ps.len.
+                ps[i].x <- ps[i].x + vs[i].dx
+                ps[i].y <- ps[i].y + vs[i].dy
+                i <- i + 1
+
+        /testing/expect. (w.get parent c_pos orelse unreachable).x == 3.0
+        /testing/expect. (w.get child c_pos orelse unreachable).x == 10.0
+
+        ;; Cascading hierarchical event hits both `parent` and `child`.
+        dmg = local DamageEvent{ .amount = 15, .hits = 0 }
+        res = w.fire ev_dmg parent @dmg (ecs/Propagation.cascadeDown1 r_child)
+        /testing/expect. res == .continue
+        /testing/expectEqual (U32 2) dmg.hits
+        /testing/expectEqual (I32 85) (w.get parent c_hp orelse unreachable).cur
+        /testing/expectEqual (I32 35) (w.get child c_hp orelse unreachable).cur

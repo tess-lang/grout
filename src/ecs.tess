@@ -1,0 +1,116 @@
+;;; Public `/kit/ecs` facade exporting the Multi-World ECS, Meta-World, schemas, and `"kit.ecs"` SDK.
+
+public EntityId = ~/ecs/types/EntityId
+public WorldId = ~/ecs/types/WorldId
+public ComponentId = ~/ecs/types/ComponentId
+public ResourceId = ~/ecs/types/ResourceId
+public EventId = ~/ecs/types/EventId
+public RelationId = ~/ecs/types/RelationId
+public ArchetypeId = ~/ecs/types/ArchetypeId
+public Component = ~/ecs/types/Component
+public Resource = ~/ecs/types/Resource
+public Event = ~/ecs/types/Event
+public RelationKind = ~/ecs/types/RelationKind
+public Relation = ~/ecs/types/Relation
+public EventResult = ~/ecs/types/EventResult
+public Priority = ~/ecs/types/Priority
+public priority_first = ~/ecs/types/priority_first
+public priority_early = ~/ecs/types/priority_early
+public priority_normal = ~/ecs/types/priority_normal
+public priority_late = ~/ecs/types/priority_late
+public priority_last = ~/ecs/types/priority_last
+public PropagationKind = ~/ecs/types/PropagationKind
+public Propagation = ~/ecs/types/Propagation
+
+public guard_prefix_bytes = ~/ecs/slab/guard_prefix_bytes
+public default_initial_bytes = ~/ecs/slab/default_initial_bytes
+public FreeBlock = ~/ecs/slab/FreeBlock
+public SlabAllocMeta = ~/ecs/slab/SlabAllocMeta
+public SlabAllocator = ~/ecs/slab/SlabAllocator
+
+public ScalarKind = ~/ecs/schema/ScalarKind
+public FieldSchema = ~/ecs/schema/FieldSchema
+public TypeSchema = ~/ecs/schema/TypeSchema
+
+public ComponentInfo = ~/ecs/registry/ComponentInfo
+public ResourceInfo = ~/ecs/registry/ResourceInfo
+public EventInfo = ~/ecs/registry/EventInfo
+public RelationInfo = ~/ecs/registry/RelationInfo
+public TypeRegistry = ~/ecs/registry/TypeRegistry
+
+public Column = ~/ecs/archetype/Column
+public DispatchEntry = ~/ecs/archetype/DispatchEntry
+public DispatchPlan = ~/ecs/archetype/DispatchPlan
+public hashSignature = ~/ecs/archetype/hashSignature
+public Archetype = ~/ecs/archetype/Archetype
+public MigrateResult = ~/ecs/archetype/MigrateResult
+public ArchetypeStore = ~/ecs/archetype/ArchetypeStore
+
+public EntityState = ~/ecs/commands/EntityState
+public EntitySlot = ~/ecs/commands/EntitySlot
+public EntityAllocator = ~/ecs/commands/EntityAllocator
+public CommandTag = ~/ecs/commands/CommandTag
+public Command = ~/ecs/commands/Command
+public CommandQueue = ~/ecs/commands/CommandQueue
+
+public RelationKey = ~/ecs/relation/RelationKey
+public RelationStore = ~/ecs/relation/RelationStore
+
+public QueryFilter = ~/ecs/query/QueryFilter
+public eachFiltered = ~/ecs/query/eachFiltered
+public each1Filtered = ~/ecs/query/each1Filtered
+public each2Filtered = ~/ecs/query/each2Filtered
+public each3Filtered = ~/ecs/query/each3Filtered
+public each4Filtered = ~/ecs/query/each4Filtered
+
+public EventContext = ~/ecs/events/EventContext
+public EventBus = ~/ecs/events/EventBus
+public ErasedHandlerFn = ~/ecs/events/ErasedHandlerFn
+public TypedHandlerFn = ~/ecs/events/TypedHandlerFn
+public TagHandlerFn = ~/ecs/events/TagHandlerFn
+
+public ResourceSlot = ~/ecs/resources/ResourceSlot
+public ResourceStore = ~/ecs/resources/ResourceStore
+
+public snapshot_magic = ~/ecs/serialize/snapshot_magic
+public snapshot_version = ~/ecs/serialize/snapshot_version
+public SnapshotHeader = ~/ecs/serialize/SnapshotHeader
+public inspectSnapshotHeader = ~/ecs/serialize/inspectSnapshotHeader
+
+public World = ~/ecs/world/World
+public serializeWorld = ~/ecs/world/serializeWorld
+public deserializeWorld = ~/ecs/world/deserializeWorld
+public transferEntity = ~/ecs/world/transferEntity
+public transferSubtree = ~/ecs/world/transferSubtree
+public transferSubtreeWithMap = ~/ecs/world/transferSubtreeWithMap
+
+public ShortName = ~/ecs/meta_world/ShortName
+public ExtensionKind = ~/ecs/meta_world/ExtensionKind
+public ExtensionState = ~/ecs/meta_world/ExtensionState
+public ExtensionMeta = ~/ecs/meta_world/ExtensionMeta
+public WindowHandle = ~/ecs/meta_world/WindowHandle
+public SimWorldHandle = ~/ecs/meta_world/SimWorldHandle
+public PermissionPolicy = ~/ecs/meta_world/PermissionPolicy
+public RegisteredHook = ~/ecs/meta_world/RegisteredHook
+public LoadedPack = ~/ecs/meta_world/LoadedPack
+public AssetRegistry = ~/ecs/meta_world/AssetRegistry
+public MetaHandles = ~/ecs/meta_world/MetaHandles
+public MetaWorld = ~/ecs/meta_world/MetaWorld
+public HostMetaWorld = ~/ecs/meta_world/HostMetaWorld
+
+public ChunkDesc = ~/ecs/sdk/ChunkDesc
+public QuerySpec = ~/ecs/sdk/QuerySpec
+public KitEcs = ~/ecs/sdk/KitEcs
+public sliceFromSlabBase = ~/ecs/sdk/sliceFromSlabBase
+public sdkRegisterComponent = ~/ecs/sdk/sdkRegisterComponent
+public sdkRegisterResource = ~/ecs/sdk/sdkRegisterResource
+public sdkRegisterEvent = ~/ecs/sdk/sdkRegisterEvent
+public sdkRegisterRelation = ~/ecs/sdk/sdkRegisterRelation
+public sdkAdd = ~/ecs/sdk/sdkAdd
+public sdkAddTag = ~/ecs/sdk/sdkAddTag
+public sdkRead = ~/ecs/sdk/sdkRead
+public sdkWrite = ~/ecs/sdk/sdkWrite
+public sdkInsertResource = ~/ecs/sdk/sdkInsertResource
+public sdkReadResource = ~/ecs/sdk/sdkReadResource
+public sdkRemoveResource = ~/ecs/sdk/sdkRemoveResource
+public runWithWorld = ~/ecs/sdk/runWithWorld
