@@ -1,0 +1,261 @@
+;;; Freestanding unit tests for `/kit/app` concrete realtime application lifecycle:
+;;; - Unified `addNativeExtension` and `addWasmMod` registration
+;;; - All six canonical schedules (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`)
+;;;   composed over Layer 1 Hook Chains ordered by `(dep_rank, priority, reg_seq)`
+;;; - Fixed-timestep accumulator cadence, Simulation World management, mid-run mod unload, and clean shutdown
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+ecs = ~/ecs
+mod = ~/mod
+app = ~/app
+
+private test_heap = shared (array 524288 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'Ecs
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'Ecs, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 524288]
+    fl.run body
+
+private appendUleb32 = fun buf: ptr $Rb (/mem/ArrayList $R U8), v_in: U32 -> ()
+    with [/mem/ReadWrite Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        loop do
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            if v != 0.
+                buf.append (b bor 0x80)
+            else
+                buf.append b
+        until v == 0
+
+private appendCustomSec = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    name: ptr 'Constant slice U8
+    pay: ptr $Rp slice U8
+-> () with [/mem/Read Rp, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    body = local (/mem/ArrayList R U8).empty
+    defer body.deinit ()
+    appendUleb32 @body (/instr/castWrap U32 name.len)
+    body.appendSlice name
+    body.appendSlice pay
+    out.append 0
+    appendUleb32 out (/instr/castWrap U32 (body.len ()))
+    out.appendSlice (body.slice ())
+
+private buildMinimalGuestWasm = fun
+    R: Region
+    abi_json: ptr $Ra slice U8
+    mod_json: ptr $Rm slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Ra, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    magic = local (array 8 U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    out.appendSlice magic[0 ..< 8]
+    appendCustomSec @out "tess.abi" abi_json
+    appendCustomSec @out "tess.mod" mod_json
+    out
+
+private guest_abi_json : ptr 'Constant slice U8 =
+    \\{
+    \\  "schema_version": 2,
+    \\  "module": "guest_mod",
+    \\  "target": "wasm32",
+    \\  "pointer_bits": 32,
+    \\  "abi_hash": "0x0000000000000010",
+    \\  "memories": { "imported": [], "defined": [{ "name": "memory", "export_name": "memory", "wasm_index": 0, "initial_pages": 2, "is_default": true }] },
+    \\  "types": [],
+    \\  "functions": {
+    \\    "exported": [
+    \\      { "name": "on_frame", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "on_unload", "is_entry": false, "is_test": false, "is_lifecycle": true, "has_sret": false, "wasm_params": [], "wasm_results": [] }
+    \\    ],
+    \\    "imported": []
+    \\  },
+    \\  "capabilities": [],
+    \\  "lifecycle": { "on_load": false, "on_unload": true, "on_reload": false, "export_state": false, "import_state": false, "on_init": false }
+    \\}
+
+private AppTrace = struct {
+    .events: /mem/ArrayList 'Shared U8 = (/mem/ArrayList 'Shared U8).empty
+    .fixed_ticks: U32 = 0
+    .frame_calls: U32 = 0
+    .render_calls: U32 = 0
+    .reload_owner: U32 = 0
+    .reload_gen: U64 = 0
+    .shutdown_code: I32 = -1
+    .last_viewport_w: U32 = 0
+    .guest_frames: U32 = 0
+    .guest_dropped: Bool = false
+}
+
+private appendEv = fun tr: ptr 'Shared AppTrace, s: ptr 'Constant slice U8 -> ()
+    with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        when tr.events.len () > 0. tr.events.append (U8 '|')
+        tr.events.appendSlice s
+
+private coreWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
+    tr : ptr 'Shared AppTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared AppTrace) (raw_u orelse unreachable)
+    _ = ctx.attachNativeBeforeCtx app/StartupCtx () app/schedule_startup 0 tr (fun t, c.
+        appendEv t "core:startup"
+        c)
+    _ = ctx.attachNativeBeforeCtx app/FixedStepCtx () app/schedule_fixed_update 0 tr (fun t, c.
+        t.fixed_ticks <- t.fixed_ticks + 1
+        appendEv t "core:fixed"
+        c)
+    _ = ctx.attachNativeBeforeCtx app/FrameCtx () app/schedule_frame_update 0 tr (fun t, c.
+        t.frame_calls <- t.frame_calls + 1
+        appendEv t "core:frame"
+        c)
+    _ = ctx.attachNativeBeforeCtx app/RenderCtx () app/schedule_render 0 tr (fun t, c.
+        t.render_calls <- t.render_calls + 1
+        t.last_viewport_w <- c.width
+        appendEv t "core:render"
+        c)
+    _ = ctx.attachNativeBeforeCtx app/ReloadCtx () app/schedule_reload 0 tr (fun t, c.
+        t.reload_owner <- c.owner_id
+        t.reload_gen <- c.generation
+        appendEv t "core:reload"
+        c)
+    _ = ctx.attachNativeBeforeCtx app/ShutdownCtx () app/schedule_shutdown 0 tr (fun t, c.
+        t.shutdown_code <- c.exit_code
+        appendEv t "core:shutdown"
+        c)
+
+private gameplayWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
+    tr : ptr 'Shared AppTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared AppTrace) (raw_u orelse unreachable)
+    ;; Gameplay depends on core (dep_rank 1 > core dep_rank 0), so its hooks deterministically follow core's.
+    _ = ctx.attachNativeBeforeCtx app/StartupCtx () app/schedule_startup 0 tr (fun t, c.
+        appendEv t "game:startup"
+        c)
+    _ = ctx.attachNativeAroundCtx app/FrameCtx () app/schedule_frame_update 0 tr (fun t, tok, c.
+        appendEv t "game:frame_enter"
+        _ = /ext/callNext () tok c
+        appendEv t "game:frame_exit")
+
+test app_six_schedules_fixed_step_wasm_and_shutdown = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /ctrl/Err
+].
+    withHeap. fun ().
+        my_app = local (app/App 'Shared 'Ecs).init 60
+        defer (my_app.deinit () catch ())
+
+        my_app.setViewport 1920 1080
+        sim_wid = my_app.createSimWorld "main_world" null
+        /testing/expect. my_app.simWorldPtr sim_wid != null
+
+        tr = /mem/create 'Shared AppTrace
+        tr.* <- AppTrace{}
+        defer do
+            tr.events.deinit ()
+            /mem/destroy tr
+
+        m_core = local (mod/ModManifest 'Shared).init "app.core" (mod/SemVer.make 1 0 0)
+        m_game = local (mod/ModManifest 'Shared).init "app.gameplay" (mod/SemVer.make 1 0 0)
+        m_game.addDep "app.core" "^1.0.0"
+
+        _ = my_app.addNativeExtension (mod/NativeExtensionDesc 'Shared){
+            .manifest = m_core
+            .kind = .builtin
+            .user_ctx = tr
+            .on_wire = coreWire
+        }
+        _ = my_app.addNativeExtension (mod/NativeExtensionDesc 'Shared){
+            .manifest = m_game
+            .user_ctx = tr
+            .on_wire = gameplayWire
+        }
+
+        ;; Also register a Wasm mod depending on `app.gameplay` (dep_rank 2).
+        m_guest = local (mod/ModManifest 'Shared).init "mod.guest" (mod/SemVer.make 0 1 0)
+        m_guest.addDep "app.gameplay" "^1.0.0"
+        gm_json = local (/mem/ArrayList 'Shared U8).empty
+        defer gm_json.deinit ()
+        m_guest.toJson @gm_json
+        m_guest.deinit ()
+        guest_wasm = buildMinimalGuestWasm 'Shared guest_abi_json (gm_json.slice ())
+        _ = my_app.addWasmMod (mod/WasmModDesc 'Shared){ .wasm_bytes = guest_wasm }
+
+        ;; Bootstrap & run `startup` schedule.
+        rep = local do
+            my_app.startupWithBackend ()
+        where
+            (mod/ModWasmBackend 'Shared).instantiateMod _ _ _ _ _ _ _ => U32 77
+            (mod/ModWasmBackend 'Shared).callModPhase _ _ => ()
+            (mod/ModWasmBackend 'Shared).callModServiceI32 _ _ a b => a + b
+            (mod/ModWasmBackend 'Shared).dropMod _ => do
+                tr.guest_dropped <- true
+            (/ext/GuestHookDispatch 'Shared).callGuest _ _ _ _ _ _ _ => U32 0
+        defer rep.deinit ()
+        /testing/expect. rep.isOk ()
+        /testing/expectEqualStrings "core:startup|game:startup" (tr.events.slice ())
+
+        ;; Attach guest mod's `"on_frame"` export to `frame_update` (`.after`, dep_rank 2).
+        orch = my_app.orchestratorPtr ()
+        guest_oid = orch.modOwnerId "mod.guest" orelse unreachable
+        guest_gid = orch.modGuestId "mod.guest" orelse unreachable
+        guest_rank = orch.modDepRank "mod.guest" orelse unreachable
+        /testing/expectEqual (I32 2) guest_rank
+        _ = my_app.addScheduleGuest .frame_update guest_oid .after guest_rank 0 guest_gid "on_frame"
+
+        ;; Step one frame with dt = 0.035s at 60Hz (~0.01667s/tick) -> 2 fixed updates, 1 frame_update, 1 render.
+        tr.events.clear ()
+        fixed_ran = do
+            my_app.stepFrameWithDispatch 0.035
+        where
+            (/ext/GuestHookDispatch 'Shared).callGuest gid exp_name _phase _tok _in _ex _out => do
+                /testing/expectEqual (U32 77) gid
+                /testing/expectEqualStrings "on_frame" exp_name
+                tr.guest_frames <- tr.guest_frames + 1
+                appendEv tr "guest:frame"
+                U32 0
+
+        /testing/expectEqual (U32 2) fixed_ran
+        /testing/expectEqual (U64 2) (my_app.tickCount ())
+        /testing/expectEqual (U64 1) (my_app.frameCount ())
+        /testing/expectEqual (U32 1920) tr.last_viewport_w
+        /testing/expectEqual (U32 1) tr.guest_frames
+        /testing/expectEqualStrings
+            "core:fixed|core:fixed|core:frame|game:frame_enter|game:frame_exit|guest:frame|core:render"
+            (tr.events.slice ())
+
+        ;; Trigger `reload` schedule.
+        tr.events.clear ()
+        my_app.triggerReload guest_oid 2
+        /testing/expectEqual guest_oid tr.reload_owner
+        /testing/expectEqual (U64 2) tr.reload_gen
+        /testing/expectEqualStrings "core:reload" (tr.events.slice ())
+
+        ;; Unload `mod.guest` mid-run and confirm its schedule hook is detached cleanly.
+        unloaded_g = do
+            my_app.unloadModWithBackend "mod.guest" false
+        where
+            (mod/ModWasmBackend 'Shared).instantiateMod _ _ _ _ _ _ _ => U32 0
+            (mod/ModWasmBackend 'Shared).callModPhase _ _ => ()
+            (mod/ModWasmBackend 'Shared).callModServiceI32 _ _ a b => a + b
+            (mod/ModWasmBackend 'Shared).dropMod _ => do
+                tr.guest_dropped <- true
+        /testing/expectEqual (USize 1) unloaded_g
+        /testing/expect tr.guest_dropped
+
+        tr.events.clear ()
+        _ = my_app.stepFrame 0.010
+        /testing/expectEqual (U32 1) tr.guest_frames
+        /testing/expectEqualStrings "core:frame|game:frame_enter|game:frame_exit|core:render" (tr.events.slice ())
+
+        ;; Graceful `shutdown` fires `"app.shutdown"` and unloads remaining mods.
+        tr.events.clear ()
+        unloaded_rem = my_app.shutdown 0
+        /testing/expectEqual (USize 2) unloaded_rem
+        /testing/expectEqual (I32 0) tr.shutdown_code
+        /testing/expectEqualStrings "core:shutdown" (tr.events.slice ())
+        /testing/expectEqual (USize 0) (orch.activeModCount ())

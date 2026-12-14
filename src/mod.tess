@@ -1,7 +1,41 @@
-;;; Layer 2 two-tier mod orchestration (`/kit/mod`).
-;;;
-;;; Placeholder facade reserved for Milestone 6 (`ModManifest`, `tess.mod` custom section,
-;;; DAG ABI wiring, and `declare` -> `wire` -> `ready` mutual coordination).
+;;; Public `/kit/mod` facade exporting pure-Tess mod manifests, SemVer constraints,
+;;; and the two-tier `ModOrchestrator` (`declare` -> `wire` -> `ready`).
 
 ;;; Version tag of the `/kit/mod` module contract.
-public module_version : U32 = 0
+public module_version : U32 = 1
+
+public readModSection = ~/mod/manifest/readModSection
+public mod_manifest_schema_version = ~/mod/manifest/mod_manifest_schema_version
+public SemVer = ~/mod/manifest/SemVer
+public VersionReqOp = ~/mod/manifest/VersionReqOp
+public VersionClause = ~/mod/manifest/VersionClause
+public VersionReq = ~/mod/manifest/VersionReq
+public ModDepData = ~/mod/manifest/ModDepData
+public ModManifestData = ~/mod/manifest/ModManifestData
+public ModDep = ~/mod/manifest/ModDep
+public ModManifest = ~/mod/manifest/ModManifest
+
+public ModHandle = ~/mod/orchestrator/ModHandle
+public ModPhase = ~/mod/orchestrator/ModPhase
+public ProvidedCapability = ~/mod/orchestrator/ProvidedCapability
+public ModDiagKind = ~/mod/orchestrator/ModDiagKind
+public modDiagKindName = ~/mod/orchestrator/modDiagKindName
+public ModDiag = ~/mod/orchestrator/ModDiag
+public OrchestratorReport = ~/mod/orchestrator/OrchestratorReport
+public CrossGuestRoute = ~/mod/orchestrator/CrossGuestRoute
+public AbiWirePlan = ~/mod/orchestrator/AbiWirePlan
+public ModWasmBackend = ~/mod/orchestrator/ModWasmBackend
+public runNativeOnly = ~/mod/orchestrator/runNativeOnly
+public KitMod = ~/mod/orchestrator/KitMod
+public HostRefs = ~/mod/orchestrator/HostRefs
+public NativeServiceI32Fn = ~/mod/orchestrator/NativeServiceI32Fn
+public ServiceKind = ~/mod/orchestrator/ServiceKind
+public ServiceEntry = ~/mod/orchestrator/ServiceEntry
+public HookPointAnchor = ~/mod/orchestrator/HookPointAnchor
+public ModSummary = ~/mod/orchestrator/ModSummary
+public syncAssetRegistry = ~/mod/orchestrator/syncAssetRegistry
+public ModPhaseCtx = ~/mod/orchestrator/ModPhaseCtx
+public ModPhaseFn = ~/mod/orchestrator/ModPhaseFn
+public NativeExtensionDesc = ~/mod/orchestrator/NativeExtensionDesc
+public WasmModDesc = ~/mod/orchestrator/WasmModDesc
+public ModOrchestrator = ~/mod/orchestrator/ModOrchestrator

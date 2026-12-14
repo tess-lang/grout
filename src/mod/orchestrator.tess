@@ -1,0 +1,2309 @@
+;;; Two-tier mod orchestrator (`ModOrchestrator RM`) with Host Meta-World integration,
+;;; deterministic Tier-1 DAG resolution + cross-mod ABI wiring, Tier-2 `declare` -> `wire` -> `ready`
+;;; mutual-dependency coordination, and relational `OwnedBy`/`DependsOn` mod unload.
+;;;
+;;; Freestanding Layer 2 module compiling identically for `native` and `wasm32`. Native desktop
+;;; hosts discharge `ModWasmBackend 'C` against Layer 1 `/tess/embed` `EnvBuilder` + `HookHostBridge`;
+;;; pure-native apps can use `runNativeOnly`.
+
+ecs = ~/ecs
+asset = ~/asset
+man = ~/mod/manifest
+
+private dupBytes = fun
+    R: Region
+    src: ptr $Rs slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    when src.len > 0.
+        out.appendSlice src
+    out
+
+private valTypeSlicesMatch = fun a: ptr $Ra slice /ext/ValType, b: ptr $Rb slice /ext/ValType -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when a[i] != b[i]. return false
+            i <- i + 1
+        true
+
+private buildPrefixedExportName = fun
+    R: Region
+    abi_name: ptr $Ra slice U8
+    op_name: ptr $Ro slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Ra, /mem/Read Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    i = local USize 0
+    while i < abi_name.len.
+        c = abi_name[i]
+        out.append (if c == U8 '.' or c == U8 '-' or c == U8 '/'. U8 '_' else c)
+        i <- i + 1
+    out.append (U8 '_')
+    out.appendSlice op_name
+    out
+
+;;; Unique 32-bit handle identifying a mod registered inside `ModOrchestrator`.
+public ModHandle = newtype U32 with
+    ;;; Sentinel invalid mod handle (`0`).
+    invalid = Self 0
+
+    ;;; Return the underlying 32-bit handle value.
+    raw = fun self: Self -> U32. U32 self
+
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Startup orchestration phase of `ModOrchestrator`.
+public ModPhase = enum [/attr/backing U8] {
+    ;;; Phase 1: mods register components, hook points, asset schemas, and late-bound services.
+    .declare = 0
+    ;;; Phase 2: mods query optional peer services and attach cross-mod Hook Chain interceptors.
+    .wire = 1
+    ;;; Phase 3: registries are sealed and mods finalize startup invariants.
+    .ready = 2
+    ;;; Steady-state runtime execution after bootstrap completes.
+    .running = 3
+}
+
+;;; Meta-World component attached to capability entities linked via `ProvidesCap` and `OwnedBy`.
+public ProvidedCapability = struct {
+    ;;; Deterministic 64-bit FNV-1a hash of `abi_name`.
+    .abi_hash: U64 = 0
+    ;;; Provided ABI effect namespace (e.g. `"mod_a.api"`).
+    .abi_name: ecs/ShortName = ecs/ShortName.empty
+    ;;; Owner identifier of the extension providing this capability.
+    .provider_owner_id: U32 = 0
+}
+
+;;; Diagnostic category emitted by `ModOrchestrator` during DAG resolution, wiring, or unload.
+public ModDiagKind = enum [/attr/backing U8] {
+    ;;; Two registered mods share the same manifest `id`.
+    .duplicate_mod_id = 0
+    ;;; A required dependency mod is missing from the orchestrator.
+    .missing_dependency = 1
+    ;;; A dependency mod is present but its SemVer does not satisfy the declared `VersionReq`.
+    .version_mismatch = 2
+    ;;; A directed cycle was detected in the Tier-1 dependency graph.
+    .dependency_cycle = 3
+    ;;; Two mods declare the same ABI effect namespace in `.provides`.
+    .duplicate_capability_provider = 4
+    ;;; A mod imports a capability provided by another mod not ordered earlier in the DAG.
+    .unordered_capability_dep = 5
+    ;;; A provider Wasm mod does not export a symbol required by a dependent mod's capability op.
+    .missing_export = 6
+    ;;; A provider export's Wasm signature does not match the consumer's capability op signature.
+    .signature_mismatch = 7
+    ;;; A mod requests or imports a capability denied by its `PermissionPolicy`.
+    .capability_denied = 8
+    ;;; An unload was rejected because active dependent mods still depend on this mod.
+    .has_dependents = 9
+}
+
+;;; Return a canonical short identifier string for a `ModDiagKind`.
+public modDiagKindName = fun k: ModDiagKind -> ptr 'Constant slice U8.
+    match k.
+        .duplicate_mod_id => "duplicate_mod_id"
+        .missing_dependency => "missing_dependency"
+        .version_mismatch => "version_mismatch"
+        .dependency_cycle => "dependency_cycle"
+        .duplicate_capability_provider => "duplicate_capability_provider"
+        .unordered_capability_dep => "unordered_capability_dep"
+        .missing_export => "missing_export"
+        .signature_mismatch => "signature_mismatch"
+        .capability_denied => "capability_denied"
+        .has_dependents => "has_dependents"
+
+;;; Single structured diagnostic recorded in an `OrchestratorReport R`.
+public ModDiag = fun R: Region -> Type.
+    ByteBuf = /mem/ArrayList R U8
+    newtype struct {
+        ;;; Diagnostic category.
+        .kind: ModDiagKind = .missing_dependency
+        ;;; Affected mod identifier (or cycle summary subject).
+        .mod_id: ByteBuf = ByteBuf.empty
+        ;;; Human-readable diagnostic explanation.
+        .detail: ByteBuf = ByteBuf.empty
+    } with
+        ;;; Release owned string buffers for this diagnostic.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.mod_id.deinit ()
+            self.detail.deinit ()
+
+;;; Collection of structured diagnostics produced during DAG resolution and Tier-1 wiring.
+public OrchestratorReport = fun R: Region -> Type.
+    DiagList = /mem/ArrayList R (ModDiag R)
+    newtype struct {
+        ;;; Recorded diagnostics in discovery order.
+        .diags: DiagList = DiagList.empty
+    } with
+        ;;; Empty passing report.
+        empty = Self{}
+
+        ;;; Release all diagnostics and owned buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            i = local USize 0
+            while i < self.diags.len ().
+                dp = self.diags.getPtr i catch unreachable
+                dp.deinit ()
+                i <- i + 1
+            self.diags.deinit ()
+
+        ;;; Return `true` when zero diagnostics were recorded.
+        isOk = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs].
+            self.diags.len () == 0
+
+        ;;; Return the number of recorded diagnostics.
+        errorCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.diags.len ()
+
+        ;;; Return `true` when at least one diagnostic matches `kind`.
+        hasKind = fun self: ptr $Rs Self, kind: ModDiagKind -> Bool
+            with [/mem/Read Rs, /mem/Read R].
+                i = local USize 0
+                while i < self.diags.len ().
+                    dp = self.diags.getPtr i catch unreachable
+                    when dp.kind == kind. return true
+                    i <- i + 1
+                false
+
+        ;;; Append a new diagnostic entry.
+        addDiag = fun
+            self: ptr $Rs Self
+            kind: ModDiagKind
+            mod_id: ptr $Rm slice U8
+            detail: ptr $Rd slice U8
+        -> () with [
+            /mem/Read Rm
+            /mem/Read Rd
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            mb = local dupBytes R mod_id
+            unwind defer mb.deinit ()
+            db = local dupBytes R detail
+            unwind defer db.deinit ()
+            self.diags.append (ModDiag R){
+                .kind = kind
+                .mod_id = mb
+                .detail = db
+            }
+
+        ;;; Format all recorded diagnostics as newline-separated lines into `out`.
+        formatInto = fun
+            self: ptr $Rs Self
+            out: ptr $Ro (/mem/ArrayList $Ra U8)
+        -> () with [
+            /mem/Read Rs
+            /mem/Read R
+            /mem/ReadWrite Ro
+            /mem/ReadWrite Ra
+            /mem/Alloc Ra
+            /ctrl/Err
+        ].
+            i = local USize 0
+            while i < self.diags.len ().
+                dp = self.diags.getPtr i catch unreachable
+                out.appendSlice "["
+                out.appendSlice (modDiagKindName dp.kind)
+                out.appendSlice "] "
+                out.appendSlice (dp.mod_id.slice ())
+                out.appendSlice ": "
+                out.appendSlice (dp.detail.slice ())
+                out.append (U8 '\n')
+                i <- i + 1
+
+        ;;; Unwind with `/ctrl/Err` (`'OrchestrationFailed`) when this report contains errors.
+        requireOk = fun self: ptr $Rs Self -> () with [/mem/Read Rs, /ctrl/Err].
+            unless self.isOk ().
+                /ctrl/fail 'OrchestrationFailed "mod orchestration validation failed"
+
+;;; Single resolved Tier-1 cross-mod ABI route mapping a consumer import `(abi_name, wasm_symbol)`
+;;; to an upstream provider mod's Wasm export or native capability handler.
+public CrossGuestRoute = fun R: Region -> Type.
+    ByteBuf = /mem/ArrayList R U8
+    ValList = /mem/ArrayList R /ext/ValType
+    newtype struct {
+        ;;; Boundary ABI capability namespace (e.g. `"mod_a.api"`).
+        .abi_name: ByteBuf = ByteBuf.empty
+        ;;; Tess effect operation name.
+        .op_name: ByteBuf = ByteBuf.empty
+        ;;; Lowered Wasm import symbol name (e.g. `"compute"` or `"compute$mem1"`).
+        .wasm_symbol: ByteBuf = ByteBuf.empty
+        ;;; Upstream provider mod identifier.
+        .provider_mod_id: ByteBuf = ByteBuf.empty
+        ;;; Live provider Wasm guest ID (`0` when `provider_is_native` is `true`).
+        .provider_guest_id: U32 = 0
+        ;;; Whether the provider is a native extension rather than a Wasm guest.
+        .provider_is_native: Bool = false
+        ;;; Resolved export symbol name on the provider Wasm guest.
+        .provider_export: ByteBuf = ByteBuf.empty
+        ;;; Lowered WebAssembly parameter types.
+        .wasm_params: ValList = ValList.empty
+        ;;; Lowered WebAssembly result types.
+        .wasm_results: ValList = ValList.empty
+        ;;; Bitmask of Memory 0 `(ptr, len)` slice parameter slots for cross-guest marshaling.
+        .slice_slot_mask: U32 = 0
+    } with
+        ;;; Release all owned buffers in this route descriptor.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.abi_name.deinit ()
+            self.op_name.deinit ()
+            self.wasm_symbol.deinit ()
+            self.provider_mod_id.deinit ()
+            self.provider_export.deinit ()
+            self.wasm_params.deinit ()
+            self.wasm_results.deinit ()
+
+;;; Resolved Tier-1 ABI wiring plan passed to `ModWasmBackend.instantiateMod` for one Wasm guest.
+public AbiWirePlan = fun R: Region -> Type.
+    RouteList = /mem/ArrayList R (CrossGuestRoute R)
+    newtype struct {
+        ;;; Cross-mod ABI forwarding routes to install on the consumer guest's `EnvBuilder`.
+        .routes: RouteList = RouteList.empty
+    } with
+        ;;; Empty wiring plan.
+        empty = Self{}
+
+        ;;; Release all routes and owned buffers in this plan.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            i = local USize 0
+            while i < self.routes.len ().
+                rp = self.routes.getPtr i catch unreachable
+                rp.deinit ()
+                i <- i + 1
+            self.routes.deinit ()
+
+        ;;; Return the number of resolved cross-mod ABI routes.
+        len = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.routes.len ()
+
+        ;;; Look up a resolved route by `(abi_name, op_name)`, or `null`.
+        findRoute = fun
+            self: ptr $Rs Self
+            abi_name: ptr $Ra slice U8
+            op_name: ptr $Ro slice U8
+        -> opt ptr R (CrossGuestRoute R) with [
+            /mem/Read Rs
+            /mem/Read Ra
+            /mem/Read Ro
+            /mem/Read R
+        ].
+            i = local USize 0
+            while i < self.routes.len ().
+                rp = self.routes.getPtr i catch unreachable
+                when
+                    /str/eql (rp.abi_name.slice ()) abi_name
+                    /str/eql (rp.op_name.slice ()) op_name
+                .
+                    return rp
+                i <- i + 1
+            null
+
+;;; Algebraic effect abstracting the host WebAssembly runtime (`EnvBuilder` / Wasmtime or JS host)
+;;; so `ModOrchestrator` remains 100% freestanding across `native` and `wasm32`.
+public ModWasmBackend = effect RM: Region.
+    ;;; Validate and instantiate a Wasm mod using its binary, parsed `AbiManifest`, resolved Tier-1
+    ;;; `AbiWirePlan`, `PermissionPolicy`, `owner_id`, and `dep_rank`, returning a non-zero `guest_id`.
+    instantiateMod : fun
+        mod_id: ptr RM slice U8
+        wasm_bytes: ptr RM slice U8
+        abi_manifest: ptr RM (/ext/AbiManifest RM)
+        wire_plan: ptr RM (AbiWirePlan RM)
+        policy: ecs/PermissionPolicy
+        owner_id: U32
+        dep_rank: I32
+    -> U32 with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+    ;;; Invoke a zero-argument lifecycle or phase export on `guest_id` (such as `"mod_declare"`).
+    callModPhase : fun guest_id: U32, export_name: ptr 'Constant slice U8 -> ()
+        with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+    ;;; Invoke a Tier-2 late-bound guest service export `(I32, I32) -> I32` on `guest_id`.
+    callModServiceI32 : fun guest_id: U32, export_name: ptr RM slice U8, arg0: I32, arg1: I32 -> I32
+        with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+    ;;; Drop the live Wasm instance and detach bridge state for `guest_id`.
+    dropMod : fun guest_id: U32 -> () with [/mem/ReadWrite RM, /mem/Alloc RM]
+
+;;; Discharge `ModWasmBackend RM` for native-only hosts (fails cleanly if a `.wasm` mod is instantiated).
+public runNativeOnly = fun
+    RM: Region
+    body: fun () -> $Out with [ModWasmBackend RM, ...$Rest]
+-> Out with [/ctrl/Err, ...Rest].
+    do
+        body ()
+    where
+        (ModWasmBackend RM).instantiateMod _ _ _ _ _ _ _ =>
+            /ctrl/fail 'NoWasmBackend "cannot instantiate Wasm mod without an active ModWasmBackend handler"
+        (ModWasmBackend RM).callModPhase _ _ =>
+            /ctrl/fail 'NoWasmBackend "cannot invoke Wasm mod phase without an active ModWasmBackend handler"
+        (ModWasmBackend RM).callModServiceI32 _ _ _ _ =>
+            /ctrl/fail 'NoWasmBackend "cannot invoke Wasm mod service without an active ModWasmBackend handler"
+        (ModWasmBackend RM).dropMod _ => ()
+
+;;; Unified Layer 2 mod coordination boundary effect (`effect [/attr/abi "kit.mod"]`).
+;;; Discharges natively via `ModPhaseCtx.runWithKitMod` or lowers to `"kit.mod"` Wasm imports.
+public KitMod = effect [/attr/abi "kit.mod"].
+    ;;; Return the current `ModPhase` discriminant (`0=declare`, `1=wire`, `2=ready`, `3=running`).
+    currentPhase : fun () -> U32
+    ;;; Return `true` when mod `id` is currently loaded and active.
+    isModLoaded : fun id: ptr $R slice U8 -> Bool with [/mem/Read R]
+    ;;; Define (or look up) a named Hook Chain point during `.declare`, returning its `HookPointId` raw value.
+    defineHookPoint : fun name: ptr $R slice U8, in_size: U32, out_size: U32 -> U32 with [/mem/Read R]
+    ;;; Attach a guest hook export (`phase`: `0=before`, `1=around`, `2=after`) onto `point_name`.
+    attachHook : fun point_name: ptr $Rp slice U8, phase: U8, priority: I32, export_name: ptr $Re slice U8 -> U64
+        with [/mem/Read Rp, /mem/Read Re]
+    ;;; Publish a Tier-2 late-bound guest service endpoint during `.declare`, returning `true` on success.
+    publishService : fun service_name: ptr $Rn slice U8, export_name: ptr $Re slice U8 -> Bool
+        with [/mem/Read Rn, /mem/Read Re]
+    ;;; Return `true` when Tier-2 service `service_name` has been published by any active mod.
+    hasService : fun service_name: ptr $Rn slice U8 -> Bool with [/mem/Read Rn]
+    ;;; Invoke a Tier-2 late-bound service `(arg0, arg1) -> I32` published by a native or Wasm peer.
+    callServiceI32 : fun service_name: ptr $Rn slice U8, arg0: I32, arg1: I32 -> I32 with [/mem/Read Rn]
+
+;;; References to the host Meta-World, HookRegistry, and AssetServer operated on by `ModOrchestrator`.
+public HostRefs = fun RM: Region -> Type.
+    struct {
+        ;;; Host/App Meta-World tracking extensions, hooks, packs, and relations.
+        .meta: ptr RM (ecs/MetaWorld RM)
+        ;;; Shared Layer 1 Hook Registry backing schedule and cross-mod Hook Chains.
+        .hooks: ptr RM (/ext/HookRegistry RM)
+        ;;; Layer 2 AssetServer mounting mod `.tesspack` bundles and blobs.
+        .assets: ptr RM (asset/AssetServer RM)
+    }
+
+;;; Type-erased native Tier-2 service callback `(ctx, arg0, arg1) -> I32`.
+public NativeServiceI32Fn = fun RM: Region -> Type.
+    ptr 'Constant (fun opt ptr RM Opaque, I32, I32 -> I32 with [
+        /mem/ReadWrite RM
+        /mem/Alloc RM
+        /ctrl/Err
+    ])
+
+;;; Storage category of a Tier-2 late-bound service registered during `.declare`.
+public ServiceKind = enum [/attr/backing U8] {
+    ;;; Service backed by a native pointer/function.
+    .native = 0
+    ;;; Service backed by a Wasm guest export.
+    .guest = 1
+}
+
+;;; Tier-2 late-bound service descriptor published during Phase 1 (`declare`) and queried in Phase 2 (`wire`).
+public ServiceEntry = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        ;;; Unique service identifier (e.g. `"blacksmith.forge"`).
+        .name: ByteBuf = ByteBuf.empty
+        ;;; Owner extension identifier for relational cleanup on unload.
+        .owner_id: U32 = 0
+        ;;; Backing service kind (`.native` or `.guest`).
+        .kind: ServiceKind = .native
+        ;;; Opaque native service context or vtable pointer (when `.native`).
+        .native_ptr: opt ptr RM Opaque = null
+        ;;; Optional native `(I32, I32) -> I32` invocation endpoint (when `.native`).
+        .native_i32_fn: opt NativeServiceI32Fn RM = null
+        ;;; Owning Wasm guest ID (when `.guest`).
+        .guest_id: U32 = 0
+        ;;; Exported Wasm function name (when `.guest`).
+        .export_name: ByteBuf = ByteBuf.empty
+    } with
+        ;;; Release owned string buffers for this service entry.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.name.deinit ()
+            self.export_name.deinit ()
+
+;;; Tracks the primary `RegisteredHook` entity for a hook point so subsequent hooks record `OverridesHook`.
+public HookPointAnchor = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        ;;; Hook point name.
+        .name: ByteBuf = ByteBuf.empty
+        ;;; Layer 1 `HookPointId`.
+        .point_id: /ext/HookPointId = /ext/HookPointId 0
+        ;;; First hook entity attached to this point (target for `OverridesHook` edges).
+        .first_hook_entity: opt ecs/EntityId = null
+    } with
+        ;;; Release the owned name buffer.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.name.deinit ()
+
+;;; Lightweight non-recursive summary of one registered mod exposed to `ModPhaseCtx`.
+public ModSummary = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        ;;; Mod identifier string.
+        .id: ByteBuf = ByteBuf.empty
+        ;;; Parsed semantic version.
+        .version: man/SemVer = man/SemVer.zero
+        ;;; Execution kind (`.builtin`, `.native`, `.wasm`).
+        .kind: ecs/ExtensionKind = .native
+        ;;; Current lifecycle state.
+        .state: ecs/ExtensionState = .declared
+        ;;; Computed topological dependency rank.
+        .dep_rank: I32 = 0
+        ;;; Assigned unique owner ID.
+        .owner_id: U32 = 0
+        ;;; Assigned Wasm guest ID (`0` for native mods).
+        .guest_id: U32 = 0
+        ;;; Backing Meta-World entity ID.
+        .entity: ecs/EntityId = ecs/EntityId.null_entity
+        ;;; True while this mod is active and not unloaded.
+        .active: Bool = true
+    } with
+        ;;; Release the owned identifier buffer.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.id.deinit ()
+
+;;; Sync `AssetRegistry` summary entity inside `MetaWorld` with `AssetServer`.
+public syncAssetRegistry = fun
+    meta: ptr $Rm (ecs/MetaWorld $RM)
+    assets: ptr $Ra (asset/AssetServer RM)
+    reg_entity: ptr $Re (opt ecs/EntityId)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Ra
+    /mem/ReadWrite Re
+    /mem/ReadWrite RM
+    /mem/Alloc RM
+    /ctrl/Err
+].
+    wp = meta.worldPtr ()
+    eid = match reg_entity.*.
+        val existing => if wp.isAlive existing. existing else do
+            fresh = wp.spawn ()
+            reg_entity.* <- fresh
+            fresh
+        null => do
+            fresh = wp.spawn ()
+            reg_entity.* <- fresh
+            fresh
+    wp.add eid meta.handles.asset_registry ecs/AssetRegistry{
+        .mount_count = assets.activeMountCount ()
+        .asset_count = assets.totalEntryCount ()
+        .reload_epoch = assets.reloadEpoch ()
+    }
+    wp.flush ()
+
+;;; Execution context passed to native extensions during `declare`, `wire`, `ready`, and `unload` phases.
+public ModPhaseCtx = fun RM: Region -> Type.
+    ServiceList = /mem/ArrayList RM (ServiceEntry RM)
+    AnchorList = /mem/ArrayList RM (HookPointAnchor RM)
+    SummaryList = /mem/ArrayList RM (ModSummary RM)
+
+    newtype struct {
+        ;;; Host Meta-World, HookRegistry, and AssetServer references.
+        .host: HostRefs RM
+        ;;; Shared Tier-2 late-bound service table.
+        .services: ptr RM ServiceList
+        ;;; Shared hook-point anchor table for `OverridesHook` relation tracking.
+        .hook_anchors: ptr RM AnchorList
+        ;;; Shared active mod summaries table.
+        .summaries: ptr RM SummaryList
+        ;;; Pointer to orchestrator registry-sealed flag.
+        .sealed: ptr RM Bool
+        ;;; Pointer to optional Meta-World `AssetRegistry` summary entity.
+        .asset_reg_entity: ptr RM (opt ecs/EntityId)
+        ;;; Currently executing startup phase.
+        .phase: ModPhase = .declare
+        ;;; Owner ID of the mod currently executing.
+        .owner_id: U32 = 0
+        ;;; Topological dependency rank of the mod currently executing.
+        .dep_rank: I32 = 0
+        ;;; Meta-World entity of the mod currently executing.
+        .entity: ecs/EntityId = ecs/EntityId.null_entity
+        ;;; Wasm guest ID of the mod currently executing (`0` for native extensions).
+        .guest_id: U32 = 0
+    } with
+        ;;; Return the current startup orchestration phase.
+        currentPhase = fun self: ptr $Rs Self -> ModPhase with [/mem/Read Rs].
+            self.phase
+
+        ;;; Return the active mod's numeric `owner_id`.
+        ownerId = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs].
+            self.owner_id
+
+        ;;; Return the active mod's computed topological `dep_rank`.
+        depRank = fun self: ptr $Rs Self -> I32 with [/mem/Read Rs].
+            self.dep_rank
+
+        ;;; Return the active mod's Meta-World `EntityId`.
+        modEntity = fun self: ptr $Rs Self -> ecs/EntityId with [/mem/Read Rs].
+            self.entity
+
+        ;;; Borrow the Host `MetaWorld`.
+        metaPtr = fun self: ptr $Rs Self -> ptr RM (ecs/MetaWorld RM) with [/mem/Read Rs].
+            self.host.meta
+
+        ;;; Borrow the shared Layer 1 `HookRegistry`.
+        hooksPtr = fun self: ptr $Rs Self -> ptr RM (/ext/HookRegistry RM) with [/mem/Read Rs].
+            self.host.hooks
+
+        ;;; Borrow the Layer 2 `AssetServer`.
+        assetsPtr = fun self: ptr $Rs Self -> ptr RM (asset/AssetServer RM) with [/mem/Read Rs].
+            self.host.assets
+
+        ;;; Return `true` when mod `id` is currently loaded and active.
+        isModLoaded = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> Bool
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                i = local USize 0
+                while i < self.summaries.len ().
+                    sp = self.summaries.getPtr i catch unreachable
+                    when sp.active, /str/eql (sp.id.slice ()) id. return true
+                    i <- i + 1
+                false
+
+        ;;; Return the SemVer of active mod `id`, or `null` if not loaded.
+        modVersion = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt man/SemVer
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                i = local USize 0
+                while i < self.summaries.len ().
+                    sp = self.summaries.getPtr i catch unreachable
+                    when sp.active, /str/eql (sp.id.slice ()) id. return sp.version
+                    i <- i + 1
+                null
+
+        ;;; Return the topological `dep_rank` of active mod `id`, or `null` if not loaded.
+        modDepRank = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt I32
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                i = local USize 0
+                while i < self.summaries.len ().
+                    sp = self.summaries.getPtr i catch unreachable
+                    when sp.active, /str/eql (sp.id.slice ()) id. return sp.dep_rank
+                    i <- i + 1
+                null
+
+        private findAnchorPtr = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt ptr RM (HookPointAnchor RM)
+            with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
+                i = local USize 0
+                while i < self.hook_anchors.len ().
+                    ap = self.hook_anchors.getPtr i catch unreachable
+                    when /str/eql (ap.name.slice ()) name. return ap
+                    i <- i + 1
+                null
+
+        ;;; Define (or look up) a raw named Hook Chain point during `.declare` (fails if registries are sealed).
+        defineHookPoint = fun
+            self: ptr $Rs Self
+            name: ptr $Rn slice U8
+            in_size: U32
+            out_size: U32
+        -> /ext/HookPointId with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot define new hook points after registries are sealed"
+            pid = self.host.hooks.definePoint name in_size out_size
+            when self.findAnchorPtr name == null.
+                nb = local dupBytes RM name
+                unwind defer nb.deinit ()
+                self.hook_anchors.append (HookPointAnchor RM){
+                    .name = nb
+                    .point_id = pid
+                    .first_hook_entity = null
+                }
+            pid
+
+        ;;; Define (or look up) a typed `/ext/HookPoint In Out` during `.declare`.
+        defineTypedHookPoint = fun
+            self: ptr $Rs Self
+            In: Type
+            Out: Type
+            name: ptr $Rn slice U8
+        -> /ext/HookPoint In Out with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            pid = self.defineHookPoint name (/instr/castWrap U32 (/refl/sizeOf In)) (/instr/castWrap U32 (/refl/sizeOf Out))
+            (/ext/HookPoint In Out){ .id = pid }
+
+        private recordHookInMeta = fun
+            self: ptr $Rs Self
+            point_name: ptr $Rn slice U8
+            point_id: /ext/HookPointId
+            phase: /ext/HookPhase
+            priority: I32
+            reg_seq: U64
+        -> ecs/EntityId with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            he = self.host.meta.spawnHook
+                ecs/RegisteredHook{
+                    .hook_point_hash = /hash/fnv1aBytes point_name
+                    .hook_name = ecs/ShortName.fromSlice point_name
+                    .phase = phase
+                    .priority = priority
+                    .reg_seq = reg_seq
+                    .owner_id = self.owner_id
+                    .active = true
+                }
+                self.entity
+            if self.findAnchorPtr point_name is val ap.
+                match ap.first_hook_entity.
+                    val first_e => self.host.meta.addHookOverride he first_e
+                    null => ap.first_hook_entity <- he
+            else
+                nb = local dupBytes RM point_name
+                unwind defer nb.deinit ()
+                self.hook_anchors.append (HookPointAnchor RM){
+                    .name = nb
+                    .point_id = point_id
+                    .first_hook_entity = he
+                }
+            he
+
+        ;;; Attach a stateless native `before` interceptor to `point_name`, recording `RegisteredHook`, `OwnedBy`, and `OverridesHook`.
+        attachNativeBefore = fun
+            self: ptr $Rs Self
+            In: Type
+            Out: Type
+            point_name: ptr $Rn slice U8
+            priority: I32
+            f: ptr 'Constant (fun In -> In with [/ctrl/Err])
+        -> /ext/HookHandle with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot attach hooks after registries are sealed"
+            pid = self.host.hooks.findPoint point_name orelse /ctrl/fail 'HookPointNotFound "unknown hook point name"
+            pt = (/ext/HookPoint In Out){ .id = pid }
+            seq = self.host.hooks.next_reg_seq
+            h = pt.addBefore self.host.hooks self.owner_id self.dep_rank priority f
+            _ = self.recordHookInMeta point_name pid .before priority seq
+            h
+
+        ;;; Attach a stateful native `before` interceptor to `point_name`.
+        attachNativeBeforeCtx = fun
+            self: ptr $Rs Self
+            In: Type
+            Out: Type
+            point_name: ptr $Rn slice U8
+            priority: I32
+            ctx: ptr RM $Ctx
+            f: ptr 'Constant (fun ptr RM Ctx, In -> In with [
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                /ctrl/Err
+            ])
+        -> /ext/HookHandle with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot attach hooks after registries are sealed"
+            pid = self.host.hooks.findPoint point_name orelse /ctrl/fail 'HookPointNotFound "unknown hook point name"
+            pt = (/ext/HookPoint In Out){ .id = pid }
+            seq = self.host.hooks.next_reg_seq
+            h = pt.addBeforeCtx self.host.hooks self.owner_id self.dep_rank priority ctx f
+            _ = self.recordHookInMeta point_name pid .before priority seq
+            h
+
+        ;;; Attach a stateless native `around` interceptor to `point_name`.
+        attachNativeAround = fun
+            self: ptr $Rs Self
+            In: Type
+            Out: Type
+            point_name: ptr $Rn slice U8
+            priority: I32
+            f: ptr 'Constant (fun U32, In -> Out with [/ext/HookNext, /ctrl/Err])
+        -> /ext/HookHandle with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot attach hooks after registries are sealed"
+            pid = self.host.hooks.findPoint point_name orelse /ctrl/fail 'HookPointNotFound "unknown hook point name"
+            pt = (/ext/HookPoint In Out){ .id = pid }
+            seq = self.host.hooks.next_reg_seq
+            h = pt.addAround self.host.hooks self.owner_id self.dep_rank priority f
+            _ = self.recordHookInMeta point_name pid .around priority seq
+            h
+
+        ;;; Attach a stateful native `around` interceptor to `point_name`.
+        attachNativeAroundCtx = fun
+            self: ptr $Rs Self
+            In: Type
+            Out: Type
+            point_name: ptr $Rn slice U8
+            priority: I32
+            ctx: ptr RM $Ctx
+            f: ptr 'Constant (fun ptr RM Ctx, U32, In -> Out with [
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                /ext/HookNext
+                /ctrl/Err
+            ])
+        -> /ext/HookHandle with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot attach hooks after registries are sealed"
+            pid = self.host.hooks.findPoint point_name orelse /ctrl/fail 'HookPointNotFound "unknown hook point name"
+            pt = (/ext/HookPoint In Out){ .id = pid }
+            seq = self.host.hooks.next_reg_seq
+            h = pt.addAroundCtx self.host.hooks self.owner_id self.dep_rank priority ctx f
+            _ = self.recordHookInMeta point_name pid .around priority seq
+            h
+
+        ;;; Attach a stateless native `after` interceptor to `point_name`.
+        attachNativeAfter = fun
+            self: ptr $Rs Self
+            In: Type
+            Out: Type
+            point_name: ptr $Rn slice U8
+            priority: I32
+            f: ptr 'Constant (fun In, Out -> Out with [/ctrl/Err])
+        -> /ext/HookHandle with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot attach hooks after registries are sealed"
+            pid = self.host.hooks.findPoint point_name orelse /ctrl/fail 'HookPointNotFound "unknown hook point name"
+            pt = (/ext/HookPoint In Out){ .id = pid }
+            seq = self.host.hooks.next_reg_seq
+            h = pt.addAfter self.host.hooks self.owner_id self.dep_rank priority f
+            _ = self.recordHookInMeta point_name pid .after priority seq
+            h
+
+        ;;; Attach a stateful native `after` interceptor to `point_name`.
+        attachNativeAfterCtx = fun
+            self: ptr $Rs Self
+            In: Type
+            Out: Type
+            point_name: ptr $Rn slice U8
+            priority: I32
+            ctx: ptr RM $Ctx
+            f: ptr 'Constant (fun ptr RM Ctx, In, Out -> Out with [
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                /ctrl/Err
+            ])
+        -> /ext/HookHandle with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot attach hooks after registries are sealed"
+            pid = self.host.hooks.findPoint point_name orelse /ctrl/fail 'HookPointNotFound "unknown hook point name"
+            pt = (/ext/HookPoint In Out){ .id = pid }
+            seq = self.host.hooks.next_reg_seq
+            h = pt.addAfterCtx self.host.hooks self.owner_id self.dep_rank priority ctx f
+            _ = self.recordHookInMeta point_name pid .after priority seq
+            h
+
+        ;;; Attach a guest-implemented hook export onto `point_name`, recording `RegisteredHook`, `OwnedBy`, and `OverridesHook`.
+        attachGuestHook = fun
+            self: ptr $Rs Self
+            point_name: ptr $Rn slice U8
+            phase: /ext/HookPhase
+            priority: I32
+            guest_id: U32
+            export_name: ptr $Re slice U8
+        -> /ext/HookHandle with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/Read Re
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot attach hooks after registries are sealed"
+            pid = self.host.hooks.findPoint point_name orelse /ctrl/fail 'HookPointNotFound "unknown hook point name"
+            seq = self.host.hooks.next_reg_seq
+            h = self.host.hooks.registerGuest pid self.owner_id phase self.dep_rank priority guest_id export_name
+            _ = self.recordHookInMeta point_name pid phase priority seq
+            h
+
+        ;;; Publish a native Tier-2 late-bound service during `.declare` (returns `false` if already published).
+        publishNativeService = fun
+            self: ptr $Rs Self
+            name: ptr $Rn slice U8
+            native_ptr: opt ptr RM Opaque
+            i32_fn: opt NativeServiceI32Fn RM
+        -> Bool with [/mem/Read Rs, /mem/Read Rn, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot publish Tier-2 services after registries are sealed"
+            when self.hasService name. return false
+            nb = local dupBytes RM name
+            unwind defer nb.deinit ()
+            self.services.append (ServiceEntry RM){
+                .name = nb
+                .owner_id = self.owner_id
+                .kind = .native
+                .native_ptr = native_ptr
+                .native_i32_fn = i32_fn
+            }
+            true
+
+        ;;; Publish a Wasm guest Tier-2 late-bound service endpoint during `.declare`.
+        publishGuestService = fun
+            self: ptr $Rs Self
+            name: ptr $Rn slice U8
+            guest_id: U32
+            export_name: ptr $Re slice U8
+        -> Bool with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/Read Re
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.sealed.*.
+                /ctrl/fail 'RegistrySealed "cannot publish Tier-2 services after registries are sealed"
+            when self.hasService name. return false
+            nb = local dupBytes RM name
+            unwind defer nb.deinit ()
+            eb = local dupBytes RM export_name
+            unwind defer eb.deinit ()
+            self.services.append (ServiceEntry RM){
+                .name = nb
+                .owner_id = self.owner_id
+                .kind = .guest
+                .guest_id = guest_id
+                .export_name = eb
+            }
+            true
+
+        ;;; Return `true` when Tier-2 service `name` is published.
+        hasService = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> Bool
+            with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
+                i = local USize 0
+                while i < self.services.len ().
+                    sp = self.services.getPtr i catch unreachable
+                    when /str/eql (sp.name.slice ()) name. return true
+                    i <- i + 1
+                false
+
+        ;;; Look up the opaque native context pointer for a `.native` Tier-2 service, or `null`.
+        findNativeServicePtr = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt ptr RM Opaque
+            with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
+                i = local USize 0
+                while i < self.services.len ().
+                    sp = self.services.getPtr i catch unreachable
+                    when /str/eql (sp.name.slice ()) name, sp.kind == .native.
+                        return sp.native_ptr
+                    i <- i + 1
+                null
+
+        ;;; Invoke a Tier-2 late-bound `(I32, I32) -> I32` service transparently across native and Wasm providers.
+        callServiceI32 = fun
+            self: ptr $Rs Self
+            name: ptr $Rn slice U8
+            arg0: I32
+            arg1: I32
+        -> I32 with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            ModWasmBackend RM
+            /ctrl/Err
+        ].
+            i = local USize 0
+            while i < self.services.len ().
+                sp = self.services.getPtr i catch unreachable
+                when /str/eql (sp.name.slice ()) name.
+                    if sp.kind == .native.
+                        f = sp.native_i32_fn orelse /ctrl/fail 'ServiceNotCallable "native Tier-2 service has no I32 callable endpoint"
+                        return f sp.native_ptr arg0 arg1
+                    else
+                        return (ModWasmBackend RM).callModServiceI32 sp.guest_id (sp.export_name.slice ()) arg0 arg1
+                i <- i + 1
+            /ctrl/fail 'ServiceNotFound "unknown Tier-2 service name"
+
+        ;;; Mount heap-owned `.tesspack` bytes on `AssetServer` under this mod's ownership (`LoadedPack` + `OwnedBy`).
+        mountPackBytes = fun
+            self: ptr $Rs Self
+            name: ptr $Rn slice U8
+            bytes: ptr $Rb slice U8
+            priority: I32
+        -> asset/MountId with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/Read Rb
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            mid = self.host.assets.mountPackBytes name bytes priority
+            ec = match self.host.assets.mountInfo mid.
+                val info => info.entry_count
+                null => U32 0
+            _ = self.host.meta.spawnLoadedPack
+                ecs/LoadedPack{
+                    .mount_id = mid.raw ()
+                    .name = ecs/ShortName.fromSlice name
+                    .entry_count = ec
+                    .byte_len = /instr/castWrap U32 bytes.len
+                    .generation = 1
+                    .embedded = false
+                }
+                self.entity
+            syncAssetRegistry self.host.meta self.host.assets self.asset_reg_entity
+            mid
+
+        ;;; Mount a compile-time embedded `'Constant` `.tesspack` view under this mod's ownership.
+        mountEmbeddedPack = fun
+            self: ptr $Rs Self
+            name: ptr $Rn slice U8
+            pv: /asset/PackView 'Constant
+            priority: I32
+        -> asset/MountId with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            mid = self.host.assets.mountEmbeddedPack name pv priority
+            _ = self.host.meta.spawnLoadedPack
+                ecs/LoadedPack{
+                    .mount_id = mid.raw ()
+                    .name = ecs/ShortName.fromSlice name
+                    .entry_count = /instr/castWrap U32 (pv.entryCount ())
+                    .byte_len = /instr/castWrap U32 (pv.rawBytes ()).len
+                    .generation = 1
+                    .embedded = true
+                }
+                self.entity
+            syncAssetRegistry self.host.meta self.host.assets self.asset_reg_entity
+            mid
+
+        ;;; Discharge the `KitMod` boundary effect natively against this `ModPhaseCtx`.
+        runWithKitMod = fun
+            self: ptr $Rs Self
+            body: fun () -> $Out with [KitMod, ...$Rest]
+        -> Out with [
+            /mem/Read Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            ModWasmBackend RM
+            /ctrl/Err
+            ...Rest
+        ].
+            do
+                body ()
+            where
+                KitMod.currentPhase () => match self.phase.
+                    .declare => U32 0
+                    .wire => U32 1
+                    .ready => U32 2
+                    .running => U32 3
+                KitMod.isModLoaded id => self.isModLoaded id
+                KitMod.defineHookPoint name in_sz out_sz => U32 (self.defineHookPoint name in_sz out_sz)
+                KitMod.attachHook point_name ph_raw prio exp_name => do
+                    ph : /ext/HookPhase = if ph_raw == 0. .before else if ph_raw == 1. .around else .after
+                    U64 (self.attachGuestHook point_name ph prio self.guest_id exp_name)
+                KitMod.publishService sname exp_name => self.publishGuestService sname self.guest_id exp_name
+                KitMod.hasService sname => self.hasService sname
+                KitMod.callServiceI32 sname a0 a1 => self.callServiceI32 sname a0 a1
+
+;;; Phase callback signature for native extensions participating in `declare`, `wire`, `ready`, and `unload`.
+public ModPhaseFn = fun RM: Region -> Type.
+    ptr 'Constant (fun ptr RM (ModPhaseCtx RM), opt ptr RM Opaque -> () with [
+        /mem/ReadWrite RM
+        /mem/Alloc RM
+        ModWasmBackend RM
+        /ctrl/Err
+    ])
+
+;;; Registration descriptor for a trusted native or built-in extension.
+public NativeExtensionDesc = fun RM: Region -> Type.
+    struct {
+        ;;; Mod manifest declaring ID, SemVer, dependencies, provided capabilities, and assets.
+        .manifest: man/ModManifest RM
+        ;;; Execution kind (`.native` or `.builtin`).
+        .kind: ecs/ExtensionKind = .native
+        ;;; Capability permission policy attached to this extension's Meta-World entity.
+        .policy: ecs/PermissionPolicy = ecs/PermissionPolicy{
+            .default_policy = .allow
+            .allow_ecs_write = true
+        }
+        ;;; Optional opaque context pointer passed to phase callbacks.
+        .user_ctx: opt ptr RM Opaque = null
+        ;;; Optional Phase 1 (`declare`) callback.
+        .on_declare: opt ModPhaseFn RM = null
+        ;;; Optional Phase 2 (`wire`) callback.
+        .on_wire: opt ModPhaseFn RM = null
+        ;;; Optional Phase 3 (`ready`) callback.
+        .on_ready: opt ModPhaseFn RM = null
+        ;;; Optional cleanup callback invoked during relational unload.
+        .on_unload: opt ModPhaseFn RM = null
+    }
+
+;;; Registration descriptor for a sandboxed WebAssembly guest mod.
+public WasmModDesc = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    struct {
+        ;;; Optional explicit `ModManifest`; when `null`, auto-extracted from the embedded `tess.mod` custom section.
+        .manifest: opt (man/ModManifest RM) = null
+        ;;; Compiled `.wasm` binary bytes (ownership transferred to `ModOrchestrator`).
+        .wasm_bytes: ByteBuf = ByteBuf.empty
+        ;;; Optional sidecar `.tess-abi.json` bytes (when empty, falls back to embedded `tess.abi`).
+        .sidecar_abi_json: ByteBuf = ByteBuf.empty
+        ;;; Capability permission policy enforced for this guest mod.
+        .policy: ecs/PermissionPolicy = ecs/PermissionPolicy{
+            .default_policy = .deny
+            .allow_ecs_write = true
+        }
+    }
+
+private ModRecord = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        .handle: ModHandle = ModHandle.invalid
+        .reg_order: U32 = 0
+        .manifest: man/ModManifest RM = (man/ModManifest RM){}
+        .kind: ecs/ExtensionKind = .native
+        .state: ecs/ExtensionState = .declared
+        .policy: ecs/PermissionPolicy = ecs/PermissionPolicy{}
+        .entity: ecs/EntityId = ecs/EntityId.null_entity
+        .owner_id: U32 = 0
+        .dep_rank: I32 = 0
+        .active: Bool = true
+        ;; Native extension callbacks
+        .user_ctx: opt ptr RM Opaque = null
+        .on_declare: opt ModPhaseFn RM = null
+        .on_wire: opt ModPhaseFn RM = null
+        .on_ready: opt ModPhaseFn RM = null
+        .on_unload: opt ModPhaseFn RM = null
+        ;; Wasm guest state
+        .wasm_bytes: ByteBuf = ByteBuf.empty
+        .sidecar_abi_json: ByteBuf = ByteBuf.empty
+        .has_abi_manifest: Bool = false
+        .abi_manifest: /ext/AbiManifest RM = (/ext/AbiManifest RM){}
+        .guest_id: U32 = 0
+        .has_wire_plan: Bool = false
+        .wire_plan: AbiWirePlan RM = (AbiWirePlan RM).empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.manifest.deinit ()
+            self.wasm_bytes.deinit ()
+            self.sidecar_abi_json.deinit ()
+            when self.has_abi_manifest.
+                self.abi_manifest.deinit ()
+                self.has_abi_manifest <- false
+            when self.has_wire_plan.
+                self.wire_plan.deinit ()
+                self.has_wire_plan <- false
+
+private CapProviderEntry = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        .abi_name: ByteBuf = ByteBuf.empty
+        .mod_slot: USize = 0
+        .owner_id: U32 = 0
+        .cap_entity: ecs/EntityId = ecs/EntityId.null_entity
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.abi_name.deinit ()
+
+private findPhaseExport = fun
+    abi: ptr $Ra (/ext/AbiManifest $RM)
+    primary: ptr 'Constant slice U8
+    fallback: ptr 'Constant slice U8
+-> opt ptr 'Constant slice U8 with [/mem/Read Ra, /mem/Read RM].
+    if abi.hasExport primary. primary
+    else if abi.hasExport fallback. fallback
+    else null
+
+private ModSharedState = fun RM: Region -> Type.
+    ServiceList = /mem/ArrayList RM (ServiceEntry RM)
+    AnchorList = /mem/ArrayList RM (HookPointAnchor RM)
+    SummaryList = /mem/ArrayList RM (ModSummary RM)
+    struct {
+        .services: ServiceList = ServiceList.empty
+        .hook_anchors: AnchorList = AnchorList.empty
+        .summaries: SummaryList = SummaryList.empty
+        .sealed: Bool = false
+        .asset_reg_entity: opt ecs/EntityId = null
+    }
+
+;;; Two-tier mod orchestrator coordinating Tier-1 DAG resolution & ABI wiring, Tier-2
+;;; `declare` -> `wire` -> `ready` mutual coordination, and relational `OwnedBy`/`DependsOn` unload.
+public ModOrchestrator = fun RM: Region -> Type.
+    RecList = /mem/ArrayList RM (ModRecord RM)
+    CapProvList = /mem/ArrayList RM (CapProviderEntry RM)
+    IdxList = /mem/ArrayList RM USize
+    Shared = ModSharedState RM
+
+    newtype struct {
+        ;;; All registered mod records.
+        .mods: RecList = RecList.empty
+        ;;; Computed topological load order (indices into `.mods`).
+        .topo_order: IdxList = IdxList.empty
+        ;;; Capability provider registry mapping ABI namespaces to owning mod slots.
+        .cap_providers: CapProvList = CapProvList.empty
+        ;;; Heap-allocated shared phase tables in `RM` so `ModPhaseCtx` borrows genuine `ptr RM` pointers.
+        .shared: opt ptr RM Shared = null
+        ;;; Next unique mod handle counter.
+        .next_handle: U32 = 1
+        ;;; Next unique extension owner ID counter (`1..`).
+        .next_owner_id: U32 = 1
+        ;;; Next registration sequence counter for deterministic Kahn tie-breaking.
+        .next_reg_order: U32 = 0
+        ;;; Current orchestration lifecycle phase.
+        .phase: ModPhase = .declare
+        ;;; True after `bootstrap` completes successfully.
+        .bootstrapped: Bool = false
+    } with
+        ;;; Initialize an empty `ModOrchestrator`.
+        init = fun () -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            sh = /mem/create RM Shared
+            sh.* <- Shared{}
+            Self{ .shared = sh }
+
+        private sharedPtr = fun self: ptr $Rs Self -> ptr RM Shared with [/mem/Read Rs, /ctrl/Err].
+            self.shared orelse /ctrl/fail 'InvalidState "ModOrchestrator has been deinited"
+
+        ;;; Release all orchestrator tables, manifests, wire plans, and services.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            mi = local USize 0
+            while mi < self.mods.len ().
+                mp = self.mods.getPtr mi catch unreachable
+                mp.deinit ()
+                mi <- mi + 1
+            self.mods.deinit ()
+            self.topo_order.deinit ()
+            ci = local USize 0
+            while ci < self.cap_providers.len ().
+                cp = self.cap_providers.getPtr ci catch unreachable
+                cp.deinit ()
+                ci <- ci + 1
+            self.cap_providers.deinit ()
+            when self.shared is val sh.
+                si = local USize 0
+                while si < sh.services.len ().
+                    sp = sh.services.getPtr si catch unreachable
+                    sp.deinit ()
+                    si <- si + 1
+                sh.services.deinit ()
+                ai = local USize 0
+                while ai < sh.hook_anchors.len ().
+                    ap = sh.hook_anchors.getPtr ai catch unreachable
+                    ap.deinit ()
+                    ai <- ai + 1
+                sh.hook_anchors.deinit ()
+                umi = local USize 0
+                while umi < sh.summaries.len ().
+                    up = sh.summaries.getPtr umi catch unreachable
+                    up.deinit ()
+                    umi <- umi + 1
+                sh.summaries.deinit ()
+                /mem/destroy sh
+                self.shared <- null
+
+        private syncSummaries = fun self: ptr $Rs Self -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                sh = self.sharedPtr ()
+                ;; Clear and rebuild compact summary table so `ModPhaseCtx` always reflects live state.
+                i = local USize 0
+                while i < sh.summaries.len ().
+                    sp = sh.summaries.getPtr i catch unreachable
+                    sp.deinit ()
+                    i <- i + 1
+                sh.summaries.clear ()
+
+                mi = local USize 0
+                while mi < self.mods.len ().
+                    mp = self.mods.getPtr mi catch unreachable
+                    id_c = local dupBytes RM (mp.manifest.idSlice ())
+                    unwind defer id_c.deinit ()
+                    sh.summaries.append (ModSummary RM){
+                        .id = id_c
+                        .version = mp.manifest.version
+                        .kind = mp.kind
+                        .state = mp.state
+                        .dep_rank = mp.dep_rank
+                        .owner_id = mp.owner_id
+                        .guest_id = mp.guest_id
+                        .entity = mp.entity
+                        .active = mp.active
+                    }
+                    mi <- mi + 1
+
+        ;;; Register a trusted native or built-in extension before `bootstrap`.
+        registerNative = fun
+            self: ptr $Rs Self
+            desc: NativeExtensionDesc RM
+        -> ModHandle with [/mem/ReadWrite Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            h = ModHandle self.next_handle
+            self.next_handle <- self.next_handle + 1
+            oid = self.next_owner_id
+            self.next_owner_id <- self.next_owner_id + 1
+            ord = self.next_reg_order
+            self.next_reg_order <- self.next_reg_order + 1
+
+            pol = local desc.policy
+            pol.owner_id <- oid
+
+            self.mods.append (ModRecord RM){
+                .handle = h
+                .reg_order = ord
+                .manifest = desc.manifest
+                .kind = desc.kind
+                .state = .declared
+                .policy = pol
+                .owner_id = oid
+                .user_ctx = desc.user_ctx
+                .on_declare = desc.on_declare
+                .on_wire = desc.on_wire
+                .on_ready = desc.on_ready
+                .on_unload = desc.on_unload
+            }
+            h
+
+        ;;; Register a sandboxed WebAssembly guest mod before `bootstrap`.
+        ;;; If `desc.manifest` is `null`, extracts the embedded `tess.mod` custom section automatically.
+        registerWasm = fun
+            self: ptr $Rs Self
+            desc: WasmModDesc RM
+        -> ModHandle with [/mem/ReadWrite Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            d = local desc
+            manifest = local (match d.manifest.
+                val m => m
+                null => (man/ModManifest RM).parseFromWasm (d.wasm_bytes.slice ()) orelse
+                    /ctrl/fail 'ModManifestMissing "Wasm mod has no embedded 'tess.mod' section and no explicit manifest was provided")
+            unwind defer manifest.deinit ()
+
+            sidecar_opt : opt ptr RM slice U8 = if d.sidecar_abi_json.len () > 0.
+                d.sidecar_abi_json.slice ()
+            else
+                null
+            abi_man = local (/ext/AbiManifest RM).parseFromWasmOrJson (d.wasm_bytes.slice ()) sidecar_opt
+            unwind defer abi_man.deinit ()
+
+            h = ModHandle self.next_handle
+            self.next_handle <- self.next_handle + 1
+            oid = self.next_owner_id
+            self.next_owner_id <- self.next_owner_id + 1
+            ord = self.next_reg_order
+            self.next_reg_order <- self.next_reg_order + 1
+
+            pol = local d.policy
+            pol.owner_id <- oid
+
+            self.mods.append (ModRecord RM){
+                .handle = h
+                .reg_order = ord
+                .manifest = manifest
+                .kind = .wasm
+                .state = .declared
+                .policy = pol
+                .owner_id = oid
+                .wasm_bytes = d.wasm_bytes
+                .sidecar_abi_json = d.sidecar_abi_json
+                .has_abi_manifest = true
+                .abi_manifest = abi_man
+            }
+            h
+
+        ;;; Look up the slot index of an active mod by string `id`, or `null`.
+        findModSlot = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt USize
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                i = local USize 0
+                while i < self.mods.len ().
+                    mp = self.mods.getPtr i catch unreachable
+                    when mp.active, /str/eql (mp.manifest.idSlice ()) id. return i
+                    i <- i + 1
+                null
+
+        ;;; Return `true` when mod `id` is currently active.
+        isModActive = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> Bool
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                self.findModSlot id != null
+
+        ;;; Return the number of currently active mods.
+        activeModCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs, /mem/Read RM].
+            cnt = local USize 0
+            i = local USize 0
+            while i < self.mods.len ().
+                when (self.mods.getPtr i catch unreachable).active.
+                    cnt <- cnt + 1
+                i <- i + 1
+            cnt
+
+        ;;; Return the Meta-World `EntityId` for active mod `id`, or `null`.
+        modEntity = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt ecs/EntityId
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                idx = self.findModSlot id orelse return null
+                (self.mods.getPtr idx catch unreachable).entity
+
+        ;;; Return the assigned `owner_id` for active mod `id`, or `null`.
+        modOwnerId = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt U32
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                idx = self.findModSlot id orelse return null
+                (self.mods.getPtr idx catch unreachable).owner_id
+
+        ;;; Return the computed topological `dep_rank` for active mod `id`, or `null`.
+        modDepRank = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt I32
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                idx = self.findModSlot id orelse return null
+                (self.mods.getPtr idx catch unreachable).dep_rank
+
+        ;;; Return the assigned Wasm `guest_id` for active mod `id`, or `null`.
+        modGuestId = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt U32
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                idx = self.findModSlot id orelse return null
+                mp = self.mods.getPtr idx catch unreachable
+                if mp.kind == .wasm. mp.guest_id else null
+
+        ;;; Borrow the resolved Tier-1 `AbiWirePlan` for active Wasm mod `id`, or `null`.
+        modWirePlan = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt ptr RM (AbiWirePlan RM)
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                idx = self.findModSlot id orelse return null
+                mp = self.mods.getPtr idx catch unreachable
+                if mp.has_wire_plan. @mp.wire_plan else null
+
+        ;;; Return the current orchestration `ModPhase`.
+        currentPhase = fun self: ptr $Rs Self -> ModPhase with [/mem/Read Rs].
+            self.phase
+
+        ;;; Return `true` when Tier-2 registries have been sealed prior to Phase 3 (`ready`).
+        isSealed = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs, /mem/Read RM].
+            match self.shared.
+                val sh => sh.sealed
+                null => false
+
+        ;;; Return `true` when Tier-2 service `name` is currently published.
+        hasService = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> Bool
+            with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
+                sh = self.shared orelse return false
+                i = local USize 0
+                while i < sh.services.len ().
+                    sp = sh.services.getPtr i catch unreachable
+                    when /str/eql (sp.name.slice ()) name. return true
+                    i <- i + 1
+                false
+
+        ;;; Borrow the computed topological load order (indices into registered mods).
+        topoOrderSlice = fun self: ptr $Rs Self -> ptr RM slice USize with [/mem/Read Rs].
+            self.topo_order.slice ()
+
+        ;;; Borrow the mod identifier at slot index `slot`.
+        modIdAt = fun self: ptr $Rs Self, slot: USize -> ptr RM slice U8
+            with [/mem/Read Rs, /mem/Read RM].
+                (self.mods.getPtr slot catch unreachable).manifest.idSlice ()
+
+        private formatCycleDetail = fun
+            self: ptr $Rs Self
+            in_deg: ptr $Rd slice U32
+            out: ptr $Ro (/mem/ArrayList RM U8)
+        -> () with [
+            /mem/Read Rs
+            /mem/Read Rd
+            /mem/ReadWrite Ro
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            n = self.mods.len ()
+            ;; 0 = unvisited, 1 = on stack, 2 = finished
+            color = local (/mem/ArrayList RM U8).empty
+            defer color.deinit ()
+            parent = local (/mem/ArrayList RM USize).empty
+            defer parent.deinit ()
+            i = local USize 0
+            while i < n.
+                color.append 0
+                parent.append n
+                i <- i + 1
+
+            ;; Iterative DFS over residual cyclic nodes (`in_deg[u] > 0`) following `u -> dep`.
+            stack = local (/mem/ArrayList RM USize).empty
+            defer stack.deinit ()
+            dep_cursor = local (/mem/ArrayList RM USize).empty
+            defer dep_cursor.deinit ()
+
+            start = local USize 0
+            while start < n.
+                when in_deg[start] > 0, (color.get start catch unreachable) == 0.
+                    stack.clear ()
+                    dep_cursor.clear ()
+                    stack.append start
+                    dep_cursor.append 0
+                    color[start] <- 1
+
+                    while stack.len () > 0.
+                        top_i = stack.len () - 1
+                        u = stack[top_i]
+                        dc = dep_cursor[top_i]
+                        up = self.mods.getPtr u catch unreachable
+                        if dc < up.manifest.deps.len ().
+                            dep_cursor[top_i] <- dc + 1
+                            dep = up.manifest.deps.getPtr dc catch unreachable
+                            when self.findModSlot (dep.id.slice ()) is val v, in_deg[v] > 0.
+                                vc = color[v]
+                                if vc == 1.
+                                    ;; Found back-edge `u -> v`: reconstruct exact cycle `v -> ... -> u -> v`.
+                                    cyc = local (/mem/ArrayList RM USize).empty
+                                    defer cyc.deinit ()
+                                    cur = local u
+                                    cyc.append v
+                                    while cur != v and cur < n.
+                                        cyc.append cur
+                                        cur <- parent[cur]
+                                    cyc.append v
+                                    out.appendSlice "dependency cycle detected: "
+                                    ci = local cyc.len ()
+                                    while ci > 0.
+                                        ci <- ci - 1
+                                        when ci < cyc.len () - 1. out.appendSlice " -> "
+                                        out.appendSlice (self.modIdAt cyc[ci])
+                                    return
+                                else when vc == 0.
+                                    color[v] <- 1
+                                    parent[v] <- u
+                                    stack.append v
+                                    dep_cursor.append 0
+                        else
+                            color[u] <- 2
+                            _ = stack.pop ()
+                            _ = dep_cursor.pop ()
+                start <- start + 1
+            out.appendSlice "dependency cycle detected in mod graph"
+
+        ;;; Validate manifests, SemVer constraints, duplicate IDs/providers, and compute the
+        ;;; deterministic topological load order (`dep_rank` and `topo_order`).
+        resolveGraph = fun self: ptr $Rs Self -> OrchestratorReport RM
+            with [/mem/ReadWrite Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                rep = local (OrchestratorReport RM).empty
+                unwind defer rep.deinit ()
+
+                n = self.mods.len ()
+                self.topo_order.clear ()
+
+                ;; Check duplicate mod IDs and self-dependencies.
+                i = local USize 0
+                while i < n.
+                    mi = self.mods.getPtr i catch unreachable
+                    when mi.active.
+                        id_i = mi.manifest.idSlice ()
+                        when id_i.len == 0.
+                            rep.addDiag .duplicate_mod_id "<empty>" "mod manifest id must be non-empty"
+                        j = local i + 1
+                        while j < n.
+                            mj = self.mods.getPtr j catch unreachable
+                            when mj.active, /str/eql id_i (mj.manifest.idSlice ()).
+                                rep.addDiag .duplicate_mod_id id_i "duplicate mod id registered in orchestrator"
+                            j <- j + 1
+                    i <- i + 1
+
+                ;; Check duplicate ABI capability providers across active mods.
+                i <- 0
+                while i < n.
+                    mi = self.mods.getPtr i catch unreachable
+                    when mi.active.
+                        pi = local USize 0
+                        while pi < mi.manifest.provides.len ().
+                            abi_i = (mi.manifest.provides.getPtr pi catch unreachable).slice ()
+                            j = local i + 1
+                            while j < n.
+                                mj = self.mods.getPtr j catch unreachable
+                                when mj.active, mj.manifest.providesCapability abi_i.
+                                    msg = local (/mem/ArrayList RM U8).empty
+                                    defer msg.deinit ()
+                                    msg.appendSlice "capability '"
+                                    msg.appendSlice abi_i
+                                    msg.appendSlice "' already provided by '"
+                                    msg.appendSlice (mi.manifest.idSlice ())
+                                    msg.append (U8 '\'')
+                                    rep.addDiag .duplicate_capability_provider (mj.manifest.idSlice ()) (msg.slice ())
+                                j <- j + 1
+                            pi <- pi + 1
+                    i <- i + 1
+
+                ;; Validate required/optional dependencies, SemVer constraints, and compute Kahn in-degrees.
+                ;; Edge direction for load order: dependency `D` precedes dependent `M`, so `in_deg[M]` counts present deps of `M`.
+                in_deg = local (/mem/ArrayList RM U32).empty
+                defer in_deg.deinit ()
+                ranks = local (/mem/ArrayList RM I32).empty
+                defer ranks.deinit ()
+                done_flags = local (/mem/ArrayList RM Bool).empty
+                defer done_flags.deinit ()
+
+                i <- 0
+                while i < n.
+                    in_deg.append 0
+                    ranks.append 0
+                    done_flags.append false
+                    i <- i + 1
+
+                active_total = local USize 0
+                i <- 0
+                while i < n.
+                    mi = self.mods.getPtr i catch unreachable
+                    if mi.active.
+                        active_total <- active_total + 1
+                        id_i = mi.manifest.idSlice ()
+                        di = local USize 0
+                        while di < mi.manifest.deps.len ().
+                            dep = mi.manifest.deps.getPtr di catch unreachable
+                            dep_id = dep.id.slice ()
+                            if /str/eql dep_id id_i.
+                                msg = local (/mem/ArrayList RM U8).empty
+                                defer msg.deinit ()
+                                msg.appendSlice "dependency cycle detected: "
+                                msg.appendSlice id_i
+                                msg.appendSlice " -> "
+                                msg.appendSlice id_i
+                                rep.addDiag .dependency_cycle id_i (msg.slice ())
+                            else if self.findModSlot dep_id is val dep_slot.
+                                dep_mod = self.mods.getPtr dep_slot catch unreachable
+                                unless dep.version_req.matches dep_mod.manifest.version.
+                                    msg = local (/mem/ArrayList RM U8).empty
+                                    defer msg.deinit ()
+                                    msg.appendSlice "dependency '"
+                                    msg.appendSlice dep_id
+                                    msg.appendSlice "' requires "
+                                    msg.appendSlice (dep.version_req_raw.slice ())
+                                    msg.appendSlice " but found "
+                                    dep_mod.manifest.version.formatInto @msg
+                                    rep.addDiag .version_mismatch id_i (msg.slice ())
+                                in_deg[i] <- in_deg[i] + 1
+                            else unless dep.optional.
+                                msg = local (/mem/ArrayList RM U8).empty
+                                defer msg.deinit ()
+                                msg.appendSlice "missing required dependency '"
+                                msg.appendSlice dep_id
+                                msg.appendSlice "' ("
+                                msg.appendSlice (dep.version_req_raw.slice ())
+                                msg.append (U8 ')')
+                                rep.addDiag .missing_dependency id_i (msg.slice ())
+                            di <- di + 1
+                    else
+                        done_flags[i] <- true
+                    i <- i + 1
+
+                unless rep.isOk ().
+                    return rep
+
+                ;; Deterministic Kahn topological sort (pick lowest registration order among zero-in-degree nodes).
+                while self.topo_order.len () < active_total.
+                    best = local (opt USize) null
+                    k = local USize 0
+                    while k < n.
+                        when not done_flags[k], in_deg[k] == 0.
+                            match best.
+                                null => best <- k
+                                val b => do
+                                    rk = (self.mods.getPtr k catch unreachable).reg_order
+                                    rb = (self.mods.getPtr b catch unreachable).reg_order
+                                    when rk < rb. best <- k
+                        k <- k + 1
+
+                    match best.
+                        null => do
+                            cyc_msg = local (/mem/ArrayList RM U8).empty
+                            defer cyc_msg.deinit ()
+                            self.formatCycleDetail (in_deg.slice ()) @cyc_msg
+                            rep.addDiag .dependency_cycle "<graph>" (cyc_msg.slice ())
+                            return rep
+                        val picked => do
+                            done_flags[picked] <- true
+                            self.topo_order.append picked
+                            picked_id = (self.mods.getPtr picked catch unreachable).manifest.idSlice ()
+                            picked_rank = ranks[picked]
+                            ;; Decrement in-degree of every active mod depending on `picked`.
+                            m = local USize 0
+                            while m < n.
+                                when not done_flags[m].
+                                    mm = self.mods.getPtr m catch unreachable
+                                    when mm.manifest.findDep picked_id != null.
+                                        when in_deg[m] > 0.
+                                            in_deg[m] <- in_deg[m] - 1
+                                        cand_rank = picked_rank + 1
+                                        when cand_rank > ranks[m].
+                                            ranks[m] <- cand_rank
+                                m <- m + 1
+
+                ;; Store computed topological ranks on each mod record.
+                ti = local USize 0
+                while ti < self.topo_order.len ().
+                    slot = self.topo_order[ti]
+                    mp = self.mods.getPtr slot catch unreachable
+                    mp.dep_rank <- ranks[slot]
+                    ti <- ti + 1
+
+                rep
+
+        private findCapProviderSlot = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> opt USize
+            with [/mem/Read Rs, /mem/Read Ra, /mem/Read RM].
+                i = local USize 0
+                while i < self.cap_providers.len ().
+                    cp = self.cap_providers.getPtr i catch unreachable
+                    when /str/eql (cp.abi_name.slice ()) abi_name. return cp.mod_slot
+                    i <- i + 1
+                null
+
+        private topoPositionOf = fun self: ptr $Rs Self, slot: USize -> opt USize
+            with [/mem/Read Rs, /mem/Read RM].
+                i = local USize 0
+                while i < self.topo_order.len ().
+                    when self.topo_order[i] == slot. return i
+                    i <- i + 1
+                null
+
+        private buildWirePlanForMod = fun
+            self: ptr $Rs Self
+            consumer_slot: USize
+            consumer_topo_pos: USize
+            rep: ptr $Rr (OrchestratorReport RM)
+        -> AbiWirePlan RM with [
+            /mem/Read Rs
+            /mem/ReadWrite Rr
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            plan = local (AbiWirePlan RM).empty
+            unwind defer plan.deinit ()
+
+            cm = self.mods.getPtr consumer_slot catch unreachable
+            when not cm.has_abi_manifest. return plan
+
+            consumer_id = cm.manifest.idSlice ()
+            def_mem_idx = local U32 0
+            dmi = local USize 0
+            while dmi < cm.abi_manifest.defined_memories.len ().
+                dm = cm.abi_manifest.defined_memories.getPtr dmi catch unreachable
+                when dm.is_default.
+                    def_mem_idx <- dm.wasm_index
+                    break
+                dmi <- dmi + 1
+
+            ci = local USize 0
+            while ci < cm.abi_manifest.capabilities.len ().
+                cap = cm.abi_manifest.capabilities.getPtr ci catch unreachable
+                abi_nm = cap.abi_name.slice ()
+                when self.findCapProviderSlot abi_nm is val prov_slot.
+                    prov_pos = self.topoPositionOf prov_slot orelse self.topo_order.len ()
+                    prov_mod = self.mods.getPtr prov_slot catch unreachable
+                    prov_id = prov_mod.manifest.idSlice ()
+
+                    if prov_pos >= consumer_topo_pos.
+                        msg = local (/mem/ArrayList RM U8).empty
+                        defer msg.deinit ()
+                        msg.appendSlice "capability '"
+                        msg.appendSlice abi_nm
+                        msg.appendSlice "' is provided by '"
+                        msg.appendSlice prov_id
+                        msg.appendSlice "' which is not ordered before '"
+                        msg.appendSlice consumer_id
+                        msg.appendSlice "' in Tier-1 DAG (add a dependency or use Tier-2 services)"
+                        rep.addDiag .unordered_capability_dep consumer_id (msg.slice ())
+                    else
+                        oi = local USize 0
+                        while oi < cap.ops.len ().
+                            op = cap.ops.getPtr oi catch unreachable
+                            op_nm = op.op.slice ()
+                            sym_nm = op.symbol.slice ()
+
+                            ;; Compute Memory 0 slice parameter bitmask for cross-guest marshaling.
+                            mask = local U32 0
+                            prior_slices = local USize 0
+                            pmi = local USize 0
+                            while pmi < op.memories.len ().
+                                pm = op.memories.getPtr pmi catch unreachable
+                                when not pm.is_result and pm.wasm_index == def_mem_idx.
+                                    slot_i = USize pm.param_index + prior_slices
+                                    wps = op.wasm_params.slice ()
+                                    when
+                                        slot_i + 1 < wps.len
+                                        wps[slot_i] == .i32
+                                        wps[slot_i + 1] == .i32
+                                        slot_i < 31
+                                    .
+                                        mask <- mask bor (U32 1 bshl (/instr/castWrap U32 slot_i))
+                                        prior_slices <- prior_slices + 1
+                                pmi <- pmi + 1
+
+                            if prov_mod.kind == .wasm and prov_mod.has_abi_manifest.
+                                pref = local buildPrefixedExportName RM abi_nm op_nm
+                                defer pref.deinit ()
+                                pexp_opt = if prov_mod.abi_manifest.findExport op_nm is val e1.
+                                    e1
+                                else
+                                    prov_mod.abi_manifest.findExport (pref.slice ())
+                                if pexp_opt is val pexp.
+                                    if
+                                        valTypeSlicesMatch (pexp.wasm_params.slice ()) (op.wasm_params.slice ())
+                                        valTypeSlicesMatch (pexp.wasm_results.slice ()) (op.wasm_results.slice ())
+                                    .
+                                        wp_c = local (/mem/ArrayList RM /ext/ValType).empty
+                                        unwind defer wp_c.deinit ()
+                                        wp_c.appendSlice (op.wasm_params.slice ())
+                                        wr_c = local (/mem/ArrayList RM /ext/ValType).empty
+                                        unwind defer wr_c.deinit ()
+                                        wr_c.appendSlice (op.wasm_results.slice ())
+                                        plan.routes.append (CrossGuestRoute RM){
+                                            .abi_name = dupBytes RM abi_nm
+                                            .op_name = dupBytes RM op_nm
+                                            .wasm_symbol = dupBytes RM sym_nm
+                                            .provider_mod_id = dupBytes RM prov_id
+                                            .provider_guest_id = prov_mod.guest_id
+                                            .provider_is_native = false
+                                            .provider_export = dupBytes RM (pexp.name.slice ())
+                                            .wasm_params = wp_c
+                                            .wasm_results = wr_c
+                                            .slice_slot_mask = mask
+                                        }
+                                    else
+                                        msg = local (/mem/ArrayList RM U8).empty
+                                        defer msg.deinit ()
+                                        msg.appendSlice "provider '"
+                                        msg.appendSlice prov_id
+                                        msg.appendSlice "' export '"
+                                        msg.appendSlice (pexp.name.slice ())
+                                        msg.appendSlice "' signature mismatches '"
+                                        msg.appendSlice abi_nm
+                                        msg.append (U8 '/')
+                                        msg.appendSlice op_nm
+                                        msg.append (U8 '\'')
+                                        rep.addDiag .signature_mismatch consumer_id (msg.slice ())
+                                else
+                                    msg = local (/mem/ArrayList RM U8).empty
+                                    defer msg.deinit ()
+                                    msg.appendSlice "provider '"
+                                    msg.appendSlice prov_id
+                                    msg.appendSlice "' missing export for '"
+                                    msg.appendSlice abi_nm
+                                    msg.append (U8 '/')
+                                    msg.appendSlice op_nm
+                                    msg.append (U8 '\'')
+                                    rep.addDiag .missing_export consumer_id (msg.slice ())
+                            else
+                                ;; Provider is a native extension (discharged via host `EnvBuilder` / `where` handlers).
+                                wp_c = local (/mem/ArrayList RM /ext/ValType).empty
+                                unwind defer wp_c.deinit ()
+                                wp_c.appendSlice (op.wasm_params.slice ())
+                                wr_c = local (/mem/ArrayList RM /ext/ValType).empty
+                                unwind defer wr_c.deinit ()
+                                wr_c.appendSlice (op.wasm_results.slice ())
+                                plan.routes.append (CrossGuestRoute RM){
+                                    .abi_name = dupBytes RM abi_nm
+                                    .op_name = dupBytes RM op_nm
+                                    .wasm_symbol = dupBytes RM sym_nm
+                                    .provider_mod_id = dupBytes RM prov_id
+                                    .provider_guest_id = 0
+                                    .provider_is_native = true
+                                    .provider_export = dupBytes RM op_nm
+                                    .wasm_params = wp_c
+                                    .wasm_results = wr_c
+                                    .slice_slot_mask = mask
+                                }
+                            oi <- oi + 1
+                ci <- ci + 1
+            plan
+
+        private invokeNativePhase = fun
+            self: ptr $Rs Self
+            host: HostRefs RM
+            slot: USize
+            phase: ModPhase
+            cb: ModPhaseFn RM
+            user_ctx: opt ptr RM Opaque
+        -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            ModWasmBackend RM
+            /ctrl/Err
+        ].
+            sh = self.sharedPtr ()
+            mp = self.mods.getPtr slot catch unreachable
+            ctx = /mem/create RM (ModPhaseCtx RM)
+            defer /mem/destroy ctx
+            ctx.* <- (ModPhaseCtx RM){
+                .host = host
+                .services = @sh.services
+                .hook_anchors = @sh.hook_anchors
+                .summaries = @sh.summaries
+                .sealed = @sh.sealed
+                .asset_reg_entity = @sh.asset_reg_entity
+                .phase = phase
+                .owner_id = mp.owner_id
+                .dep_rank = mp.dep_rank
+                .entity = mp.entity
+                .guest_id = mp.guest_id
+            }
+            cb ctx user_ctx
+
+        private updateMetaState = fun
+            host: HostRefs RM
+            mp: ptr RM (ModRecord RM)
+            new_state: ecs/ExtensionState
+        -> () with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            mp.state <- new_state
+            when not mp.entity.isNull ().
+                wp = host.meta.worldPtr ()
+                when wp.isAlive mp.entity.
+                    wp.add mp.entity host.meta.handles.extension_meta ecs/ExtensionMeta{
+                        .id_hash = /hash/fnv1aBytes (mp.manifest.idSlice ())
+                        .name = ecs/ShortName.fromSlice (mp.manifest.idSlice ())
+                        .version_major = mp.manifest.version.major
+                        .version_minor = mp.manifest.version.minor
+                        .version_patch = mp.manifest.version.patch
+                        .kind = mp.kind
+                        .state = new_state
+                        .dep_rank = mp.dep_rank
+                        .owner_id = mp.owner_id
+                    }
+                    wp.flush ()
+
+        ;;; Execute the full two-tier bootstrap lifecycle: Tier-1 DAG resolution and SemVer checks,
+        ;;; Host Meta-World entity/relation spawning, Tier-1 cross-mod ABI wiring and Wasm
+        ;;; instantiation, and Tier-2 deterministic `declare` -> `wire` -> seal -> `ready` phases.
+        bootstrap = fun
+            self: ptr $Rs Self
+            host: HostRefs RM
+        -> OrchestratorReport RM with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            ModWasmBackend RM
+            /ctrl/Err
+        ].
+            rep = local self.resolveGraph ()
+            unwind defer rep.deinit ()
+            unless rep.isOk ().
+                return rep
+
+            ;; Register `ProvidedCapability` component in MetaWorld once.
+            wp = host.meta.worldPtr ()
+            c_cap = wp.registerComponentWithDefault ProvidedCapability "kit.mod.ProvidedCapability" ProvidedCapability{}
+
+            ;; Spawn Meta-World extension entities and `ProvidesCap` capability entities in topo order.
+            ti = local USize 0
+            while ti < self.topo_order.len ().
+                slot = self.topo_order[ti]
+                mp = self.mods.getPtr slot catch unreachable
+                eid = host.meta.spawnExtension
+                    ecs/ExtensionMeta{
+                        .id_hash = /hash/fnv1aBytes (mp.manifest.idSlice ())
+                        .name = ecs/ShortName.fromSlice (mp.manifest.idSlice ())
+                        .version_major = mp.manifest.version.major
+                        .version_minor = mp.manifest.version.minor
+                        .version_patch = mp.manifest.version.patch
+                        .kind = mp.kind
+                        .state = .declared
+                        .dep_rank = mp.dep_rank
+                        .owner_id = mp.owner_id
+                    }
+                    mp.policy
+                mp.entity <- eid
+
+                pi = local USize 0
+                while pi < mp.manifest.provides.len ().
+                    abi_nm = (mp.manifest.provides.getPtr pi catch unreachable).slice ()
+                    cap_e = wp.spawn ()
+                    wp.add cap_e c_cap ProvidedCapability{
+                        .abi_hash = /hash/fnv1aBytes abi_nm
+                        .abi_name = ecs/ShortName.fromSlice abi_nm
+                        .provider_owner_id = mp.owner_id
+                    }
+                    wp.link cap_e host.meta.handles.owned_by eid
+                    wp.flush ()
+                    host.meta.addCapabilityProvider eid cap_e
+
+                    an_b = local dupBytes RM abi_nm
+                    unwind defer an_b.deinit ()
+                    self.cap_providers.append (CapProviderEntry RM){
+                        .abi_name = an_b
+                        .mod_slot = slot
+                        .owner_id = mp.owner_id
+                        .cap_entity = cap_e
+                    }
+                    pi <- pi + 1
+                ti <- ti + 1
+
+            ;; Link `DependsOn` edges in Meta-World for all resolved present dependencies.
+            ti <- 0
+            while ti < self.topo_order.len ().
+                slot = self.topo_order[ti]
+                mp = self.mods.getPtr slot catch unreachable
+                di = local USize 0
+                while di < mp.manifest.deps.len ().
+                    dep = mp.manifest.deps.getPtr di catch unreachable
+                    when self.findModSlot (dep.id.slice ()) is val dslot.
+                        dp = self.mods.getPtr dslot catch unreachable
+                        host.meta.addDependency mp.entity dp.entity
+                    di <- di + 1
+                ti <- ti + 1
+
+            ;; Tier-1 cross-mod ABI wiring and Wasm guest instantiation in strict topological order.
+            ti <- 0
+            while ti < self.topo_order.len ().
+                slot = self.topo_order[ti]
+                mp = self.mods.getPtr slot catch unreachable
+                when mp.kind == .wasm.
+                    wplan = local self.buildWirePlanForMod slot ti @rep
+                    when not rep.isOk ().
+                        wplan.deinit ()
+                        updateMetaState host mp .failed
+                        return rep
+                    when mp.has_wire_plan.
+                        mp.wire_plan.deinit ()
+                    mp.wire_plan <- wplan
+                    mp.has_wire_plan <- true
+
+                    gid = (ModWasmBackend RM).instantiateMod
+                        (mp.manifest.idSlice ())
+                        (mp.wasm_bytes.slice ())
+                        @mp.abi_manifest
+                        @mp.wire_plan
+                        mp.policy
+                        mp.owner_id
+                        mp.dep_rank
+                    mp.guest_id <- gid
+                ti <- ti + 1
+
+            sh = self.sharedPtr ()
+            self.syncSummaries ()
+            sh.sealed <- false
+
+            ;; Tier-2 Phase `declare` in deterministic topological order.
+            self.phase <- .declare
+            ti <- 0
+            while ti < self.topo_order.len ().
+                slot = self.topo_order[ti]
+                mp = self.mods.getPtr slot catch unreachable
+                if mp.kind == .wasm.
+                    when
+                        mp.has_abi_manifest
+                        findPhaseExport @mp.abi_manifest "mod_declare" "declare" is val exp_nm
+                    .
+                        (ModWasmBackend RM).callModPhase mp.guest_id exp_nm
+                else when mp.on_declare is val cb.
+                    self.invokeNativePhase host slot .declare cb mp.user_ctx
+                updateMetaState host mp .declared
+                ti <- ti + 1
+
+            self.syncSummaries ()
+
+            ;; Tier-2 Phase `wire` in deterministic topological order.
+            self.phase <- .wire
+            ti <- 0
+            while ti < self.topo_order.len ().
+                slot = self.topo_order[ti]
+                mp = self.mods.getPtr slot catch unreachable
+                if mp.kind == .wasm.
+                    when
+                        mp.has_abi_manifest
+                        findPhaseExport @mp.abi_manifest "mod_wire" "wire" is val exp_nm
+                    .
+                        (ModWasmBackend RM).callModPhase mp.guest_id exp_nm
+                else when mp.on_wire is val cb.
+                    self.invokeNativePhase host slot .wire cb mp.user_ctx
+                updateMetaState host mp .wired
+                ti <- ti + 1
+
+            ;; Seal registries before Phase `ready`.
+            sh.sealed <- true
+            self.syncSummaries ()
+
+            ;; Tier-2 Phase `ready` in deterministic topological order.
+            self.phase <- .ready
+            ti <- 0
+            while ti < self.topo_order.len ().
+                slot = self.topo_order[ti]
+                mp = self.mods.getPtr slot catch unreachable
+                if mp.kind == .wasm.
+                    when
+                        mp.has_abi_manifest
+                        findPhaseExport @mp.abi_manifest "mod_ready" "ready" is val exp_nm
+                    .
+                        (ModWasmBackend RM).callModPhase mp.guest_id exp_nm
+                else when mp.on_ready is val cb.
+                    self.invokeNativePhase host slot .ready cb mp.user_ctx
+                updateMetaState host mp .ready
+                ti <- ti + 1
+
+            self.phase <- .running
+            self.bootstrapped <- true
+            self.syncSummaries ()
+            rep
+
+        private removeServicesByOwner = fun self: ptr $Rs Self, owner_id: U32 -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite RM, /mem/Alloc RM].
+                sh = self.shared orelse return
+                i = local USize 0
+                while i < sh.services.len ().
+                    sp = sh.services.getPtr i catch unreachable
+                    if sp.owner_id == owner_id.
+                        sp.deinit ()
+                        last = sh.services.len () - 1
+                        when i < last. sh.services[i] <- sh.services[last]
+                        _ = sh.services.pop ()
+                    else
+                        i <- i + 1
+
+        private removeCapProvidersByOwner = fun self: ptr $Rs Self, owner_id: U32 -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite RM, /mem/Alloc RM].
+                i = local USize 0
+                while i < self.cap_providers.len ().
+                    cp = self.cap_providers.getPtr i catch unreachable
+                    if cp.owner_id == owner_id.
+                        cp.deinit ()
+                        last = self.cap_providers.len () - 1
+                        when i < last. self.cap_providers[i] <- self.cap_providers[last]
+                        _ = self.cap_providers.pop ()
+                    else
+                        i <- i + 1
+
+        private clearStaleHookAnchors = fun self: ptr $Rs Self, despawned: ecs/EntityId -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite RM].
+                sh = self.shared orelse return
+                i = local USize 0
+                while i < sh.hook_anchors.len ().
+                    ap = sh.hook_anchors.getPtr i catch unreachable
+                    when ap.first_hook_entity is val fe, fe == despawned.
+                        ap.first_hook_entity <- null
+                    i <- i + 1
+
+        private findSlotByEntity = fun self: ptr $Rs Self, entity: ecs/EntityId -> opt USize
+            with [/mem/Read Rs, /mem/Read RM].
+                i = local USize 0
+                while i < self.mods.len ().
+                    mp = self.mods.getPtr i catch unreachable
+                    when mp.active, mp.entity == entity. return i
+                    i <- i + 1
+                null
+
+        ;;; Cleanly unload mod `mod_id` using Meta-World `DependsOn` and `OwnedBy` queries.
+        ;;;
+        ;;; - Checks `meta.dependentsOf mod_entity`: when active dependents exist and `cascade` is
+        ;;;   `false`, fails with `'ModHasDependents`; when `cascade` is `true`, recursively unloads
+        ;;;   dependents first.
+        ;;; - Invokes `on_unload`, drops Wasm instances via `ModWasmBackend.dropMod`, detaches all
+        ;;;   hooks from `HookRegistry`, unmounts owned `LoadedPack` entries from `AssetServer`,
+        ;;;   removes published Tier-2 services, and despawns all `OwnedBy` entities and the mod entity.
+        ;;; - Returns the total number of mods unloaded (including cascaded dependents).
+        unloadMod = fun
+            self: ptr $Rs Self
+            host: HostRefs RM
+            mod_id: ptr $Ri slice U8
+            cascade: Bool
+        -> USize with [
+            /mem/Read Ri
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            ModWasmBackend RM
+            /ctrl/Err
+        ].
+            slot = self.findModSlot mod_id orelse /ctrl/fail 'ModNotFound "cannot unload unknown or already unloaded mod"
+            mp = self.mods.getPtr slot catch unreachable
+            mod_e = mp.entity
+
+            unloaded_total = local USize 0
+
+            ;; Check active dependents via Meta-World `DependsOn` reverse query.
+            when not mod_e.isNull ().
+                deps_snap = local (/mem/ArrayList RM ecs/EntityId).empty
+                defer deps_snap.deinit ()
+                raw_deps = host.meta.dependentsOf mod_e
+                di = local USize 0
+                while di < raw_deps.len.
+                    when self.findSlotByEntity raw_deps[di] != null.
+                        deps_snap.append raw_deps[di]
+                    di <- di + 1
+
+                when deps_snap.len () > 0.
+                    unless cascade.
+                        /ctrl/fail 'ModHasDependents "cannot unload mod while active dependents rely on it"
+                    ;; Unload dependents first (highest `dep_rank` first for clean reverse-DAG teardown).
+                    while deps_snap.len () > 0.
+                        best_i = local USize 0
+                        best_rank = local I32 -1
+                        bi = local USize 0
+                        while bi < deps_snap.len ().
+                            when self.findSlotByEntity deps_snap[bi] is val dslot.
+                                dr = (self.mods.getPtr dslot catch unreachable).dep_rank
+                                when dr > best_rank.
+                                    best_rank <- dr
+                                    best_i <- bi
+                            bi <- bi + 1
+                        dep_e = deps_snap[best_i]
+                        last_d = deps_snap.len () - 1
+                        when best_i < last_d. deps_snap[best_i] <- deps_snap[last_d]
+                        _ = deps_snap.pop ()
+
+                        when self.findSlotByEntity dep_e is val dslot.
+                            dep_id_copy = local dupBytes RM ((self.mods.getPtr dslot catch unreachable).manifest.idSlice ())
+                            defer dep_id_copy.deinit ()
+                            unloaded_total <- unloaded_total + self.unloadMod host (dep_id_copy.slice ()) true
+
+            ;; Re-lookup slot after any recursive cascade unloads.
+            mp2 = self.mods.getPtr slot catch unreachable
+            unless mp2.active. return unloaded_total
+            oid = mp2.owner_id
+            mod_e2 = mp2.entity
+
+            ;; Notify outgoing mod (`on_unload`) and drop Wasm guest instance.
+            if mp2.kind == .wasm.
+                when mp2.guest_id != 0.
+                    when mp2.has_abi_manifest, mp2.abi_manifest.lifecycle.on_unload.
+                        do
+                            (ModWasmBackend RM).callModPhase mp2.guest_id "on_unload"
+                        where
+                            /ctrl/Err => fun _: /ctrl/Error -> (). ()
+                    (ModWasmBackend RM).dropMod mp2.guest_id
+                    mp2.guest_id <- 0
+            else when mp2.on_unload is val ucb.
+                do
+                    self.invokeNativePhase host slot .running ucb mp2.user_ctx
+                where
+                    /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+            ;; Detach all Layer 1 hooks registered under this owner.
+            _ = host.hooks.removeOwner oid
+
+            ;; Relational cleanup via Meta-World `OwnedBy` query.
+            when not mod_e2.isNull ().
+                wp = host.meta.worldPtr ()
+                owned_snap = local (/mem/ArrayList RM ecs/EntityId).empty
+                defer owned_snap.deinit ()
+                raw_owned = host.meta.ownedBy mod_e2
+                oi = local USize 0
+                while oi < raw_owned.len.
+                    owned_snap.append raw_owned[oi]
+                    oi <- oi + 1
+
+                oi <- 0
+                while oi < owned_snap.len ().
+                    oe = owned_snap[oi]
+                    when wp.get oe host.meta.handles.loaded_pack is val lp.
+                        _ = host.assets.unmount (asset/MountId lp.mount_id)
+                    self.clearStaleHookAnchors oe
+                    wp.despawn oe
+                    oi <- oi + 1
+
+                ;; Despawn mod entity itself (automatically removes all `DependsOn` / `ProvidesCap` edges).
+                wp.despawn mod_e2
+                wp.flush ()
+                when self.shared is val sh, sh.asset_reg_entity != null.
+                    syncAssetRegistry host.meta host.assets @sh.asset_reg_entity
+
+            self.removeServicesByOwner oid
+            self.removeCapProvidersByOwner oid
+            mp2.state <- .unloaded
+            mp2.active <- false
+            mp2.entity <- ecs/EntityId.null_entity
+            self.syncSummaries ()
+            unloaded_total + 1
+
+        ;;; Unload all remaining active mods in reverse topological order.
+        unloadAll = fun self: ptr $Rs Self, host: HostRefs RM -> USize
+            with [
+                /mem/ReadWrite Rs
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                ModWasmBackend RM
+                /ctrl/Err
+            ].
+                total = local USize 0
+                ti = local self.topo_order.len ()
+                while ti > 0.
+                    ti <- ti - 1
+                    slot = self.topo_order[ti]
+                    mp = self.mods.getPtr slot catch unreachable
+                    when mp.active.
+                        id_c = local dupBytes RM (mp.manifest.idSlice ())
+                        defer id_c.deinit ()
+                        total <- total + self.unloadMod host (id_c.slice ()) true
+                ;; Clean up any mods registered after bootstrap or never sorted.
+                mi = local self.mods.len ()
+                while mi > 0.
+                    mi <- mi - 1
+                    mp = self.mods.getPtr mi catch unreachable
+                    when mp.active.
+                        id_c = local dupBytes RM (mp.manifest.idSlice ())
+                        defer id_c.deinit ()
+                        total <- total + self.unloadMod host (id_c.slice ()) true
+                total

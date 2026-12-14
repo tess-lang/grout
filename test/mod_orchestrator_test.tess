@@ -1,0 +1,615 @@
+;;; Freestanding unit tests for `/kit/mod` `ModOrchestrator`:
+;;; - Tier-1 DAG topological sort, SemVer validation, optional deps, and cycle path diagnostics
+;;; - Tier-1 cross-mod ABI route planning (`effect [/attr/abi "mod_a.api"]`) and mismatch rejection
+;;; - Tier-2 `declare` -> `wire` -> `ready` mutual dependency coordination across native & Wasm mods
+;;; - Clean relational unload via Meta-World `OwnedBy` and `DependsOn` queries
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+ecs = ~/ecs
+asset = ~/asset
+mod = ~/mod
+
+private test_heap = shared (array 524288 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 524288]
+    fl.run body
+
+private appendUleb32 = fun buf: ptr $Rb (/mem/ArrayList $R U8), v_in: U32 -> ()
+    with [/mem/ReadWrite Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        loop do
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            if v != 0.
+                buf.append (b bor 0x80)
+            else
+                buf.append b
+        until v == 0
+
+private appendCustomSection = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    sec_name: ptr $Rn slice U8
+    payload: ptr $Rp slice U8
+-> () with [
+    /mem/Read Rn
+    /mem/Read Rp
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    body = local (/mem/ArrayList R U8).empty
+    defer body.deinit ()
+    appendUleb32 @body (/instr/castWrap U32 sec_name.len)
+    body.appendSlice sec_name
+    body.appendSlice payload
+    out.append 0
+    appendUleb32 out (/instr/castWrap U32 (body.len ()))
+    out.appendSlice (body.slice ())
+
+private buildSyntheticWasm = fun
+    R: Region
+    abi_json: ptr $Ra slice U8
+    mod_json: ptr $Rm slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Ra, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    magic = local (array 8 U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    out.appendSlice magic[0 ..< 8]
+    when abi_json.len > 0.
+        appendCustomSection @out "tess.abi" abi_json
+    when mod_json.len > 0.
+        appendCustomSection @out "tess.mod" mod_json
+    out
+
+private writeU16Le = fun dst: ptr $R slice U8, off: USize, v: U16 -> () with [/mem/Write R].
+    dst[off] <- /instr/castWrap U8 v
+    dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+
+private writeU32Le = fun dst: ptr $R slice U8, off: USize, v: U32 -> () with [/mem/Write R].
+    dst[off] <- /instr/castWrap U8 v
+    dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+    dst[off + 2] <- /instr/castWrap U8 (v bshr 16)
+    dst[off + 3] <- /instr/castWrap U8 (v bshr 24)
+
+private writeU64Le = fun dst: ptr $R slice U8, off: USize, v: U64 -> () with [/mem/Write R].
+    writeU32Le dst off (/instr/castWrap U32 v)
+    writeU32Le dst (off + 4) (/instr/castWrap U32 (v bshr 32))
+
+private buildDummyPack = fun
+    path: ptr $Rp slice U8
+    payload: ptr $Rd slice U8
+    out: ptr $Ro (/mem/ArrayList 'Shared U8)
+-> () with [
+    /mem/Read Rp
+    /mem/Read Rd
+    /mem/ReadWrite Ro
+    /mem/ReadWrite 'Shared
+    /mem/Alloc 'Shared
+    /ctrl/Err
+].
+    path_off : USize = 72
+    after_path = path_off + path.len + 1
+    data_off = /mem/alignForwardT after_path (USize 16)
+    total_sz = /mem/alignForwardT (data_off + payload.len) (USize 16)
+    out.clear ()
+    i = local USize 0
+    while i < total_sz.
+        out.append 0
+        i <- i + 1
+    s = out.slice ()
+    s[0] <- 'T'
+    s[1] <- 'E'
+    s[2] <- 'S'
+    s[3] <- 'S'
+    s[4] <- 'P'
+    s[5] <- 'A'
+    s[6] <- 'C'
+    s[7] <- 'K'
+    writeU32Le s 8 /asset/pack_version
+    writeU32Le s 12 0
+    writeU32Le s 16 1
+    writeU32Le s 20 32
+    writeU32Le s 24 (/instr/castWrap U32 total_sz)
+    writeU32Le s 28 16
+    aid = /asset/AssetId.fromPath path
+    writeU64Le s 32 (aid.raw ())
+    writeU64Le s 40 0
+    writeU32Le s 48 (/instr/castWrap U32 path_off)
+    writeU32Le s 52 (/instr/castWrap U32 path.len)
+    writeU32Le s 56 (/instr/castWrap U32 data_off)
+    writeU32Le s 60 (/instr/castWrap U32 payload.len)
+    writeU32Le s 64 (/instr/castWrap U32 payload.len)
+    writeU16Le s 68 1
+    s[70] <- 0
+    s[71] <- 0
+    /mem/move s[path_off ..< path_off + path.len] path
+    when payload.len > 0.
+        /mem/move s[data_off ..< data_off + payload.len] payload
+
+private mod_a_abi_json : ptr 'Constant slice U8 =
+    \\{
+    \\  "schema_version": 2,
+    \\  "module": "mod_a",
+    \\  "target": "wasm32",
+    \\  "pointer_bits": 32,
+    \\  "abi_hash": "0x0000000000000001",
+    \\  "memories": { "imported": [], "defined": [{ "name": "memory", "export_name": "memory", "wasm_index": 0, "initial_pages": 2, "is_default": true }] },
+    \\  "types": [],
+    \\  "functions": {
+    \\    "exported": [
+    \\      { "name": "compute", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": ["i32", "i32"], "wasm_results": ["i32"] },
+    \\      { "name": "mod_a_api_greet_len", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": ["i32", "i32"], "wasm_results": ["i32"] },
+    \\      { "name": "mod_declare", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "mod_wire", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "mod_ready", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "on_unload", "is_entry": false, "is_test": false, "is_lifecycle": true, "has_sret": false, "wasm_params": [], "wasm_results": [] }
+    \\    ],
+    \\    "imported": []
+    \\  },
+    \\  "capabilities": [],
+    \\  "lifecycle": { "on_load": false, "on_unload": true, "on_reload": false, "export_state": false, "import_state": false, "on_init": false }
+    \\}
+
+private mod_b_abi_json : ptr 'Constant slice U8 =
+    \\{
+    \\  "schema_version": 2,
+    \\  "module": "mod_b",
+    \\  "target": "wasm32",
+    \\  "pointer_bits": 32,
+    \\  "abi_hash": "0x0000000000000002",
+    \\  "memories": { "imported": [], "defined": [{ "name": "memory", "export_name": "memory", "wasm_index": 0, "initial_pages": 2, "is_default": true }] },
+    \\  "types": [],
+    \\  "functions": {
+    \\    "exported": [
+    \\      { "name": "mod_declare", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "mod_wire", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "mod_ready", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "on_unload", "is_entry": false, "is_test": false, "is_lifecycle": true, "has_sret": false, "wasm_params": [], "wasm_results": [] }
+    \\    ],
+    \\    "imported": [
+    \\      { "name": "compute", "module": "mod_a.api", "symbol": "compute", "has_sret": false, "wasm_params": ["i32", "i32"], "wasm_results": ["i32"] },
+    \\      { "name": "greet_len", "module": "mod_a.api", "symbol": "greet_len", "has_sret": false, "wasm_params": ["i32", "i32"], "wasm_results": ["i32"] }
+    \\    ]
+    \\  },
+    \\  "capabilities": [
+    \\    {
+    \\      "abi_name": "mod_a.api",
+    \\      "display_name": "ModAApi",
+    \\      "ops": [
+    \\        { "op": "compute", "module": "mod_a.api", "symbol": "compute", "has_sret": false, "wasm_params": ["i32", "i32"], "wasm_results": ["i32"], "memories": [] },
+    \\        { "op": "greet_len", "module": "mod_a.api", "symbol": "greet_len", "has_sret": false, "wasm_params": ["i32", "i32"], "wasm_results": ["i32"], "memories": [{ "param_index": 0, "wasm_index": 0, "name": "memory" }] }
+    \\      ]
+    \\    }
+    \\  ],
+    \\  "lifecycle": { "on_load": false, "on_unload": true, "on_reload": false, "export_state": false, "import_state": false, "on_init": false }
+    \\}
+
+private mod_b_bad_sig_abi_json : ptr 'Constant slice U8 =
+    \\{
+    \\  "schema_version": 2,
+    \\  "module": "mod_b_bad",
+    \\  "target": "wasm32",
+    \\  "pointer_bits": 32,
+    \\  "abi_hash": "0x0000000000000003",
+    \\  "memories": { "imported": [], "defined": [{ "name": "memory", "export_name": "memory", "wasm_index": 0, "initial_pages": 2, "is_default": true }] },
+    \\  "types": [],
+    \\  "functions": { "exported": [], "imported": [{ "name": "compute", "module": "mod_a.api", "symbol": "compute", "has_sret": false, "wasm_params": ["i64"], "wasm_results": ["i32"] }] },
+    \\  "capabilities": [
+    \\    {
+    \\      "abi_name": "mod_a.api",
+    \\      "display_name": "ModAApi",
+    \\      "ops": [
+    \\        { "op": "compute", "module": "mod_a.api", "symbol": "compute", "has_sret": false, "wasm_params": ["i64"], "wasm_results": ["i32"], "memories": [] }
+    \\      ]
+    \\    }
+    \\  ],
+    \\  "lifecycle": { "on_load": false, "on_unload": false, "on_reload": false, "export_state": false, "import_state": false, "on_init": false }
+    \\}
+
+test orchestrator_dag_topo_semver_and_cycle_diagnostics = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Diamond DAG: boss -> (physics, combat) -> core, plus absent optional dep on audio.
+        orch = local (mod/ModOrchestrator 'Shared).init ()
+        defer orch.deinit ()
+
+        m_boss = local (mod/ModManifest 'Shared).init "demo.boss" (mod/SemVer.make 1 0 0)
+        m_boss.addDep "demo.physics" "^1.0.0"
+        m_boss.addDep "demo.combat" "~2.1.0"
+        m_boss.addOptionalDep "demo.audio" "^1.0.0"
+
+        m_phys = local (mod/ModManifest 'Shared).init "demo.physics" (mod/SemVer.make 1 3 0)
+        m_phys.addDep "demo.core" ">=1.0.0, <2.0.0"
+
+        m_comb = local (mod/ModManifest 'Shared).init "demo.combat" (mod/SemVer.make 2 1 4)
+        m_comb.addDep "demo.core" "^1.2.0"
+
+        m_core = local (mod/ModManifest 'Shared).init "demo.core" (mod/SemVer.make 1 2 5)
+
+        ;; Register intentionally out of dependency order to verify topological sorting.
+        _ = orch.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = m_boss }
+        _ = orch.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = m_phys }
+        _ = orch.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = m_comb }
+        _ = orch.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = m_core }
+
+        rep = local orch.resolveGraph ()
+        defer rep.deinit ()
+        /testing/expect. rep.isOk ()
+        /testing/expectEqual (USize 4) (orch.topoOrderSlice ()).len
+        /testing/expectEqualStrings "demo.core" (orch.modIdAt (orch.topoOrderSlice ())[0])
+        /testing/expectEqualStrings "demo.physics" (orch.modIdAt (orch.topoOrderSlice ())[1])
+        /testing/expectEqualStrings "demo.combat" (orch.modIdAt (orch.topoOrderSlice ())[2])
+        /testing/expectEqualStrings "demo.boss" (orch.modIdAt (orch.topoOrderSlice ())[3])
+        /testing/expectEqual (I32 0) (orch.modDepRank "demo.core" orelse -1)
+        /testing/expectEqual (I32 1) (orch.modDepRank "demo.physics" orelse -1)
+        /testing/expectEqual (I32 1) (orch.modDepRank "demo.combat" orelse -1)
+        /testing/expectEqual (I32 2) (orch.modDepRank "demo.boss" orelse -1)
+
+        ;; Missing required dependency and SemVer mismatch rejection.
+        orch_bad = local (mod/ModOrchestrator 'Shared).init ()
+        defer orch_bad.deinit ()
+        mb1 = local (mod/ModManifest 'Shared).init "mod.x" (mod/SemVer.make 1 0 0)
+        mb1.addDep "mod.missing" "^1.0.0"
+        mb1.addDep "mod.old" "^2.0.0"
+        mb2 = local (mod/ModManifest 'Shared).init "mod.old" (mod/SemVer.make 1 5 0)
+        _ = orch_bad.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = mb1 }
+        _ = orch_bad.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = mb2 }
+        rep_bad = local orch_bad.resolveGraph ()
+        defer rep_bad.deinit ()
+        /testing/expect. not rep_bad.isOk ()
+        /testing/expect. rep_bad.hasKind .missing_dependency
+        /testing/expect. rep_bad.hasKind .version_mismatch
+
+        ;; 3-node dependency cycle detection with exact formatted cycle chain.
+        orch_cyc = local (mod/ModOrchestrator 'Shared).init ()
+        defer orch_cyc.deinit ()
+        ca = local (mod/ModManifest 'Shared).init "mod.a" (mod/SemVer.make 1 0 0)
+        ca.addDep "mod.b" "*"
+        cb = local (mod/ModManifest 'Shared).init "mod.b" (mod/SemVer.make 1 0 0)
+        cb.addDep "mod.c" "*"
+        cc = local (mod/ModManifest 'Shared).init "mod.c" (mod/SemVer.make 1 0 0)
+        cc.addDep "mod.a" "*"
+        _ = orch_cyc.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = ca }
+        _ = orch_cyc.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = cb }
+        _ = orch_cyc.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = cc }
+
+        rep_cyc = local orch_cyc.resolveGraph ()
+        defer rep_cyc.deinit ()
+        /testing/expect. not rep_cyc.isOk ()
+        /testing/expect. rep_cyc.hasKind .dependency_cycle
+        fmt_buf = local (/mem/ArrayList 'Shared U8).empty
+        defer fmt_buf.deinit ()
+        rep_cyc.formatInto @fmt_buf
+        /testing/expect. /str/contains (fmt_buf.slice ()) "dependency cycle detected"
+        /testing/expect. /str/contains (fmt_buf.slice ()) "->"
+
+private MockWasmState = struct {
+    .next_guest_id: U32 = 10
+    .phase_log: /mem/ArrayList 'Shared U8 = (/mem/ArrayList 'Shared U8).empty
+    .dropped_count: U32 = 0
+    .last_wire_count: USize = 0
+    .last_slice_mask: U32 = 0
+}
+
+test orchestrator_tier1_cross_guest_abi_wiring_and_mismatch_rejection = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        mw = /mem/create 'Shared (ecs/MetaWorld 'Shared)
+        mw.* <- (ecs/MetaWorld 'Shared).init ()
+        defer do
+            mw.deinit () catch ()
+            /mem/destroy mw
+        hooks = /mem/create 'Shared (/ext/HookRegistry 'Shared)
+        hooks.* <- (/ext/HookRegistry 'Shared).init ()
+        defer do
+            hooks.deinit ()
+            /mem/destroy hooks
+        assets = /mem/create 'Shared (asset/AssetServer 'Shared)
+        assets.* <- (asset/AssetServer 'Shared).init ()
+        defer do
+            assets.deinit ()
+            /mem/destroy assets
+        host = (mod/HostRefs 'Shared){ .meta = mw, .hooks = hooks, .assets = assets }
+
+        ;; Build Mod A (provider of `"mod_a.api"`) and Mod B (dependent consumer importing `"mod_a.api"`).
+        ma_man = local (mod/ModManifest 'Shared).init "mod.a" (mod/SemVer.make 1 0 0)
+        ma_man.addProvides "mod_a.api"
+        ma_json = local (/mem/ArrayList 'Shared U8).empty
+        defer ma_json.deinit ()
+        ma_man.toJson @ma_json
+        ma_man.deinit ()
+
+        mb_man = local (mod/ModManifest 'Shared).init "mod.b" (mod/SemVer.make 1 0 0)
+        mb_man.addDep "mod.a" "^1.0.0"
+        mb_json = local (/mem/ArrayList 'Shared U8).empty
+        defer mb_json.deinit ()
+        mb_man.toJson @mb_json
+        mb_man.deinit ()
+
+        wasm_a = buildSyntheticWasm 'Shared mod_a_abi_json (ma_json.slice ())
+        wasm_b = buildSyntheticWasm 'Shared mod_b_abi_json (mb_json.slice ())
+
+        orch = local (mod/ModOrchestrator 'Shared).init ()
+        defer orch.deinit ()
+        ;; Register B before A; both manifests auto-extracted from embedded `tess.mod`.
+        _ = orch.registerWasm (mod/WasmModDesc 'Shared){ .wasm_bytes = wasm_b }
+        _ = orch.registerWasm (mod/WasmModDesc 'Shared){ .wasm_bytes = wasm_a }
+
+        wst = local MockWasmState{}
+        defer wst.phase_log.deinit ()
+
+        rep = local do
+            orch.bootstrap host
+        where
+            (mod/ModWasmBackend 'Shared).instantiateMod _id _bytes _abi wire_plan _pol _oid _rank => do
+                gid = wst.next_guest_id
+                wst.next_guest_id <- gid + 1
+                wst.last_wire_count <- wire_plan.len ()
+                when wire_plan.findRoute "mod_a.api" "greet_len" is val r.
+                    wst.last_slice_mask <- r.slice_slot_mask
+                gid
+            (mod/ModWasmBackend 'Shared).callModPhase gid exp_name => do
+                when wst.phase_log.len () > 0. wst.phase_log.append (U8 '|')
+                wst.phase_log.append (if gid == 10. U8 'A' else U8 'B')
+                wst.phase_log.append (U8 ':')
+                wst.phase_log.appendSlice exp_name
+            (mod/ModWasmBackend 'Shared).callModServiceI32 _gid _exp a b => a + b
+            (mod/ModWasmBackend 'Shared).dropMod _gid => do
+                wst.dropped_count <- wst.dropped_count + 1
+        defer rep.deinit ()
+
+        /testing/expect. rep.isOk ()
+        /testing/expectEqual (USize 2) wst.last_wire_count
+        ;; `greet_len(msg: ptr $R slice U8)` has Memory 0 slice at Wasm param slot 0 -> bit 0 (`1`).
+        /testing/expectEqual (U32 1) wst.last_slice_mask
+
+        ;; Verify resolved `AbiWirePlan` on `mod.b` routed both exact (`compute`) and prefixed (`mod_a_api_greet_len`).
+        wp_b = orch.modWirePlan "mod.b" orelse /ctrl/fail 'TestFailed "expected wire plan on mod.b"
+        /testing/expectEqual (USize 2) (wp_b.len ())
+        if wp_b.findRoute "mod_a.api" "compute" is val rc.
+            /testing/expectEqual (U32 10) rc.provider_guest_id
+            /testing/expectEqualStrings "compute" (rc.provider_export.slice ())
+        else
+            /ctrl/fail 'TestFailed "expected compute route"
+        if wp_b.findRoute "mod_a.api" "greet_len" is val rg.
+            /testing/expectEqual (U32 10) rg.provider_guest_id
+            /testing/expectEqualStrings "mod_a_api_greet_len" (rg.provider_export.slice ())
+        else
+            /ctrl/fail 'TestFailed "expected greet_len route"
+
+        ;; Verify exact Tier-2 phase execution order: A:declare -> B:declare -> A:wire -> B:wire -> A:ready -> B:ready.
+        /testing/expectEqualStrings
+            "A:mod_declare|B:mod_declare|A:mod_wire|B:mod_wire|A:mod_ready|B:mod_ready"
+            (wst.phase_log.slice ())
+
+        ;; Verify Meta-World `ProvidesCap` and `DependsOn` relations.
+        ea = orch.modEntity "mod.a" orelse /ctrl/fail 'TestFailed "expected mod.a entity"
+        eb = orch.modEntity "mod.b" orelse /ctrl/fail 'TestFailed "expected mod.b entity"
+        /testing/expectEqual (USize 1) (mw.capabilitiesProvidedBy ea).len
+        /testing/expectEqual (USize 1) (mw.dependentsOf ea).len
+        /testing/expect. (mw.dependentsOf ea)[0] == eb
+
+        ;; Signature mismatch between consumer capability op and provider export must be rejected.
+        orch_sig = local (mod/ModOrchestrator 'Shared).init ()
+        defer orch_sig.deinit ()
+        wasm_a2 = buildSyntheticWasm 'Shared mod_a_abi_json (ma_json.slice ())
+        wasm_b_bad = buildSyntheticWasm 'Shared mod_b_bad_sig_abi_json (mb_json.slice ())
+        _ = orch_sig.registerWasm (mod/WasmModDesc 'Shared){ .wasm_bytes = wasm_a2 }
+        _ = orch_sig.registerWasm (mod/WasmModDesc 'Shared){ .wasm_bytes = wasm_b_bad }
+
+        mw2 = /mem/create 'Shared (ecs/MetaWorld 'Shared)
+        mw2.* <- (ecs/MetaWorld 'Shared).init ()
+        defer do
+            mw2.deinit () catch ()
+            /mem/destroy mw2
+        host2 = (mod/HostRefs 'Shared){ .meta = mw2, .hooks = hooks, .assets = assets }
+        rep_sig = local do
+            orch_sig.bootstrap host2
+        where
+            (mod/ModWasmBackend 'Shared).instantiateMod _ _ _ _ _ _ _ => U32 1
+            (mod/ModWasmBackend 'Shared).callModPhase _ _ => ()
+            (mod/ModWasmBackend 'Shared).callModServiceI32 _ _ a b => a + b
+            (mod/ModWasmBackend 'Shared).dropMod _ => ()
+        defer rep_sig.deinit ()
+        /testing/expect. not rep_sig.isOk ()
+        /testing/expect. rep_sig.hasKind .signature_mismatch
+
+private MutualTrace = struct {
+    .alchemy_saw_blacksmith: Bool = false
+    .blacksmith_saw_alchemy: Bool = false
+    .alchemy_called_forge: I32 = 0
+    .blacksmith_called_transmute: I32 = 0
+    .sealed_rejected: Bool = false
+    .unloaded_count: U32 = 0
+    .mounted_pack_id: asset/MountId = asset/MountId.invalid
+}
+
+private alchemyService = fun _ctx: opt ptr 'Shared Opaque, a: I32, b: I32 -> I32
+    with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        a * 10 + b
+
+private blacksmithService = fun _ctx: opt ptr 'Shared Opaque, a: I32, b: I32 -> I32
+    with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        (a + b) * 2
+
+private alchemyDeclare : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
+    tr : ptr 'Shared MutualTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared MutualTrace) (raw_u orelse unreachable)
+    _ = ctx.defineTypedHookPoint I32 I32 "craft.evaluate"
+    /testing/expect. ctx.publishNativeService "alchemy.transmute" null alchemyService
+    pack_bytes = local (/mem/ArrayList 'Shared U8).empty
+    defer pack_bytes.deinit ()
+    buildDummyPack "recipes/elixir.txt" "mana+10" @pack_bytes
+    tr.mounted_pack_id <- ctx.mountPackBytes "alchemy_pack" (pack_bytes.slice ()) 5
+
+private alchemyWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
+    tr : ptr 'Shared MutualTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared MutualTrace) (raw_u orelse unreachable)
+    ;; Query peer mod & its Tier-2 service despite zero Tier-1 DAG edge between them!
+    tr.alchemy_saw_blacksmith <- ctx.isModLoaded "mod.blacksmith" and ctx.hasService "blacksmith.forge"
+    tr.alchemy_called_forge <- ctx.callServiceI32 "blacksmith.forge" 3 4
+    ;; Attach `before` hook onto blacksmith's hook point declared in Phase 1.
+    _ = ctx.attachNativeBefore I32 I32 "forge.heat" 0 (fun x. x + 10)
+    ;; Attach `before` hook onto own hook point.
+    _ = ctx.attachNativeBefore I32 I32 "craft.evaluate" 0 (fun x. x + 1)
+
+private alchemyReady : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
+    tr : ptr 'Shared MutualTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared MutualTrace) (raw_u orelse unreachable)
+    ;; Verify registries are sealed before Phase `ready`.
+    do
+        _ = ctx.defineHookPoint "late.illegal" 4 4
+        ()
+    where
+        /ctrl/Err => fun _e. tr.sealed_rejected <- true
+
+private alchemyUnload : mod/ModPhaseFn 'Shared = fun _ctx, raw_u.
+    tr : ptr 'Shared MutualTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared MutualTrace) (raw_u orelse unreachable)
+    tr.unloaded_count <- tr.unloaded_count + 1
+
+private blacksmithDeclare : mod/ModPhaseFn 'Shared = fun ctx, _u.
+    _ = ctx.defineTypedHookPoint I32 I32 "forge.heat"
+    /testing/expect. ctx.publishNativeService "blacksmith.forge" null blacksmithService
+
+private blacksmithWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
+    tr : ptr 'Shared MutualTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared MutualTrace) (raw_u orelse unreachable)
+    ;; Exercise `KitMod` boundary effect natively via `runWithKitMod`.
+    ctx.runWithKitMod. fun ().
+        tr.blacksmith_saw_alchemy <- mod/KitMod.isModLoaded "mod.alchemy" and mod/KitMod.hasService "alchemy.transmute"
+        tr.blacksmith_called_transmute <- mod/KitMod.callServiceI32 "alchemy.transmute" 2 5
+    ;; Attach `around` interceptor onto alchemy's hook point declared in Phase 1.
+    _ = ctx.attachNativeAround I32 I32 "craft.evaluate" 0 (fun tok, x.
+        inner = /ext/callNext I32 tok (x * 2)
+        inner + 100)
+
+private blacksmithUnload : mod/ModPhaseFn 'Shared = fun _ctx, raw_u.
+    tr : ptr 'Shared MutualTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared MutualTrace) (raw_u orelse unreachable)
+    tr.unloaded_count <- tr.unloaded_count + 1
+
+test orchestrator_tier2_mutual_deps_and_relational_unload = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        mw = /mem/create 'Shared (ecs/MetaWorld 'Shared)
+        mw.* <- (ecs/MetaWorld 'Shared).init ()
+        defer do
+            mw.deinit () catch ()
+            /mem/destroy mw
+        hooks = /mem/create 'Shared (/ext/HookRegistry 'Shared)
+        hooks.* <- (/ext/HookRegistry 'Shared).init ()
+        defer do
+            hooks.deinit ()
+            /mem/destroy hooks
+        assets = /mem/create 'Shared (asset/AssetServer 'Shared)
+        assets.* <- (asset/AssetServer 'Shared).init ()
+        defer do
+            assets.deinit ()
+            /mem/destroy assets
+        host = (mod/HostRefs 'Shared){ .meta = mw, .hooks = hooks, .assets = assets }
+
+        tr = /mem/create 'Shared MutualTrace
+        tr.* <- MutualTrace{}
+        defer /mem/destroy tr
+
+        orch = local (mod/ModOrchestrator 'Shared).init ()
+        defer orch.deinit ()
+
+        ;; Mutual peers (`mod.alchemy` & `mod.blacksmith`) have NO Tier-1 DAG edge between them;
+        ;; `mod.enchant` depends on `mod.alchemy` to test `DependsOn` unload protection & cascade.
+        m_alch = local (mod/ModManifest 'Shared).init "mod.alchemy" (mod/SemVer.make 1 0 0)
+        m_bs = local (mod/ModManifest 'Shared).init "mod.blacksmith" (mod/SemVer.make 1 0 0)
+        m_ench = local (mod/ModManifest 'Shared).init "mod.enchant" (mod/SemVer.make 1 0 0)
+        m_ench.addDep "mod.alchemy" "^1.0.0"
+
+        _ = orch.registerNative (mod/NativeExtensionDesc 'Shared){
+            .manifest = m_alch
+            .user_ctx = tr
+            .on_declare = alchemyDeclare
+            .on_wire = alchemyWire
+            .on_ready = alchemyReady
+            .on_unload = alchemyUnload
+        }
+        _ = orch.registerNative (mod/NativeExtensionDesc 'Shared){
+            .manifest = m_bs
+            .user_ctx = tr
+            .on_declare = blacksmithDeclare
+            .on_wire = blacksmithWire
+            .on_unload = blacksmithUnload
+        }
+        _ = orch.registerNative (mod/NativeExtensionDesc 'Shared){
+            .manifest = m_ench
+            .user_ctx = tr
+            .on_unload = blacksmithUnload
+        }
+
+        rep = local mod/runNativeOnly 'Shared. fun ().
+            orch.bootstrap host
+        defer rep.deinit ()
+        /testing/expect. rep.isOk ()
+        /testing/expect. orch.isSealed ()
+
+        ;; Verify mutual Tier-2 discovery, cross-calls, and registry sealing.
+        /testing/expect tr.alchemy_saw_blacksmith
+        /testing/expect tr.blacksmith_saw_alchemy
+        /testing/expectEqual (I32 14) tr.alchemy_called_forge
+        /testing/expectEqual (I32 25) tr.blacksmith_called_transmute
+        /testing/expect tr.sealed_rejected
+
+        ;; Verify cross-wired Hook Chain execution:
+        ;; craft.evaluate(5): before(+1)->6 -> around(*2->next->+100): base(12)=12 -> 112.
+        craft_pid = hooks.findPoint "craft.evaluate" orelse /ctrl/fail 'TestFailed "missing craft.evaluate"
+        craft_pt = (/ext/HookPoint I32 I32){ .id = craft_pid }
+        /testing/expectEqual (I32 112) (craft_pt.invoke hooks (fun x. x) 5)
+
+        ;; forge.heat(5): before(+10)->15 -> base(15)=15.
+        forge_pid = hooks.findPoint "forge.heat" orelse /ctrl/fail 'TestFailed "missing forge.heat"
+        forge_pt = (/ext/HookPoint I32 I32){ .id = forge_pid }
+        /testing/expectEqual (I32 15) (forge_pt.invoke hooks (fun x. x) 5)
+
+        ;; Verify alchemy's pack is mounted and tracked via `OwnedBy`.
+        /testing/expect. assets.contains "res://recipes/elixir.txt"
+        e_alch = orch.modEntity "mod.alchemy" orelse /ctrl/fail 'TestFailed "missing alchemy entity"
+        ;; Alchemy owns 2 hooks + 1 loaded pack = 3 entities.
+        /testing/expectEqual (USize 3) (mw.ownedBy e_alch).len
+
+        ;; Non-cascade unload of `mod.alchemy` must fail because `mod.enchant` depends on it!
+        blocked = local false
+        mod/runNativeOnly 'Shared. fun ().
+            do
+                _ = orch.unloadMod host "mod.alchemy" false
+                ()
+            where
+                /ctrl/Err => fun _e. blocked <- true
+        /testing/expect blocked
+        /testing/expect. orch.isModActive "mod.alchemy"
+
+        ;; Cascade unload of `mod.alchemy` unloads `mod.enchant` first, then `mod.alchemy`,
+        ;; detaching alchemy's hooks, unmounting `alchemy_pack`, removing `alchemy.transmute`,
+        ;; and despawning Meta-World entities.
+        unloaded_n = mod/runNativeOnly 'Shared. fun ().
+            orch.unloadMod host "mod.alchemy" true
+        /testing/expectEqual (USize 2) unloaded_n
+        /testing/expect. not orch.isModActive "mod.alchemy"
+        /testing/expect. not orch.isModActive "mod.enchant"
+        /testing/expect. orch.isModActive "mod.blacksmith"
+        /testing/expect. not assets.contains "res://recipes/elixir.txt"
+        /testing/expect. not orch.hasService "alchemy.transmute"
+        /testing/expect. orch.hasService "blacksmith.forge"
+
+        ;; After unloading alchemy, `forge.heat(5)` has no remaining interceptors -> 5,
+        ;; and `craft.evaluate(5)` retains only blacksmith's around hook -> (5 * 2) + 100 = 110.
+        /testing/expectEqual (I32 5) (forge_pt.invoke hooks (fun x. x) 5)
+        /testing/expectEqual (I32 110) (craft_pt.invoke hooks (fun x. x) 5)
+        /testing/expectEqual (U32 2) tr.unloaded_count

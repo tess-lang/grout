@@ -22,8 +22,8 @@ Import `kit` from another package via `package.tess`:
 | --- | --- | --- |
 | `/kit/ecs` | Implemented (M5) | Multi-World archetypal SoA ECS (`World RM RSlab`), shared `SlabAllocator`, comptime `/refl` `TypeSchema`/`FieldSchema`, `Resource` singletons, entity/subtree transfer, self-describing world snapshots, Host `MetaWorld`, and `effect [/attr/abi "kit.ecs"]`. |
 | `/kit/asset` | Implemented (M5) | Layer 2 `AssetServer RM` resource mounting `.tesspack` bundles & embedded blobs, resolving `res://` handles with priority shadowing, and atomic hot-reload invalidation. |
-| `/kit/mod` | Scaffolded (M6) | Two-tier guest mod manifest (`mod.data.tess` / `tess.mod`) and `declare` -> `wire` -> `ready` orchestrator. |
-| `/kit/app` | Scaffolded (M6) | Concrete realtime app schedules (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`). |
+| `/kit/mod` | Implemented (M6) | Pure-Tess `ModManifest` (`mod.data.tess` / `tess.mod`), SemVer constraints, two-tier `ModOrchestrator` (Tier-1 DAG + cross-mod ABI wiring, Tier-2 `declare` -> `wire` -> `ready`), and relational `OwnedBy`/`DependsOn` unload. |
+| `/kit/app` | Implemented (M6) | Concrete realtime `App RM RSlab` with six Hook Chain schedules (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`) and unified `addNativeExtension` / `addWasmMod`. |
 | `/kit/reload` | Scaffolded (M7) | Unified guest/host hot reload and `/refl` `FieldSchema` migration. |
 | `/kit/gfx` | Scaffolded (M8) | Portable shader/resource loader contract across Vulkan and WebGPU. |
 | `/kit/window` | Scaffolded (M8) | Zero-external-dep desktop windowing (vendored GLFW 3.4) and browser canvas shim. |

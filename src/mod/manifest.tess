@@ -1,0 +1,764 @@
+;;; Pure-Tess mod manifest schema, SemVer constraint solver, and `tess.mod` Wasm custom section codec.
+;;;
+;;; Supports three interoperable manifest sources:
+;;; - Typed pure-Tess `mod.data.tess` files (`ModManifestData` with `/asset/RelStr` and `/asset/RelSlice`),
+;;;   loadable zero-copy via `/comptime/embedAsset` or `.tesspack` bundles
+;;; - Embedded `tess.mod` Wasm custom section JSON (`schema_version = 1`, emitted from `package.tess` `.mod`)
+;;; - Programmatic construction for native extensions and freestanding unit tests.
+
+;;; Locate and return the embedded `tess.mod` custom section JSON bytes inside a `.wasm` binary, or `null`.
+public readModSection = /ext/readModSection
+
+;;; Current canonical `tess.mod` JSON schema version.
+public mod_manifest_schema_version : U32 = 1
+
+private dupBytes = fun
+    R: Region
+    src: ptr $Rs slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    when src.len > 0.
+        out.appendSlice src
+    out
+
+private trimAscii = fun s: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read Rs].
+    lo = local USize 0
+    hi = local s.len
+    while lo < hi, s[lo] == U8 ' ' or s[lo] == U8 '\t' or s[lo] == U8 '\r' or s[lo] == U8 '\n'.
+        lo <- lo + 1
+    while
+        hi > lo
+        s[hi - 1] == U8 ' ' or s[hi - 1] == U8 '\t' or s[hi - 1] == U8 '\r' or s[hi - 1] == U8 '\n'
+    .
+        hi <- hi - 1
+    s[lo ..< hi]
+
+private parseU16Digits = fun s: ptr $Rs slice U8 -> U16 with [/mem/Read Rs, /ctrl/Err].
+    when s.len == 0.
+        /ctrl/fail 'InvalidSemVer "expected numeric SemVer component"
+    acc = local U32 0
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        when c < U8 '0' or c > U8 '9'.
+            /ctrl/fail 'InvalidSemVer "non-digit character in SemVer component"
+        acc <- acc * 10 + U32 (c - U8 '0')
+        when acc > 65535.
+            /ctrl/fail 'InvalidSemVer "SemVer component exceeds U16 range"
+        i <- i + 1
+    /instr/castWrap U16 acc
+
+private appendU16Dec = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U16 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when v == 0.
+            out.append (U8 '0')
+            return
+        tmp = local [U8 0] ** 8
+        n = local USize 0
+        cur = local v
+        while cur > 0.
+            tmp[n] <- U8 '0' + /instr/castWrap U8 (cur % 10)
+            cur <- cur / 10
+            n <- n + 1
+        while n > 0.
+            n <- n - 1
+            out.append tmp[n]
+
+private appendJsonEscaped = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    s: ptr $Rs slice U8
+-> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.append (U8 '"')
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        if c == U8 '"'.
+            out.appendSlice "\\\""
+        else if c == U8 '\\'.
+            out.appendSlice "\\\\"
+        else if c == U8 '\n'.
+            out.appendSlice "\\n"
+        else if c == U8 '\r'.
+            out.appendSlice "\\r"
+        else if c == U8 '\t'.
+            out.appendSlice "\\t"
+        else
+            out.append c
+        i <- i + 1
+    out.append (U8 '"')
+
+private appendJsonStrArray = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    items: ptr $Rl slice (/mem/ArrayList $Ri U8)
+-> () with [
+    /mem/Read Rl
+    /mem/Read Ri
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out.append (U8 '[')
+    i = local USize 0
+    while i < items.len.
+        when i > 0. out.append (U8 ',')
+        appendJsonEscaped out (items[i].slice ())
+        i <- i + 1
+    out.append (U8 ']')
+
+private deinitStrList = fun list: ptr $Rl (/mem/ArrayList $R (/mem/ArrayList R U8)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        i = local USize 0
+        while i < list.len ().
+            p = list.getPtr i catch unreachable
+            p.deinit ()
+            i <- i + 1
+        list.deinit ()
+
+;;; Semantic Version triple (`MAJOR.MINOR.PATCH`) matching `ExtensionMeta` version fields.
+public SemVer = newtype struct {
+    ;;; Major version number (breaking API changes).
+    .major: U16 = 0
+    ;;; Minor version number (backwards-compatible feature additions).
+    .minor: U16 = 0
+    ;;; Patch version number (backwards-compatible bug fixes).
+    .patch: U16 = 0
+} with
+    ;;; Zero sentinel version (`0.0.0`).
+    zero = Self{ .major = 0, .minor = 0, .patch = 0 }
+
+    ;;; Construct a `SemVer` directly from `(major, minor, patch)`.
+    make = fun major: U16, minor: U16, patch: U16 -> Self.
+        Self{ .major = major, .minor = minor, .patch = patch }
+
+    ;;; Parse a `"MAJOR.MINOR.PATCH"` (or `"vMAJOR.MINOR.PATCH"`) version string.
+    parse = fun raw: ptr $Rs slice U8 -> Self with [/mem/Read Rs, /ctrl/Err].
+        trimmed = trimAscii raw
+        s = if trimmed.len > 0 and (trimmed[0] == U8 'v' or trimmed[0] == U8 'V').
+            trimmed[1 ..< trimmed.len]
+        else
+            trimmed
+        when s.len == 0.
+            /ctrl/fail 'InvalidSemVer "empty SemVer string"
+
+        ;; Strip optional `-prerelease` or `+build` metadata suffix for core triple parsing.
+        core_end = local s.len
+        ci = local USize 0
+        while ci < s.len.
+            when s[ci] == U8 '-' or s[ci] == U8 '+'.
+                core_end <- ci
+                break
+            ci <- ci + 1
+        core = s[0 ..< core_end]
+
+        d1 = local (opt USize) null
+        d2 = local (opt USize) null
+        i = local USize 0
+        while i < core.len.
+            when core[i] == U8 '.'.
+                if d1 == null.
+                    d1 <- i
+                else if d2 == null.
+                    d2 <- i
+                else
+                    /ctrl/fail 'InvalidSemVer "too many dots in SemVer string"
+            i <- i + 1
+
+        p1 = d1 orelse /ctrl/fail 'InvalidSemVer "SemVer must have MAJOR.MINOR.PATCH format"
+        p2 = d2 orelse /ctrl/fail 'InvalidSemVer "SemVer must have MAJOR.MINOR.PATCH format"
+        maj = parseU16Digits core[0 ..< p1]
+        min = parseU16Digits core[p1 + 1 ..< p2]
+        pat = parseU16Digits core[p2 + 1 ..< core.len]
+        Self{ .major = maj, .minor = min, .patch = pat }
+
+    ;;; Format this `SemVer` as `"MAJOR.MINOR.PATCH"` into `out`.
+    formatInto = fun self: Self, out: ptr $Ro (/mem/ArrayList $R U8) -> ()
+        with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            appendU16Dec out self.major
+            out.append (U8 '.')
+            appendU16Dec out self.minor
+            out.append (U8 '.')
+            appendU16Dec out self.patch
+
+    instance /ops/Eq Self.
+        eq = fun a, b.
+            a.major == b.major and a.minor == b.minor and a.patch == b.patch
+
+    instance /ops/Ord Self.
+        lt = fun a, b.
+            if a.major != b.major. a.major < b.major
+            else if a.minor != b.minor. a.minor < b.minor
+            else a.patch < b.patch
+
+;;; Comparison operator used by one SemVer requirement clause.
+public VersionReqOp = enum [/attr/backing U8] {
+    ;;; Wildcard (`*`) matching any version.
+    .any = 0
+    ;;; Exact version match (`=M.m.p` or bare `M.m.p`).
+    .exact = 1
+    ;;; Caret compatibility range (`^M.m.p`).
+    .caret = 2
+    ;;; Tilde patch range (`~M.m.p`).
+    .tilde = 3
+    ;;; Greater than or equal (`>=M.m.p`).
+    .gte = 4
+    ;;; Strictly greater than (`>M.m.p`).
+    .gt = 5
+    ;;; Less than or equal (`<=M.m.p`).
+    .lte = 6
+    ;;; Strictly less than (`<M.m.p`).
+    .lt = 7
+}
+
+;;; Single SemVer comparator clause inside a `VersionReq`.
+public VersionClause = struct {
+    ;;; Comparison operator.
+    .op: VersionReqOp = .any
+    ;;; Reference semantic version.
+    .ver: SemVer = SemVer.zero
+}
+
+private clauseMatches = fun c: VersionClause, v: SemVer -> Bool.
+    match c.op.
+        .any => true
+        .exact => v == c.ver
+        .gte => v >= c.ver
+        .gt => v > c.ver
+        .lte => v <= c.ver
+        .lt => v < c.ver
+        .tilde =>
+            v >= c.ver and v.major == c.ver.major and v.minor == c.ver.minor
+        .caret => do
+            when v < c.ver. return false
+            if c.ver.major > 0.
+                v.major == c.ver.major
+            else if c.ver.minor > 0.
+                v.major == 0 and v.minor == c.ver.minor
+            else
+                v == c.ver
+
+private parseSingleClause = fun raw: ptr $Rs slice U8 -> VersionClause with [
+    /mem/Read Rs
+    /ctrl/Err
+].
+    s = trimAscii raw
+    when s.len == 0.
+        /ctrl/fail 'InvalidVersionReq "empty SemVer requirement clause"
+    when /str/eql s "*".
+        return VersionClause{ .op = .any, .ver = SemVer.zero }
+    when s.len >= 2 and s[0] == U8 '>' and s[1] == U8 '='.
+        return VersionClause{ .op = .gte, .ver = SemVer.parse s[2 ..< s.len] }
+    when s.len >= 2 and s[0] == U8 '<' and s[1] == U8 '='.
+        return VersionClause{ .op = .lte, .ver = SemVer.parse s[2 ..< s.len] }
+    when s[0] == U8 '^'.
+        return VersionClause{ .op = .caret, .ver = SemVer.parse s[1 ..< s.len] }
+    when s[0] == U8 '~'.
+        return VersionClause{ .op = .tilde, .ver = SemVer.parse s[1 ..< s.len] }
+    when s[0] == U8 '='.
+        return VersionClause{ .op = .exact, .ver = SemVer.parse s[1 ..< s.len] }
+    when s[0] == U8 '>'.
+        return VersionClause{ .op = .gt, .ver = SemVer.parse s[1 ..< s.len] }
+    when s[0] == U8 '<'.
+        return VersionClause{ .op = .lt, .ver = SemVer.parse s[1 ..< s.len] }
+    VersionClause{ .op = .exact, .ver = SemVer.parse s }
+
+;;; Compound SemVer requirement consisting of up to 4 comma-separated comparator clauses.
+public VersionReq = newtype struct {
+    ;;; Comparator clauses that must all hold simultaneously.
+    .clauses: /mem/BoundedArray VersionClause 4 = (/mem/BoundedArray VersionClause 4).empty
+} with
+    ;;; Wildcard requirement matching any `SemVer`.
+    any = Self{}
+
+    ;;; Parse a SemVer requirement string (e.g. `"*"`, `"^1.2.0"`, `"~0.4.1"`, `">=1.0.0, <2.0.0"`).
+    parse = fun raw: ptr $Rs slice U8 -> Self with [/mem/Read Rs, /ctrl/Err].
+        s = trimAscii raw
+        when s.len == 0 or /str/eql s "*".
+            return Self{}
+        out = local Self{}
+        start = local USize 0
+        i = local USize 0
+        while i <= s.len.
+            at_end = i == s.len
+            when at_end or s[i] == U8 ','.
+                part = s[start ..< i]
+                clause = parseSingleClause part
+                out.clauses.append clause catch /ctrl/fail 'InvalidVersionReq "too many SemVer requirement clauses (max 4)"
+                start <- i + 1
+            i <- i + 1
+        out
+
+    ;;; Return `true` when `ver` satisfies every comparator clause in this requirement.
+    matches = fun self: Self, ver: SemVer -> Bool.
+        loc = local self
+        sl = loc.clauses.slice ()
+        i = local USize 0
+        while i < sl.len.
+            when not clauseMatches sl[i] ver. return false
+            i <- i + 1
+        true
+
+;;; Target-neutral declarative dependency record for pure-Tess `mod.data.tess` files.
+public ModDepData = struct {
+    ;;; Unique identifier of the dependency mod.
+    .id: /asset/RelStr = ""
+    ;;; SemVer constraint string (e.g. `"^1.0.0"`, `">=0.2.0, <1.0.0"`, or `"*"`).
+    .version_req: /asset/RelStr = "*"
+    ;;; When `true`, absence of this dependency is tolerated rather than failing DAG resolution.
+    .optional: Bool = false
+}
+
+;;; Target-neutral declarative mod manifest schema for pure-Tess `mod.data.tess` files
+;;; (loadable zero-copy via `/comptime/embedAsset` or `.tesspack` bundles).
+public ModManifestData = struct {
+    ;;; Globally unique mod identifier (e.g. `"demo.combat"`).
+    .id: /asset/RelStr = ""
+    ;;; Mod semantic version string (`"MAJOR.MINOR.PATCH"`).
+    .version: /asset/RelStr = "0.1.0"
+    ;;; Relative source or artifact entry path.
+    .entry: /asset/RelStr = "src/main.tess"
+    ;;; Required and optional mod dependencies.
+    .deps: /asset/RelSlice ModDepData = []
+    ;;; ABI effect namespaces exported by this mod for Tier-1 cross-mod wiring.
+    .provides: /asset/RelSlice /asset/RelStr = []
+    ;;; Host or upstream mod capability namespaces requested by this mod.
+    .requested_caps: /asset/RelSlice /asset/RelStr = []
+    ;;; `.tesspack` asset bundle paths or virtual asset mounts declared by this mod.
+    .assets: /asset/RelSlice /asset/RelStr = []
+}
+
+;;; Owned runtime mod dependency entry inside a `ModManifest R`.
+public ModDep = fun R: Region -> Type.
+    ByteBuf = /mem/ArrayList R U8
+    newtype struct {
+        ;;; Target mod identifier.
+        .id: ByteBuf = ByteBuf.empty
+        ;;; Raw SemVer requirement text as declared in the manifest.
+        .version_req_raw: ByteBuf = ByteBuf.empty
+        ;;; Parsed SemVer requirement used during Tier-1 DAG validation.
+        .version_req: VersionReq = VersionReq.any
+        ;;; Whether this dependency is optional.
+        .optional: Bool = false
+    } with
+        ;;; Release all owned string buffers in this dependency entry.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.id.deinit ()
+            self.version_req_raw.deinit ()
+
+        ;;; Deep-copy this dependency entry into region `R`.
+        clone = fun self: ptr $Rs Self -> Self with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            id_c = local dupBytes R (self.id.slice ())
+            unwind defer id_c.deinit ()
+            req_c = local dupBytes R (self.version_req_raw.slice ())
+            unwind defer req_c.deinit ()
+            Self{
+                .id = id_c
+                .version_req_raw = req_c
+                .version_req = self.version_req
+                .optional = self.optional
+            }
+
+        ;;; Borrow the dependency mod identifier as a UTF-8 slice.
+        idSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+            self.id.slice ()
+
+        ;;; Borrow the raw SemVer requirement text as a UTF-8 slice.
+        versionReqSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+            self.version_req_raw.slice ()
+
+;;; Owned runtime mod manifest parsed from `mod.data.tess`, `tess.mod` Wasm custom section, or constructed natively.
+public ModManifest = fun R: Region -> Type.
+    ByteBuf = /mem/ArrayList R U8
+    StrList = /mem/ArrayList R ByteBuf
+    DepList = /mem/ArrayList R (ModDep R)
+
+    newtype struct {
+        ;;; Manifest schema version (currently `1`).
+        .schema_version: U32 = mod_manifest_schema_version
+        ;;; Globally unique mod identifier.
+        .id: ByteBuf = ByteBuf.empty
+        ;;; Parsed SemVer version of this mod.
+        .version: SemVer = SemVer.make 0 1 0
+        ;;; Relative entry path declared by the mod.
+        .entry: ByteBuf = ByteBuf.empty
+        ;;; Declared required and optional mod dependencies.
+        .deps: DepList = DepList.empty
+        ;;; ABI capability namespaces (`effect [/attr/abi "..."]`) exported by this mod.
+        .provides: StrList = StrList.empty
+        ;;; Host or upstream capability namespaces requested by this mod.
+        .requested_caps: StrList = StrList.empty
+        ;;; `.tesspack` asset bundle paths declared by this mod.
+        .assets: StrList = StrList.empty
+    } with
+        ;;; Construct a minimal programmatic `ModManifest` with `id` and `version`.
+        init = fun id: ptr $Ri slice U8, version: SemVer -> Self
+            with [/mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                /ctrl/assert 'InvalidModManifest (id.len > 0). "mod manifest id must be non-empty"
+                id_b = local dupBytes R id
+                unwind defer id_b.deinit ()
+                Self{
+                    .schema_version = mod_manifest_schema_version
+                    .id = id_b
+                    .version = version
+                }
+
+        ;;; Release all heap buffers owned by this manifest.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.id.deinit ()
+            self.entry.deinit ()
+            di = local USize 0
+            while di < self.deps.len ().
+                dp = self.deps.getPtr di catch unreachable
+                dp.deinit ()
+                di <- di + 1
+            self.deps.deinit ()
+            deinitStrList @self.provides
+            deinitStrList @self.requested_caps
+            deinitStrList @self.assets
+
+        ;;; Deep-copy this `ModManifest` into region `R`.
+        clone = fun self: ptr $Rs Self -> Self with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            out = local Self{
+                .schema_version = self.schema_version
+                .id = dupBytes R (self.id.slice ())
+                .version = self.version
+                .entry = dupBytes R (self.entry.slice ())
+            }
+            unwind defer out.deinit ()
+
+            di = local USize 0
+            while di < self.deps.len ().
+                dp = self.deps.getPtr di catch unreachable
+                out.deps.append (dp.clone ())
+                di <- di + 1
+
+            pi = local USize 0
+            while pi < self.provides.len ().
+                p = self.provides.getPtr pi catch unreachable
+                out.provides.append (dupBytes R (p.slice ()))
+                pi <- pi + 1
+
+            ci = local USize 0
+            while ci < self.requested_caps.len ().
+                c = self.requested_caps.getPtr ci catch unreachable
+                out.requested_caps.append (dupBytes R (c.slice ()))
+                ci <- ci + 1
+
+            ai = local USize 0
+            while ai < self.assets.len ().
+                a = self.assets.getPtr ai catch unreachable
+                out.assets.append (dupBytes R (a.slice ()))
+                ai <- ai + 1
+
+            out
+
+        ;;; Borrow this mod's identifier as a UTF-8 slice.
+        idSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+            self.id.slice ()
+
+        ;;; Borrow this mod's entry path as a UTF-8 slice.
+        entrySlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+            self.entry.slice ()
+
+        ;;; Set or replace this mod's entry path.
+        setEntry = fun self: ptr $Rs Self, entry: ptr $Re slice U8 -> ()
+            with [/mem/Read Re, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.entry.clear ()
+                when entry.len > 0. self.entry.appendSlice entry
+
+        ;;; Add a required dependency on `dep_id` matching SemVer constraint `version_req`.
+        addDep = fun
+            self: ptr $Rs Self
+            dep_id: ptr $Rd slice U8
+            version_req: ptr $Rv slice U8
+        -> () with [
+            /mem/Read Rd
+            /mem/Read Rv
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.addDepWithFlag dep_id version_req false
+
+        ;;; Add an optional dependency on `dep_id` matching SemVer constraint `version_req`.
+        addOptionalDep = fun
+            self: ptr $Rs Self
+            dep_id: ptr $Rd slice U8
+            version_req: ptr $Rv slice U8
+        -> () with [
+            /mem/Read Rd
+            /mem/Read Rv
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.addDepWithFlag dep_id version_req true
+
+        ;;; Add a dependency entry with explicit `optional` flag.
+        addDepWithFlag = fun
+            self: ptr $Rs Self
+            dep_id: ptr $Rd slice U8
+            version_req: ptr $Rv slice U8
+            optional: Bool
+        -> () with [
+            /mem/Read Rd
+            /mem/Read Rv
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            /ctrl/assert 'InvalidModManifest (dep_id.len > 0). "mod dependency id must be non-empty"
+            parsed_req = if version_req.len == 0. VersionReq.any else VersionReq.parse version_req
+            id_b = local dupBytes R dep_id
+            unwind defer id_b.deinit ()
+            req_b = local (if version_req.len == 0. dupBytes R "*" else dupBytes R version_req)
+            unwind defer req_b.deinit ()
+            self.deps.append (ModDep R){
+                .id = id_b
+                .version_req_raw = req_b
+                .version_req = parsed_req
+                .optional = optional
+            }
+
+        ;;; Declare an ABI effect namespace provided by this mod (e.g. `"mod_a.api"`).
+        addProvides = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> ()
+            with [/mem/Read Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                /ctrl/assert 'InvalidModManifest (abi_name.len > 0). "provided capability name must be non-empty"
+                self.provides.append (dupBytes R abi_name)
+
+        ;;; Declare a host or upstream capability namespace requested by this mod.
+        addRequestedCap = fun self: ptr $Rs Self, cap_name: ptr $Rc slice U8 -> ()
+            with [/mem/Read Rc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                /ctrl/assert 'InvalidModManifest (cap_name.len > 0). "requested capability name must be non-empty"
+                self.requested_caps.append (dupBytes R cap_name)
+
+        ;;; Declare a `.tesspack` asset bundle path associated with this mod.
+        addAsset = fun self: ptr $Rs Self, asset_path: ptr $Ra slice U8 -> ()
+            with [/mem/Read Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                /ctrl/assert 'InvalidModManifest (asset_path.len > 0). "asset bundle path must be non-empty"
+                self.assets.append (dupBytes R asset_path)
+
+        ;;; Return `true` when this mod declares `abi_name` in `.provides`.
+        providesCapability = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> Bool
+            with [/mem/Read Rs, /mem/Read Ra, /mem/Read R].
+                i = local USize 0
+                while i < self.provides.len ().
+                    p = self.provides.getPtr i catch unreachable
+                    when /str/eql (p.slice ()) abi_name. return true
+                    i <- i + 1
+                false
+
+        ;;; Return `true` when this mod declares `cap_name` in `.requested_caps`.
+        requestsCapability = fun self: ptr $Rs Self, cap_name: ptr $Rc slice U8 -> Bool
+            with [/mem/Read Rs, /mem/Read Rc, /mem/Read R].
+                i = local USize 0
+                while i < self.requested_caps.len ().
+                    p = self.requested_caps.getPtr i catch unreachable
+                    when /str/eql (p.slice ()) cap_name. return true
+                    i <- i + 1
+                false
+
+        ;;; Look up a declared dependency by `dep_id`, or return `null`.
+        findDep = fun self: ptr $Rs Self, dep_id: ptr $Rd slice U8 -> opt ptr R (ModDep R)
+            with [/mem/Read Rs, /mem/Read Rd, /mem/Read R].
+                i = local USize 0
+                while i < self.deps.len ().
+                    dp = self.deps.getPtr i catch unreachable
+                    when /str/eql (dp.id.slice ()) dep_id. return dp
+                    i <- i + 1
+                null
+
+        ;;; Validate structural invariants (non-empty ID, no self-dependency, no duplicate dep IDs).
+        validate = fun self: ptr $Rs Self -> () with [/mem/Read Rs, /mem/Read R, /ctrl/Err].
+            my_id = self.id.slice ()
+            /ctrl/assert 'InvalidModManifest (my_id.len > 0). "mod manifest missing non-empty id"
+            n = self.deps.len ()
+            i = local USize 0
+            while i < n.
+                di = self.deps.getPtr i catch unreachable
+                did = di.id.slice ()
+                /ctrl/assert 'InvalidModManifest (did.len > 0). "mod dependency missing non-empty id"
+                when /str/eql did my_id.
+                    /ctrl/fail 'DependencyCycle "mod cannot depend on itself"
+                j = local i + 1
+                while j < n.
+                    dj = self.deps.getPtr j catch unreachable
+                    when /str/eql did (dj.id.slice ()).
+                        /ctrl/fail 'DuplicateDependency "mod declares duplicate dependency id"
+                    j <- j + 1
+                i <- i + 1
+
+        ;;; Construct an owned `ModManifest R` from a zero-copy `ModManifestData`
+        ;;; (loaded via `/comptime/embedAsset` or a `.tesspack` bundle).
+        fromData = fun data: ptr $Rd ModManifestData -> Self
+            with [/mem/Read Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                id_sl = (@data.id).asSlice ()
+                ver_sl = (@data.version).asSlice ()
+                entry_sl = (@data.entry).asSlice ()
+                ver = if ver_sl.len == 0. SemVer.make 0 1 0 else SemVer.parse ver_sl
+
+                out = local init id_sl ver
+                unwind defer out.deinit ()
+                when entry_sl.len > 0.
+                    out.setEntry entry_sl
+
+                deps_sl = (@data.deps).asSlice ()
+                di = local USize 0
+                while di < deps_sl.len.
+                    dep_p = @deps_sl[di]
+                    out.addDepWithFlag ((@dep_p.id).asSlice ()) ((@dep_p.version_req).asSlice ()) dep_p.optional
+                    di <- di + 1
+
+                provs_sl = (@data.provides).asSlice ()
+                pi = local USize 0
+                while pi < provs_sl.len.
+                    out.addProvides ((@provs_sl[pi]).asSlice ())
+                    pi <- pi + 1
+
+                caps_sl = (@data.requested_caps).asSlice ()
+                ci = local USize 0
+                while ci < caps_sl.len.
+                    out.addRequestedCap ((@caps_sl[ci]).asSlice ())
+                    ci <- ci + 1
+
+                assets_sl = (@data.assets).asSlice ()
+                ai = local USize 0
+                while ai < assets_sl.len.
+                    out.addAsset ((@assets_sl[ai]).asSlice ())
+                    ai <- ai + 1
+
+                out.validate ()
+                out
+
+        ;;; Parse a canonical `tess.mod` JSON payload into an owned `ModManifest R`.
+        parseJson = fun json_bytes: ptr $Rj slice U8 -> Self
+            with [/mem/Read Rj, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                doc = local /json/parse R json_bytes
+                defer doc.deinit ()
+                root = doc.root ()
+
+                sv = match doc.getField root "schema_version".
+                    val n => /instr/castWrap U32 (doc.asU64 n)
+                    null => mod_manifest_schema_version
+                /ctrl/assert 'InvalidModManifest (sv == mod_manifest_schema_version).
+                    "unsupported tess.mod schema_version"
+
+                id_node = doc.getField root "id" orelse /ctrl/fail 'InvalidModManifest "tess.mod missing 'id' field"
+                id_str = doc.asStr id_node
+                ver = match doc.getField root "version".
+                    val n => SemVer.parse (doc.asStr n)
+                    null => SemVer.make 0 1 0
+
+                out = local init id_str ver
+                unwind defer out.deinit ()
+
+                when doc.getField root "entry" is val en.
+                    out.setEntry (doc.asStr en)
+
+                when doc.getField root "deps" is val deps_arr.
+                    nd = doc.arrayLen deps_arr
+                    di = local USize 0
+                    while di < nd.
+                        dobj = doc.arrayGet deps_arr di
+                        did_n = doc.getField dobj "id" orelse /ctrl/fail 'InvalidModManifest "tess.mod dep entry missing 'id'"
+                        did_s = doc.asStr did_n
+                        dopt = match doc.getField dobj "optional".
+                            val n => doc.asBool n
+                            null => false
+                        match doc.getField dobj "version_req".
+                            val n => out.addDepWithFlag did_s (doc.asStr n) dopt
+                            null => out.addDepWithFlag did_s "*" dopt
+                        di <- di + 1
+
+                when doc.getField root "provides" is val p_arr.
+                    np = doc.arrayLen p_arr
+                    pi = local USize 0
+                    while pi < np.
+                        out.addProvides (doc.asStr (doc.arrayGet p_arr pi))
+                        pi <- pi + 1
+
+                when doc.getField root "requested_caps" is val c_arr.
+                    nc = doc.arrayLen c_arr
+                    ci = local USize 0
+                    while ci < nc.
+                        out.addRequestedCap (doc.asStr (doc.arrayGet c_arr ci))
+                        ci <- ci + 1
+
+                when doc.getField root "assets" is val a_arr.
+                    na = doc.arrayLen a_arr
+                    ai = local USize 0
+                    while ai < na.
+                        out.addAsset (doc.asStr (doc.arrayGet a_arr ai))
+                        ai <- ai + 1
+
+                out.validate ()
+                out
+
+        ;;; Extract and parse the embedded `tess.mod` custom section from a `.wasm` binary, or return `null`.
+        parseFromWasm = fun wasm_bytes: ptr $Rw slice U8 -> opt Self
+            with [/mem/Read Rw, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                sec = readModSection wasm_bytes orelse return null
+                parseJson sec
+
+        ;;; Serialize this manifest into canonical `tess.mod` UTF-8 JSON bytes inside `out`.
+        toJson = fun self: ptr $Rs Self, out: ptr $Ro (/mem/ArrayList $Ra U8) -> ()
+            with [
+                /mem/Read Rs
+                /mem/Read R
+                /mem/ReadWrite Ro
+                /mem/ReadWrite Ra
+                /mem/Alloc Ra
+                /ctrl/Err
+            ].
+                ver_buf = local (/mem/ArrayList Ra U8).empty
+                defer ver_buf.deinit ()
+                self.version.formatInto @ver_buf
+
+                out.appendSlice "{\"schema_version\":1,\"id\":"
+                appendJsonEscaped out (self.id.slice ())
+                out.appendSlice ",\"version\":"
+                appendJsonEscaped out (ver_buf.slice ())
+                out.appendSlice ",\"entry\":"
+                appendJsonEscaped out (self.entry.slice ())
+                out.appendSlice ",\"deps\":["
+                di = local USize 0
+                while di < self.deps.len ().
+                    when di > 0. out.append (U8 ',')
+                    dp = self.deps.getPtr di catch unreachable
+                    out.appendSlice "{\"id\":"
+                    appendJsonEscaped out (dp.id.slice ())
+                    out.appendSlice ",\"version_req\":"
+                    appendJsonEscaped out (dp.version_req_raw.slice ())
+                    out.appendSlice ",\"optional\":"
+                    out.appendSlice (if dp.optional. "true" else "false")
+                    out.append (U8 '}')
+                    di <- di + 1
+                out.appendSlice "],\"provides\":"
+                appendJsonStrArray out (self.provides.slice ())
+                out.appendSlice ",\"requested_caps\":"
+                appendJsonStrArray out (self.requested_caps.slice ())
+                out.appendSlice ",\"assets\":"
+                appendJsonStrArray out (self.assets.slice ())
+                out.append (U8 '}')

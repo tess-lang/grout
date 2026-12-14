@@ -1,7 +1,24 @@
-;;; Layer 2 concrete realtime application lifecycle (`/kit/app`).
-;;;
-;;; Placeholder facade reserved for Milestone 6 (`startup`, `fixed_update`, `frame_update`,
-;;; `render`, `reload`, and `shutdown` schedules on Layer 1 Hook Chains).
+;;; Public `/kit/app` facade exporting concrete realtime application schedules
+;;; (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`) and `App RM RSlab`.
 
 ;;; Version tag of the `/kit/app` module contract.
-public module_version : U32 = 0
+public module_version : U32 = 1
+
+public schedule_startup = ~/app/app/schedule_startup
+public schedule_fixed_update = ~/app/app/schedule_fixed_update
+public schedule_frame_update = ~/app/app/schedule_frame_update
+public schedule_render = ~/app/app/schedule_render
+public schedule_reload = ~/app/app/schedule_reload
+public schedule_shutdown = ~/app/app/schedule_shutdown
+public ScheduleKind = ~/app/app/ScheduleKind
+public scheduleName = ~/app/app/scheduleName
+public StartupCtx = ~/app/app/StartupCtx
+public FixedStepCtx = ~/app/app/FixedStepCtx
+public FrameCtx = ~/app/app/FrameCtx
+public RenderCtx = ~/app/app/RenderCtx
+public ReloadCtx = ~/app/app/ReloadCtx
+public ShutdownCtx = ~/app/app/ShutdownCtx
+public AppSchedules = ~/app/app/AppSchedules
+public AppState = ~/app/app/AppState
+public App = ~/app/app/App
+public HostApp = ~/app/app/HostApp

@@ -1,0 +1,627 @@
+;;; Concrete realtime application lifecycle (`App RM RSlab`) built on Layer 1 Hook Chains,
+;;; `MetaWorld RM`, `AssetServer RM`, Multi-World `World RM RSlab`, and `ModOrchestrator RM`.
+;;;
+;;; Provides the six canonical realtime schedules (`startup`, `fixed_update`, `frame_update`,
+;;; `render`, `reload`, `shutdown`) and unified extension registration (`addNativeExtension`
+;;; and `addWasmMod`) across native desktop and `wasm32` hosts.
+
+ecs = ~/ecs
+asset = ~/asset
+mod = ~/mod
+
+;;; Canonical hook point name for the application startup schedule.
+public schedule_startup : ptr 'Constant slice U8 = "app.startup"
+
+;;; Canonical hook point name for the fixed-timestep simulation schedule.
+public schedule_fixed_update : ptr 'Constant slice U8 = "app.fixed_update"
+
+;;; Canonical hook point name for the variable-timestep frame update schedule.
+public schedule_frame_update : ptr 'Constant slice U8 = "app.frame_update"
+
+;;; Canonical hook point name for the render submission schedule.
+public schedule_render : ptr 'Constant slice U8 = "app.render"
+
+;;; Canonical hook point name for the live hot-reload notification schedule.
+public schedule_reload : ptr 'Constant slice U8 = "app.reload"
+
+;;; Canonical hook point name for the graceful shutdown schedule.
+public schedule_shutdown : ptr 'Constant slice U8 = "app.shutdown"
+
+;;; Enumeration of the six concrete Layer 2 realtime application schedules.
+public ScheduleKind = enum [/attr/backing U8] {
+    ;;; One-shot startup schedule executed immediately after mod bootstrap.
+    .startup = 0
+    ;;; Deterministic fixed-timestep simulation tick schedule.
+    .fixed_update = 1
+    ;;; Per-frame variable-timestep update schedule.
+    .frame_update = 2
+    ;;; Per-frame render extraction and submission schedule.
+    .render = 3
+    ;;; Hot-reload lifecycle notification schedule.
+    .reload = 4
+    ;;; Graceful application shutdown schedule.
+    .shutdown = 5
+}
+
+;;; Return the canonical Hook Chain point name for a `ScheduleKind`.
+public scheduleName = fun kind: ScheduleKind -> ptr 'Constant slice U8.
+    match kind.
+        .startup => schedule_startup
+        .fixed_update => schedule_fixed_update
+        .frame_update => schedule_frame_update
+        .render => schedule_render
+        .reload => schedule_reload
+        .shutdown => schedule_shutdown
+
+;;; Portable payload passed to `"app.startup"` schedule hooks.
+public StartupCtx = struct {
+    ;;; Primary simulation world identifier (`WorldId.sim_first` by default).
+    .sim_world_id: ecs/WorldId = ecs/WorldId.sim_first
+    ;;; Number of active mods bootstrapped before startup.
+    .mod_count: U32 = 0
+}
+
+;;; Portable payload passed to `"app.fixed_update"` schedule hooks.
+public FixedStepCtx = struct {
+    ;;; Zero-based monotonic fixed tick counter.
+    .tick: U64 = 0
+    ;;; Fixed timestep duration in seconds.
+    .fixed_dt: F32 = 1.0 / 60.0
+    ;;; Total accumulated simulation time in seconds.
+    .elapsed_s: F64 = 0.0
+}
+
+;;; Portable payload passed to `"app.frame_update"` schedule hooks.
+public FrameCtx = struct {
+    ;;; Zero-based monotonic rendered frame counter.
+    .frame: U64 = 0
+    ;;; Frame delta time in seconds.
+    .dt: F32 = 0.0
+    ;;; Fixed-timestep interpolation factor in `[0.0, 1.0)`.
+    .alpha: F32 = 0.0
+    ;;; Total accumulated wall/simulation time in seconds.
+    .elapsed_s: F64 = 0.0
+}
+
+;;; Portable payload passed to `"app.render"` schedule hooks.
+public RenderCtx = struct {
+    ;;; Current frame index matching `FrameCtx.frame`.
+    .frame: U64 = 0
+    ;;; Interpolation factor in `[0.0, 1.0)` for smoothed rendering.
+    .alpha: F32 = 0.0
+    ;;; Viewport width in pixels (`0` in headless mode).
+    .width: U32 = 0
+    ;;; Viewport height in pixels (`0` in headless mode).
+    .height: U32 = 0
+}
+
+;;; Portable payload passed to `"app.reload"` schedule hooks.
+public ReloadCtx = struct {
+    ;;; Owner extension ID that was reloaded (`0` for host-wide asset reload).
+    .owner_id: U32 = 0
+    ;;; New reload generation counter of the reloaded extension or mount.
+    .generation: U64 = 0
+    ;;; Current `AssetServer` reload epoch counter.
+    .reload_epoch: U64 = 0
+}
+
+;;; Portable payload passed to `"app.shutdown"` schedule hooks.
+public ShutdownCtx = struct {
+    ;;; Total frames executed prior to shutdown.
+    .frame: U64 = 0
+    ;;; Requested application exit status code (`0` = normal exit).
+    .exit_code: I32 = 0
+}
+
+;;; Pre-defined typed Layer 1 `HookPoint` handles for all six concrete app schedules.
+public AppSchedules = struct {
+    ;;; `"app.startup"` (`StartupCtx -> ()`) hook point.
+    .startup: /ext/HookPoint StartupCtx ()
+    ;;; `"app.fixed_update"` (`FixedStepCtx -> ()`) hook point.
+    .fixed_update: /ext/HookPoint FixedStepCtx ()
+    ;;; `"app.frame_update"` (`FrameCtx -> ()`) hook point.
+    .frame_update: /ext/HookPoint FrameCtx ()
+    ;;; `"app.render"` (`RenderCtx -> ()`) hook point.
+    .render: /ext/HookPoint RenderCtx ()
+    ;;; `"app.reload"` (`ReloadCtx -> ()`) hook point.
+    .reload: /ext/HookPoint ReloadCtx ()
+    ;;; `"app.shutdown"` (`ShutdownCtx -> ()`) hook point.
+    .shutdown: /ext/HookPoint ShutdownCtx ()
+}
+
+private SimWorldSlot = fun RM: Region, RSlab: Region -> Type.
+    struct {
+        .id: ecs/WorldId = ecs/WorldId.sim_first
+        .meta_entity: ecs/EntityId = ecs/EntityId.null_entity
+        .world: ecs/World RM RSlab
+        .active: Bool = true
+    }
+
+private noopStartupBase = fun _ctx: StartupCtx -> () with [/ctrl/Err]. ()
+private noopFixedBase = fun _ctx: FixedStepCtx -> () with [/ctrl/Err]. ()
+private noopFrameBase = fun _ctx: FrameCtx -> () with [/ctrl/Err]. ()
+private noopRenderBase = fun _ctx: RenderCtx -> () with [/ctrl/Err]. ()
+private noopReloadBase = fun _ctx: ReloadCtx -> () with [/ctrl/Err]. ()
+private noopShutdownBase = fun _ctx: ShutdownCtx -> () with [/ctrl/Err]. ()
+
+;;; Heap-boxed internal state for `App RM RSlab` ensuring stable `ptr RM` references for `HostRefs`.
+public AppState = fun RM: Region, RSlab: Region -> Type.
+    SimList = /mem/ArrayList RM (SimWorldSlot RM RSlab)
+    struct {
+        ;;; Host/App Meta-World storing extensions, windows, sim worlds, hooks, and packs.
+        .meta: ecs/MetaWorld RM
+        ;;; Shared Layer 1 Hook Registry backing all schedules and cross-mod hook chains.
+        .hooks: /ext/HookRegistry RM
+        ;;; Layer 2 AssetServer mounting `.tesspack` bundles and blobs.
+        .assets: asset/AssetServer RM
+        ;;; Two-tier mod orchestrator managing DAG wiring, `declare`/`wire`/`ready`, and unload.
+        .orchestrator: mod/ModOrchestrator RM
+        ;;; Typed handles for the six concrete app schedule hook points.
+        .schedules: AppSchedules
+        ;;; Managed Simulation Worlds tracked by this application.
+        .sim_worlds: SimList = SimList.empty
+        ;;; Next simulation `WorldId` counter.
+        .next_world_id: U32 = 1
+        ;;; Target fixed update frequency in Hz (`60` by default).
+        .fixed_hz: U32 = 60
+        ;;; Fixed timestep duration (`1.0 / fixed_hz`, or `0.0` when `fixed_hz == 0`).
+        .fixed_dt: F32 = 1.0 / 60.0
+        ;;; Maximum fixed steps executed in a single `stepFrame` to prevent spiral-of-death.
+        .max_fixed_steps: U32 = 8
+        ;;; Remaining unconsumed fixed-timestep accumulator in seconds.
+        .accumulator: F32 = 0.0
+        ;;; Monotonic fixed-update tick counter.
+        .tick: U64 = 0
+        ;;; Monotonic frame counter.
+        .frame: U64 = 0
+        ;;; Accumulated elapsed time in seconds.
+        .elapsed_s: F64 = 0.0
+        ;;; Current viewport width in pixels (`0` headless).
+        .viewport_width: U32 = 0
+        ;;; Current viewport height in pixels (`0` headless).
+        .viewport_height: U32 = 0
+        ;;; True after `startup` succeeds.
+        .started: Bool = false
+        ;;; True after `shutdown` has run.
+        .shut_down: Bool = false
+    }
+
+;;; Concrete realtime application container uniting `MetaWorld`, `HookRegistry`, `AssetServer`,
+;;; `ModOrchestrator`, Simulation Worlds, and the six canonical Hook Chain schedules.
+public App = fun RM: Region, RSlab: Region -> Type.
+    State = AppState RM RSlab
+
+    newtype struct {
+        ;;; Heap-allocated application state in region `RM`.
+        .state: opt ptr RM State = null
+    } with
+        ;;; Initialize a new `App` with fixed simulation frequency `fixed_hz` (`0` disables fixed stepping).
+        init = fun fixed_hz: U32 -> Self with [
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            mw = local (ecs/MetaWorld RM).init ()
+            unwind defer (mw.deinit () catch ())
+
+            hooks = local (/ext/HookRegistry RM).init ()
+            unwind defer hooks.deinit ()
+
+            s_start = (/ext/HookPoint StartupCtx ()).define @hooks schedule_startup
+            s_fixed = (/ext/HookPoint FixedStepCtx ()).define @hooks schedule_fixed_update
+            s_frame = (/ext/HookPoint FrameCtx ()).define @hooks schedule_frame_update
+            s_render = (/ext/HookPoint RenderCtx ()).define @hooks schedule_render
+            s_reload = (/ext/HookPoint ReloadCtx ()).define @hooks schedule_reload
+            s_shut = (/ext/HookPoint ShutdownCtx ()).define @hooks schedule_shutdown
+
+            assets = local (asset/AssetServer RM).init ()
+            unwind defer assets.deinit ()
+
+            orch = local (mod/ModOrchestrator RM).init ()
+            unwind defer orch.deinit ()
+
+            st = /mem/create RM State
+            fdt : F32 = if fixed_hz == 0. 0.0 else 1.0 / (/refl/convert F32 fixed_hz)
+            st.* <- State{
+                .meta = mw
+                .hooks = hooks
+                .assets = assets
+                .orchestrator = orch
+                .schedules = AppSchedules{
+                    .startup = s_start
+                    .fixed_update = s_fixed
+                    .frame_update = s_frame
+                    .render = s_render
+                    .reload = s_reload
+                    .shutdown = s_shut
+                }
+                .fixed_hz = fixed_hz
+                .fixed_dt = fdt
+            }
+            Self{ .state = st }
+
+        ;;; Release all simulation worlds, orchestrator state, hooks, assets, and Meta-World storage.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            when self.state is val st.
+                i = local USize 0
+                while i < st.sim_worlds.len ().
+                    sp = st.sim_worlds.getPtr i catch unreachable
+                    when sp.active.
+                        sp.world.deinit ()
+                        sp.active <- false
+                    i <- i + 1
+                st.sim_worlds.deinit ()
+                st.orchestrator.deinit ()
+                st.assets.deinit ()
+                st.hooks.deinit ()
+                st.meta.deinit ()
+                /mem/destroy st
+                self.state <- null
+
+        private statePtr = fun self: ptr $Rs Self -> ptr RM State with [/mem/Read Rs, /ctrl/Err].
+            self.state orelse /ctrl/fail 'InvalidState "App has been deinited"
+
+        ;;; Build a `mod/HostRefs RM` view pointing to this app's `MetaWorld`, `HookRegistry`, and `AssetServer`.
+        hostRefs = fun self: ptr $Rs Self -> mod/HostRefs RM with [/mem/Read Rs, /ctrl/Err].
+            st = self.statePtr ()
+            (mod/HostRefs RM){
+                .meta = @st.meta
+                .hooks = @st.hooks
+                .assets = @st.assets
+            }
+
+        ;;; Borrow this app's Host `MetaWorld`.
+        metaPtr = fun self: ptr $Rs Self -> ptr RM (ecs/MetaWorld RM) with [
+            /mem/Read Rs
+            /ctrl/Err
+        ].
+            st = self.statePtr ()
+            @st.meta
+
+        ;;; Borrow this app's shared Layer 1 `HookRegistry`.
+        hooksPtr = fun self: ptr $Rs Self -> ptr RM (/ext/HookRegistry RM) with [
+            /mem/Read Rs
+            /ctrl/Err
+        ].
+            st = self.statePtr ()
+            @st.hooks
+
+        ;;; Borrow this app's Layer 2 `AssetServer`.
+        assetsPtr = fun self: ptr $Rs Self -> ptr RM (asset/AssetServer RM) with [
+            /mem/Read Rs
+            /ctrl/Err
+        ].
+            st = self.statePtr ()
+            @st.assets
+
+        ;;; Borrow this app's `ModOrchestrator`.
+        orchestratorPtr = fun self: ptr $Rs Self -> ptr RM (mod/ModOrchestrator RM) with [
+            /mem/Read Rs
+            /ctrl/Err
+        ].
+            st = self.statePtr ()
+            @st.orchestrator
+
+        ;;; Return this app's typed `AppSchedules` handles.
+        schedules = fun self: ptr $Rs Self -> AppSchedules with [
+            /mem/Read Rs
+            /mem/Read RM
+            /ctrl/Err
+        ].
+            (self.statePtr ()).schedules
+
+        ;;; Update the logical viewport dimensions passed to `"app.render"` hooks.
+        setViewport = fun self: ptr $Rs Self, width: U32, height: U32 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite RM, /ctrl/Err].
+                st = self.statePtr ()
+                st.viewport_width <- width
+                st.viewport_height <- height
+
+        ;;; Configure the maximum number of fixed steps executed per `stepFrame`.
+        setMaxFixedSteps = fun self: ptr $Rs Self, max_steps: U32 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite RM, /ctrl/Err].
+                st = self.statePtr ()
+                st.max_fixed_steps <- max_steps
+
+        ;;; Return the current fixed-update tick count.
+        tickCount = fun self: ptr $Rs Self -> U64 with [/mem/Read Rs, /mem/Read RM, /ctrl/Err].
+            (self.statePtr ()).tick
+
+        ;;; Return the current rendered frame count.
+        frameCount = fun self: ptr $Rs Self -> U64 with [/mem/Read Rs, /mem/Read RM, /ctrl/Err].
+            (self.statePtr ()).frame
+
+        ;;; Create and register a new Simulation World in this app and its Host `MetaWorld`.
+        createSimWorld = fun
+            self: ptr $Rs Self
+            name: ptr $Rn slice U8
+            owner: opt ecs/EntityId
+        -> ecs/WorldId with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            st = self.statePtr ()
+            wid = ecs/WorldId st.next_world_id
+            st.next_world_id <- st.next_world_id + 1
+            w = local (ecs/World RM RSlab).initWithId wid
+            unwind defer (w.deinit () catch ())
+            meta_e = st.meta.spawnSimWorld
+                ecs/SimWorldHandle{
+                    .world_id = wid
+                    .name = ecs/ShortName.fromSlice name
+                    .active = true
+                    .fixed_hz = st.fixed_hz
+                }
+                owner
+            st.sim_worlds.append (SimWorldSlot RM RSlab){
+                .id = wid
+                .meta_entity = meta_e
+                .world = w
+                .active = true
+            }
+            wid
+
+        ;;; Look up a managed Simulation World pointer by `world_id`, or `null`.
+        simWorldPtr = fun self: ptr $Rs Self, world_id: ecs/WorldId -> opt ptr RM (ecs/World RM RSlab)
+            with [/mem/Read Rs, /mem/Read RM, /ctrl/Err].
+                st = self.statePtr ()
+                i = local USize 0
+                while i < st.sim_worlds.len ().
+                    sp = st.sim_worlds.getPtr i catch unreachable
+                    when sp.active, sp.id == world_id. return @sp.world
+                    i <- i + 1
+                null
+
+        ;;; Register a trusted native or built-in extension with the application orchestrator.
+        addNativeExtension = fun self: ptr $Rs Self, desc: mod/NativeExtensionDesc RM -> mod/ModHandle
+            with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                st = self.statePtr ()
+                st.orchestrator.registerNative desc
+
+        ;;; Register a sandboxed Wasm32 guest mod with the application orchestrator.
+        addWasmMod = fun self: ptr $Rs Self, desc: mod/WasmModDesc RM -> mod/ModHandle
+            with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                st = self.statePtr ()
+                st.orchestrator.registerWasm desc
+
+        ;;; Register a guest hook export on one of the six concrete app schedules.
+        addScheduleGuest = fun
+            self: ptr $Rs Self
+            kind: ScheduleKind
+            owner_id: U32
+            phase: /ext/HookPhase
+            dep_rank: I32
+            priority: I32
+            guest_id: U32
+            export_name: ptr $Re slice U8
+        -> /ext/HookHandle with [
+            /mem/Read Rs
+            /mem/Read Re
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            st = self.statePtr ()
+            pid = st.hooks.findPoint (scheduleName kind) orelse /ctrl/fail 'HookPointNotFound "schedule hook point missing"
+            st.hooks.registerGuest pid owner_id phase dep_rank priority guest_id export_name
+
+        ;;; Bootstrap all registered mods (`DAG` -> `declare` -> `wire` -> `ready`) and execute `"app.startup"`
+        ;;; using an ambient `ModWasmBackend RM` and `/ext/GuestHookDispatch RM`.
+        startupWithBackend = fun self: ptr $Rs Self -> mod/OrchestratorReport RM
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                mod/ModWasmBackend RM
+                /ext/GuestHookDispatch RM
+                /ctrl/Err
+            ].
+                st = self.statePtr ()
+                host = self.hostRefs ()
+                rep = local st.orchestrator.bootstrap host
+                unwind defer rep.deinit ()
+                unless rep.isOk ().
+                    return rep
+
+                primary_wid = if st.sim_worlds.len () > 0.
+                    (st.sim_worlds.getPtr 0 catch unreachable).id
+                else
+                    ecs/WorldId.sim_first
+                st.started <- true
+                st.schedules.startup.invokeWithDispatch @st.hooks noopStartupBase StartupCtx{
+                    .sim_world_id = primary_wid
+                    .mod_count = /instr/castWrap U32 (st.orchestrator.activeModCount ())
+                }
+                rep
+
+        ;;; Bootstrap all native extensions and execute `"app.startup"` without a Wasm backend.
+        startup = fun self: ptr $Rs Self -> mod/OrchestratorReport RM
+            with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                mod/runNativeOnly RM. fun ().
+                    do
+                        self.startupWithBackend ()
+                    where
+                        (/ext/GuestHookDispatch RM).callGuest _ _ _ _ _ _ _ =>
+                            /ctrl/fail 'NoGuestDispatcher "guest hook encountered without an active GuestHookDispatch handler"
+
+        ;;; Execute a single `"app.fixed_update"` tick with an ambient `/ext/GuestHookDispatch RM`.
+        runFixedUpdateWithDispatch = fun self: ptr $Rs Self -> ()
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                /ext/GuestHookDispatch RM
+                /ctrl/Err
+            ].
+                st = self.statePtr ()
+                ctx = FixedStepCtx{
+                    .tick = st.tick
+                    .fixed_dt = st.fixed_dt
+                    .elapsed_s = st.elapsed_s
+                }
+                st.schedules.fixed_update.invokeWithDispatch @st.hooks noopFixedBase ctx
+                st.tick <- st.tick + 1
+
+        ;;; Execute a single `"app.frame_update"` pass with an ambient `/ext/GuestHookDispatch RM`.
+        runFrameUpdateWithDispatch = fun self: ptr $Rs Self, dt: F32, alpha: F32 -> ()
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                /ext/GuestHookDispatch RM
+                /ctrl/Err
+            ].
+                st = self.statePtr ()
+                ctx = FrameCtx{
+                    .frame = st.frame
+                    .dt = dt
+                    .alpha = alpha
+                    .elapsed_s = st.elapsed_s
+                }
+                st.schedules.frame_update.invokeWithDispatch @st.hooks noopFrameBase ctx
+
+        ;;; Execute a single `"app.render"` pass with an ambient `/ext/GuestHookDispatch RM`.
+        runRenderWithDispatch = fun self: ptr $Rs Self, alpha: F32 -> ()
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                /ext/GuestHookDispatch RM
+                /ctrl/Err
+            ].
+                st = self.statePtr ()
+                ctx = RenderCtx{
+                    .frame = st.frame
+                    .alpha = alpha
+                    .width = st.viewport_width
+                    .height = st.viewport_height
+                }
+                st.schedules.render.invokeWithDispatch @st.hooks noopRenderBase ctx
+
+        ;;; Advance one realtime frame by `dt` seconds (`0..=max_fixed_steps` fixed updates -> `frame_update` -> `render`),
+        ;;; returning the number of fixed updates executed this frame.
+        stepFrameWithDispatch = fun self: ptr $Rs Self, dt: F32 -> U32
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                /ext/GuestHookDispatch RM
+                /ctrl/Err
+            ].
+                st = self.statePtr ()
+                safe_dt : F32 = if dt < 0.0. 0.0 else dt
+                st.elapsed_s <- st.elapsed_s + F64 safe_dt
+
+                fixed_ran = local U32 0
+                when st.fixed_dt > 0.0.
+                    st.accumulator <- st.accumulator + safe_dt
+                    while st.accumulator >= st.fixed_dt and fixed_ran < st.max_fixed_steps.
+                        self.runFixedUpdateWithDispatch ()
+                        st.accumulator <- st.accumulator - st.fixed_dt
+                        fixed_ran <- fixed_ran + 1
+                    ;; Clamp residual accumulator if frame hit `max_fixed_steps` to prevent runaway catch-up.
+                    when st.accumulator >= st.fixed_dt.
+                        st.accumulator <- 0.0
+
+                alpha : F32 = if st.fixed_dt > 0.0. st.accumulator / st.fixed_dt else 0.0
+                self.runFrameUpdateWithDispatch safe_dt alpha
+                self.runRenderWithDispatch alpha
+                st.frame <- st.frame + 1
+                fixed_ran
+
+        ;;; Advance one realtime frame for native-only hooks (`fixed_update` -> `frame_update` -> `render`).
+        stepFrame = fun self: ptr $Rs Self, dt: F32 -> U32
+            with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                do
+                    self.stepFrameWithDispatch dt
+                where
+                    (/ext/GuestHookDispatch RM).callGuest _ _ _ _ _ _ _ =>
+                        /ctrl/fail 'NoGuestDispatcher "guest hook encountered without an active GuestHookDispatch handler"
+
+        ;;; Fire the `"app.reload"` Hook Chain with an ambient `/ext/GuestHookDispatch RM`.
+        triggerReloadWithDispatch = fun self: ptr $Rs Self, owner_id: U32, generation: U64 -> ()
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                /ext/GuestHookDispatch RM
+                /ctrl/Err
+            ].
+                st = self.statePtr ()
+                ctx = ReloadCtx{
+                    .owner_id = owner_id
+                    .generation = generation
+                    .reload_epoch = st.assets.reloadEpoch ()
+                }
+                st.schedules.reload.invokeWithDispatch @st.hooks noopReloadBase ctx
+
+        ;;; Fire the `"app.reload"` Hook Chain for native-only hooks.
+        triggerReload = fun self: ptr $Rs Self, owner_id: U32, generation: U64 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                do
+                    self.triggerReloadWithDispatch owner_id generation
+                where
+                    (/ext/GuestHookDispatch RM).callGuest _ _ _ _ _ _ _ =>
+                        /ctrl/fail 'NoGuestDispatcher "guest hook encountered without an active GuestHookDispatch handler"
+
+        ;;; Cleanly unload mod `mod_id` through the orchestrator using Meta-World `DependsOn`/`OwnedBy` queries.
+        unloadModWithBackend = fun self: ptr $Rs Self, mod_id: ptr $Ri slice U8, cascade: Bool -> USize
+            with [
+                /mem/Read Rs
+                /mem/Read Ri
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                mod/ModWasmBackend RM
+                /ctrl/Err
+            ].
+                st = self.statePtr ()
+                st.orchestrator.unloadMod (self.hostRefs ()) mod_id cascade
+
+        ;;; Cleanly unload a native mod without an active Wasm backend.
+        unloadMod = fun self: ptr $Rs Self, mod_id: ptr $Ri slice U8, cascade: Bool -> USize
+            with [/mem/Read Rs, /mem/Read Ri, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                mod/runNativeOnly RM. fun ().
+                    self.unloadModWithBackend mod_id cascade
+
+        ;;; Fire `"app.shutdown"` and unload all remaining active mods in reverse topological order.
+        shutdownWithBackend = fun self: ptr $Rs Self, exit_code: I32 -> USize
+            with [
+                /mem/Read Rs
+                /mem/ReadWrite RM
+                /mem/Alloc RM
+                mod/ModWasmBackend RM
+                /ext/GuestHookDispatch RM
+                /ctrl/Err
+            ].
+                st = self.statePtr ()
+                when st.shut_down. return 0
+                st.schedules.shutdown.invokeWithDispatch @st.hooks noopShutdownBase ShutdownCtx{
+                    .frame = st.frame
+                    .exit_code = exit_code
+                }
+                unloaded = st.orchestrator.unloadAll (self.hostRefs ())
+                st.shut_down <- true
+                unloaded
+
+        ;;; Fire `"app.shutdown"` and unload all remaining native extensions.
+        shutdown = fun self: ptr $Rs Self, exit_code: I32 -> USize
+            with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                mod/runNativeOnly RM. fun ().
+                    do
+                        self.shutdownWithBackend exit_code
+                    where
+                        (/ext/GuestHookDispatch RM).callGuest _ _ _ _ _ _ _ =>
+                            /ctrl/fail 'NoGuestDispatcher "guest hook encountered without an active GuestHookDispatch handler"
+
+;;; Canonical desktop host application alias living in `'C` with Simulation Worlds in `'Ecs`.
+public HostApp = App 'C 'Ecs

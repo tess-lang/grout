@@ -1,0 +1,150 @@
+;;; Freestanding unit tests for `/kit/mod` manifest schema (`ModManifestData`, `ModManifest`,
+;;; `SemVer`, `VersionReq`, `/comptime/embedAsset` on `mod.data.tess`, and `tess.mod` Wasm custom section).
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+mod = ~/mod
+
+private embedded_manifest : ptr 'Constant mod/ModManifestData = /comptime/embedAsset "fixtures/sample_mod.data.tess"
+
+private test_heap = shared (array 131072 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 131072]
+    fl.run body
+
+private appendUleb32 = fun buf: ptr $Rb (/mem/ArrayList $R U8), v_in: U32 -> ()
+    with [/mem/ReadWrite Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        loop do
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            if v != 0.
+                buf.append (b bor 0x80)
+            else
+                buf.append b
+        until v == 0
+
+private buildSyntheticWasmWithSection = fun
+    R: Region
+    sec_name: ptr $Rn slice U8
+    payload: ptr $Rp slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rn, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    magic = local (array 8 U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    out.appendSlice magic[0 ..< 8]
+
+    body = local (/mem/ArrayList R U8).empty
+    defer body.deinit ()
+    appendUleb32 @body (/instr/castWrap U32 sec_name.len)
+    body.appendSlice sec_name
+    body.appendSlice payload
+
+    out.append 0
+    appendUleb32 @out (/instr/castWrap U32 (body.len ()))
+    out.appendSlice (body.slice ())
+    out
+
+test semver_and_version_req_matching = fun () -> () with [/ctrl/Err].
+    v100 = mod/SemVer.parse "1.0.0"
+    v123 = mod/SemVer.parse "v1.2.3-beta.1"
+    v200 = mod/SemVer.parse "2.0.0"
+    v021 = mod/SemVer.parse "0.2.1"
+    v030 = mod/SemVer.parse "0.3.0"
+
+    /testing/expect. v100 == mod/SemVer.make 1 0 0
+    /testing/expect. v123 == mod/SemVer.make 1 2 3
+    /testing/expect. v100 < v123 and v123 < v200
+
+    req_caret = mod/VersionReq.parse "^1.2.0"
+    /testing/expect. not req_caret.matches v100
+    /testing/expect. req_caret.matches v123
+    /testing/expect. not req_caret.matches v200
+
+    req_caret_zero = mod/VersionReq.parse "^0.2.0"
+    /testing/expect. req_caret_zero.matches v021
+    /testing/expect. not req_caret_zero.matches v030
+
+    req_tilde = mod/VersionReq.parse "~1.2.0"
+    /testing/expect. req_tilde.matches v123
+    /testing/expect. not req_tilde.matches (mod/SemVer.make 1 3 0)
+
+    req_range = mod/VersionReq.parse ">=1.0.0, <2.0.0"
+    /testing/expect. req_range.matches v100
+    /testing/expect. req_range.matches v123
+    /testing/expect. not req_range.matches v200
+
+    req_exact = mod/VersionReq.parse "1.2.3"
+    /testing/expect. req_exact.matches v123
+    /testing/expect. not req_exact.matches v100
+
+    req_any = mod/VersionReq.parse "*"
+    /testing/expect. req_any.matches v021 and req_any.matches v200
+
+    bad_ver = local false
+    do
+        _ = mod/SemVer.parse "1.2"
+        ()
+    where
+        /ctrl/Err => fun _e. bad_ver <- true
+    /testing/expect bad_ver
+
+test embedded_mod_data_and_wasm_section_roundtrip = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Load zero-copy `mod.data.tess` embedded via `/comptime/embedAsset`.
+        m = local (mod/ModManifest 'Shared).fromData embedded_manifest
+        defer m.deinit ()
+
+        /testing/expectEqualStrings "demo.combat" (m.idSlice ())
+        /testing/expect. m.version == mod/SemVer.make 1 2 3
+        /testing/expectEqualStrings "src/combat.tess" (m.entrySlice ())
+        /testing/expectEqual (USize 2) (m.deps.len ())
+        /testing/expect. m.providesCapability "demo.combat.api"
+        /testing/expect. m.requestsCapability "kit.ecs"
+        /testing/expect. m.requestsCapability "kit.mod"
+        /testing/expectEqual (USize 1) (m.assets.len ())
+
+        if m.findDep "demo.core" is val d0.
+            /testing/expect. not d0.optional
+            /testing/expect. d0.version_req.matches (mod/SemVer.make 1 5 0)
+            /testing/expect. not d0.version_req.matches (mod/SemVer.make 2 0 0)
+        else
+            /ctrl/fail 'TestFailed "expected demo.core dependency"
+
+        if m.findDep "demo.audio" is val d1.
+            /testing/expect d1.optional
+            /testing/expect. d1.version_req.matches (mod/SemVer.make 0 6 0)
+            /testing/expect. not d1.version_req.matches (mod/SemVer.make 1 0 0)
+        else
+            /ctrl/fail 'TestFailed "expected demo.audio optional dependency"
+
+        ;; Serialize to canonical `tess.mod` JSON, wrap in synthetic `.wasm`, and parse back.
+        json_buf = local (/mem/ArrayList 'Shared U8).empty
+        defer json_buf.deinit ()
+        m.toJson @json_buf
+
+        wasm = local buildSyntheticWasmWithSection 'Shared "tess.mod" (json_buf.slice ())
+        defer wasm.deinit ()
+
+        /testing/expect. mod/readModSection (wasm.slice ()) != null
+        m2 = local (mod/ModManifest 'Shared).parseFromWasm (wasm.slice ()) orelse /ctrl/fail 'TestFailed "expected tess.mod custom section"
+        defer m2.deinit ()
+
+        /testing/expectEqualStrings "demo.combat" (m2.idSlice ())
+        /testing/expect. m2.version == mod/SemVer.make 1 2 3
+        /testing/expectEqualStrings "src/combat.tess" (m2.entrySlice ())
+        /testing/expectEqual (USize 2) (m2.deps.len ())
+        /testing/expect. m2.providesCapability "demo.combat.api"
+        /testing/expect. m2.requestsCapability "app.log"
+        /testing/expectEqual (USize 1) (m2.assets.len ())

@@ -1,0 +1,14 @@
+m = ~/mod
+
+m/ModManifestData{
+    .id = "demo.combat"
+    .version = "1.2.3"
+    .entry = "src/combat.tess"
+    .deps = [
+        m/ModDepData{ .id = "demo.core", .version_req = "^1.0.0", .optional = false }
+        m/ModDepData{ .id = "demo.audio", .version_req = ">=0.4.0, <1.0.0", .optional = true }
+    ]
+    .provides = ["demo.combat.api"]
+    .requested_caps = ["kit.ecs", "kit.mod", "app.log"]
+    .assets = ["assets/combat.tesspack"]
+}
