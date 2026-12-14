@@ -1,0 +1,247 @@
+// Node.js end-to-end smoke suite for `kit/examples/web-host/`:
+// - Embedded `tess.abi` Schema v2 validation (`kit.ecs`, `kit.gfx`, `kit.window`, `kit.input`, `tess.hook`)
+// - Embedded `tess.shaders` (`TSSH` v1) extraction and real `naga.wasm` SPIR-V 1.6 -> WGSL translation
+//   (both vertex+fragment graphics shader and inline compute shader)
+// - `EnvBuilder` capability policies (`allow`, `deny`, `mock`, `attenuate`)
+// - `HookRegistry` `before` -> re-entrant Wasm `around` (`tess.hook/next`) -> base -> `after`
+// - Full `TessWebHost` execution of `demo_mod.wasm` matching trusted native plugin behavior
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  TessWebHost,
+  NagaBridge,
+  EnvBuilder,
+  HookRegistry,
+  HookPhase,
+  CapPolicy,
+  readAbiManifest,
+  readShadersSection,
+} from "../../tess-out/web-host/web_host.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const kitDir = path.resolve(__dirname, "../..");
+const repoRoot = path.resolve(kitDir, "..");
+const stdDir = path.join(repoRoot, "tess/std");
+const webOutDir = path.join(kitDir, "tess-out/web-host");
+const demoWasmPath = path.join(webOutDir, "demo_mod.wasm");
+const nagaWasmPath = path.join(webOutDir, "naga.wasm");
+
+function resolveTessBin() {
+  if (process.env.TESS_BIN) return process.env.TESS_BIN;
+  const prod = path.join(repoRoot, "tess/tess-out/bin/tess");
+  if (fs.existsSync(prod)) return prod;
+  const min = path.join(repoRoot, "tess/tess-out/bin/tess-min");
+  if (fs.existsSync(min)) return min;
+  throw new Error("Cannot locate tess binary");
+}
+
+test("demo_mod.wasm embeds Schema v2 tess.abi and tess.shaders translating cleanly to WGSL via naga.wasm", async () => {
+  assert.ok(fs.existsSync(demoWasmPath), `Expected ${demoWasmPath} to exist (run tess build web-host first)`);
+  assert.ok(fs.existsSync(nagaWasmPath), `Expected ${nagaWasmPath} to exist`);
+
+  const wasmBytes = fs.readFileSync(demoWasmPath);
+  const abi = readAbiManifest(wasmBytes);
+  assert.equal(abi.schema_version, 2);
+
+  const capNames = new Set((abi.capabilities ?? []).map((c) => c.abi_name));
+  for (const required of ["kit.ecs", "kit.gfx", "kit.window", "kit.input", "tess.hook"]) {
+    assert.ok(capNames.has(required), `Expected tess.abi to declare capability '${required}'`);
+  }
+
+  const shaders = readShadersSection(wasmBytes);
+  assert.equal(shaders.length, 1);
+  const wave = shaders[0];
+  assert.equal(wave.name, "wave_shader");
+  assert.equal(wave.target, "spirv32");
+  assert.notEqual(wave.spvHash, 0n);
+  assert.equal(wave.spirvWords[0], 0x07230203);
+
+  const naga = await NagaBridge.load(fs.readFileSync(nagaWasmPath));
+  const res = naga.spvToWgsl(wave.spirvBytes);
+  assert.equal(res.ok, true, `naga spvToWgsl failed: ${res.error}`);
+  assert.match(res.wgsl, /@vertex/);
+  assert.match(res.wgsl, /fn vert\(/);
+  assert.match(res.wgsl, /@fragment/);
+  assert.match(res.wgsl, /fn frag\(/);
+  assert.match(res.wgsl, /@group\(0\)\s*@binding\(0\)/);
+  assert.match(res.wgsl, /var<uniform>/);
+});
+
+test("TessWebHost runs demo_mod.wasm end-to-end with EnvBuilder, Hook Chains, ECS, .asset.tess, and KitGfx parity", async () => {
+  const wasmBytes = fs.readFileSync(demoWasmPath);
+  const nagaBytes = fs.readFileSync(nagaWasmPath);
+
+  const host = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    width: 960,
+    height: 540,
+  });
+
+  await host.loadMod(wasmBytes, { ownerId: 101, depRank: 0 });
+
+  // Embedded `.asset.tess` parity with native test (`palette.asset.tess`).
+  assert.equal(host.guest.exports.asset_title_len() >>> 0, 24);
+  assert.equal(host.guest.exports.asset_initial_entities() >>> 0, 12);
+  assert.equal(host.window.title, "Tess Kit WebGPU Wave Mod");
+  assert.equal(host.ecs.entityCount(), 12);
+
+  // GPU resource creation from `on_load` (inline shader translated to WGSL, 64B uniform buffer, bind group, pipeline).
+  assert.equal(host.gfx.shaders.size, 1);
+  const regShader = host.gfx.shaders.get(1);
+  assert.equal(regShader.name, "wave_shader");
+  assert.equal(regShader.target, "spirv32");
+  assert.match(regShader.wgsl, /@fragment/);
+  assert.equal(host.gfx.buffers.size, 1);
+  assert.equal(host.gfx.buffers.get(1).sizeBytes, 64);
+  assert.equal(host.gfx.bindGroups.size, 1);
+  assert.deepEqual(host.gfx.bindGroups.get(1).entries, [
+    { binding: 0, kind: 0, resourceId: 1, offset: 0, size: 64 },
+  ]);
+  assert.equal(host.gfx.pipelines.size, 1);
+
+  // Step frame 1 with pointer at (240, 135) -> normalized (0.25, 0.25).
+  host.window.setMousePos(240, 135);
+  const count1 = host.stepFrame(0.016, 0.016);
+  assert.equal(count1, 12);
+  assert.equal(host.gfx.lastBufferWrite.byteLength, 64);
+  assert.equal(host.gfx.drawCount, 1);
+
+  // Verify `FrameUniforms` uploaded to GPU buffer matches expected std140 layout.
+  const udv = new DataView(host.gfx.lastBufferWrite.buffer, host.gfx.lastBufferWrite.byteOffset, 64);
+  assert.ok(Math.abs(udv.getFloat32(8, true) - 0.25) < 1e-4, "mouse_x uniform mismatch");
+  assert.ok(Math.abs(udv.getFloat32(12, true) - 0.25) < 1e-4, "mouse_y uniform mismatch");
+  assert.equal(udv.getFloat32(52, true), 12.0, "entity_count uniform mismatch");
+
+  // Verify fullscreen triangle draw and `.asset.tess` clear color.
+  const drawCmd = host.gfx.recordedCommands.find((c) => c.kind === "draw");
+  assert.deepEqual(drawCmd, {
+    kind: "draw",
+    vertexCount: 3,
+    instanceCount: 1,
+    firstVertex: 0,
+    firstInstance: 0,
+  });
+  assert.ok(host.gfx.lastClearColor[2] > 0.09 && host.gfx.lastClearColor[2] < 0.11);
+
+  // Pause via Space (32), then reset via R (82) matching native test assertions.
+  host.window.setKey(32, true);
+  host.stepFrame(0.016, 0.032);
+  host.window.setKey(82, true);
+  host.stepFrame(0.016, 0.048);
+
+  const metrics = host.readDemoMetrics();
+  assert.ok(metrics !== null);
+  assert.equal(metrics.tickCount, 1);
+  assert.equal(metrics.entityCount, 12);
+
+  // Exercise HookRegistry: JS `before` -> Wasm `around` (`hook_energy_around` calling `tess.hook/next`) -> JS base -> JS `after`.
+  // Trace: input 10 -> before (+1 => 11) -> around passes (11 + 5 = 16) to next -> base (*2 => 32) -> around (*2 => 64) -> after (+3 => 67).
+  host.hooks.register("demo.energy", {
+    ownerId: 1,
+    phase: HookPhase.BEFORE,
+    depRank: -1,
+    fn: (x) => x + 1,
+  });
+  host.hooks.register("demo.energy", {
+    ownerId: 1,
+    phase: HookPhase.AFTER,
+    depRank: 1,
+    fn: (_inp, out) => out + 3,
+  });
+  const hooked = host.hooks.invoke("demo.energy", (x) => x * 2, 10);
+  assert.equal(hooked, 67);
+
+  // Unload marks all GPU resources destroyed.
+  host.unload();
+  assert.equal(host.gfx.shaders.get(1).alive, false);
+  assert.equal(host.gfx.buffers.get(1).alive, false);
+  assert.equal(host.gfx.bindGroups.get(1).alive, false);
+  assert.equal(host.gfx.pipelines.get(1).alive, false);
+});
+
+test("EnvBuilder enforces deny and mock capability policies on demo_mod.wasm", async () => {
+  const wasmBytes = fs.readFileSync(demoWasmPath);
+  const nagaBytes = fs.readFileSync(nagaWasmPath);
+
+  // Deny `kit.gfx` -> instantiation must reject with `denied_capability`.
+  const denyHost = await TessWebHost.create({ nagaUrlOrBytes: nagaBytes });
+  await assert.rejects(
+    () => denyHost.loadMod(wasmBytes, { envOptions: { denyCaps: ["kit.gfx"] } }),
+    /denied_capability/,
+  );
+
+  // Mock `kit.gfx` -> instantiation succeeds and `on_load` runs with zero-returning GPU stubs.
+  const mockHost = await TessWebHost.create({ nagaUrlOrBytes: nagaBytes });
+  await mockHost.loadMod(wasmBytes, { envOptions: { mockCaps: ["kit.gfx"] } });
+  assert.equal(mockHost.ecs.entityCount(), 12);
+  assert.equal(mockHost.gfx.shaders.size, 0);
+  assert.equal(CapPolicy.MOCK, "mock");
+});
+
+test("Inline compute shader compiled to wasm32 translates via tess.shaders -> naga.wasm WGSL", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kit-web-comp-"));
+  try {
+    const srcPath = path.join(tmpDir, "comp_mod.tess");
+    const outWasm = path.join(tmpDir, "comp_mod.wasm");
+    fs.writeFileSync(
+      srcPath,
+      `
+Params = struct [/attr/std140] {
+    .gain: F32 = 1.0
+    .len: U32 = 16
+    .pad0: U32 = 0
+    .pad1: U32 = 0
+}
+
+public gain_compute = shader.
+    params = shared 'Uniform [/attr/binding 0 0] Params
+    data = shared 'Storage [/attr/binding 0 1] (buffer (vec 4 F32))
+    gid = shared 'Input [/attr/builtin .globalInvocationId] (vec 3 U32)
+
+    public compMain = fun () -> () with [
+        /attr/stage .compute
+        /attr/workgroupSize 8 1 1
+        /mem/Read 'Uniform
+        /mem/Read 'Input
+        /mem/ReadWrite 'Storage
+    ].
+        p: Params = params
+        i = gid[0]
+        when i < p.len.
+            data[i] <- /gpu/vec4 p.gain 1.0 0.5 1.0
+
+public shader_words = fun () -> U32.
+    b: /gpu/ShaderBlob = gain_compute
+    /instr/castWrap U32 b.spirv.len
+`,
+      "utf8",
+    );
+
+    execFileSync(
+      resolveTessBin(),
+      ["build", "--no-build-script", "--target=wasm32", "--stdlib-root", stdDir, "-o", outWasm, srcPath],
+      { cwd: kitDir, stdio: "pipe" },
+    );
+
+    const compBytes = fs.readFileSync(outWasm);
+    const shaders = readShadersSection(compBytes);
+    assert.equal(shaders.length, 1);
+    assert.equal(shaders[0].name, "gain_compute");
+
+    const naga = await NagaBridge.load(fs.readFileSync(nagaWasmPath));
+    const wgslRes = naga.spvToWgsl(shaders[0].spirvBytes);
+    assert.equal(wgslRes.ok, true, `naga compute spvToWgsl failed: ${wgslRes.error}`);
+    assert.match(wgslRes.wgsl, /@compute/);
+    assert.match(wgslRes.wgsl, /@workgroup_size\(8,\s*1,\s*1\)/);
+    assert.match(wgslRes.wgsl, /fn compMain\(/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

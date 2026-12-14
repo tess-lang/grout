@@ -1,0 +1,433 @@
+;;; Main-thread-affined native GLFW 3.4 backend (`GlfwRuntime`, `GlfwWindow`, `runGlfwWindow`)
+;;; built on vendored `kit/deps/glfw/` with runtime `dlopen` platform loading.
+;;;
+;;; Every mutating OS window call requires `/thread/Affinity 'Main`, statically preventing
+;;; off-thread window creation or event polling.
+
+ecs = ~/ecs
+wt = ~/window/types
+wc = ~/window/contract
+G = ~/window/glfw_ffi
+
+private asCPtr = fun p: ptr $R $T -> ptr 'C T.
+    /unsafe/eraseAction (/refl/bitCast (ptr 'C T) p)
+
+private boolHint = fun v: Bool -> I32.
+    if v. G/GLFW_TRUE else G/GLFW_FALSE
+
+private platformToGlfw = fun plat: wt/WindowPlatform -> I32.
+    match plat.
+        .any => G/GLFW_ANY_PLATFORM
+        .wayland => G/GLFW_PLATFORM_WAYLAND
+        .x11 => G/GLFW_PLATFORM_X11
+        .win32 => G/GLFW_PLATFORM_WIN32
+        .cocoa => G/GLFW_PLATFORM_COCOA
+        .null_headless => G/GLFW_PLATFORM_NULL
+        .web_canvas => G/GLFW_PLATFORM_NULL
+
+private platformFromGlfw = fun code: I32 -> wt/WindowPlatform.
+    if code == G/GLFW_PLATFORM_WAYLAND. .wayland
+    else if code == G/GLFW_PLATFORM_X11. .x11
+    else if code == G/GLFW_PLATFORM_WIN32. .win32
+    else if code == G/GLFW_PLATFORM_COCOA. .cocoa
+    else if code == G/GLFW_PLATFORM_NULL. .null_headless
+    else .any
+
+private withCStr = fun
+    s: ptr $Rs slice U8
+    body: fun opt ptr 'C buffer [/attr/sentinel 0] U8 -> $Out with [...$Rest]
+-> Out with [/mem/Read Rs, ...Rest].
+    ;; Stack-copy short window titles/hints with a trailing NUL sentinel; long strings truncate cleanly.
+    buf = local [U8 0] ** 256
+    n = if s.len < 255. s.len else USize 255
+    i = local USize 0
+    while i < n.
+        buf[i] <- s[i]
+        i <- i + 1
+    buf[n] <- 0
+    c_ptr: opt ptr 'C buffer [/attr/sentinel 0] U8 = /unsafe/eraseAction
+        /refl/bitCast (opt ptr 'C buffer [/attr/sentinel 0] U8) @buf[0]
+    body c_ptr
+
+private setOptStringHint = fun hint: I32, opt_str: opt ptr 'Constant slice U8 -> () with [
+    /host/Interop
+].
+    when opt_str is val s.
+        withCStr s. fun cp. G/glfwWindowHintString hint cp
+
+private keyDown = fun win: ptr 'C G/GLFWwindow, key: I32 -> Bool with [/host/Interop].
+    G/glfwGetKey win key == G/GLFW_PRESS
+
+;;; Runtime GLFW version triple reported by `glfwGetVersion`.
+public GlfwVersion = struct {
+    ;;; Major version (`3`).
+    .major: I32 = 0
+    ;;; Minor version (`4`).
+    .minor: I32 = 0
+    ;;; Patch revision (`0`).
+    .rev: I32 = 0
+}
+
+;;; Scoped main-thread handle owning the global GLFW 3.4 runtime initialization lifecycle.
+public GlfwRuntime = newtype struct {
+    ;;; `true` when `glfwInit` succeeded and `deinit` has not yet run.
+    .initialized: Bool = false
+    ;;; Active runtime platform chosen by GLFW.
+    .platform: wt/WindowPlatform = .any
+} with
+    ;;; Query the compiled GLFW library version without requiring initialization.
+    version = fun () -> GlfwVersion with [/host/Interop].
+        maj = local I32 0
+        min = local I32 0
+        rev = local I32 0
+        G/glfwGetVersion (asCPtr @maj) (asCPtr @min) (asCPtr @rev)
+        GlfwVersion{ .major = maj, .minor = min, .rev = rev }
+
+    ;;; Return `true` when this GLFW binary supports `platform` at runtime.
+    platformSupported = fun platform: wt/WindowPlatform -> Bool with [/host/Interop].
+        when platform == .any. return true
+        when platform == .web_canvas. return false
+        G/glfwPlatformSupported (platformToGlfw platform) == G/GLFW_TRUE
+
+    ;;; Initialize GLFW 3.4 on the main thread using automatic runtime platform detection.
+    init = fun () -> Self with [/thread/Affinity 'Main, /host/Interop, /ctrl/Err].
+        initWithPlatform .any
+
+    ;;; Initialize GLFW 3.4 on the main thread targeting `platform` (for example `.null_headless` or `.x11`).
+    initWithPlatform = fun platform: wt/WindowPlatform -> Self with [
+        /thread/Affinity 'Main
+        /host/Interop
+        /ctrl/Err
+    ].
+        (/thread/Affinity 'Main).check ()
+        G/glfwInitHint G/GLFW_PLATFORM (platformToGlfw platform)
+        rc = G/glfwInit ()
+        when rc != G/GLFW_TRUE.
+            /ctrl/fail 'GlfwInitFailed "glfwInit failed for requested platform"
+        active = platformFromGlfw (G/glfwGetPlatform ())
+        Self{ .initialized = true, .platform = active }
+
+    ;;; Terminate GLFW on the main thread when initialized.
+    deinit = fun self: ptr $R Self -> () with [
+        /mem/ReadWrite R
+        /thread/Affinity 'Main
+        /host/Interop
+    ].
+        (/thread/Affinity 'Main).check ()
+        when self.initialized.
+            G/glfwTerminate ()
+            self.initialized <- false
+
+    ;;; Return the active GLFW platform selected at initialization.
+    activePlatform = fun self: ptr $R Self -> wt/WindowPlatform with [/mem/Read R].
+        self.platform
+
+    ;;; Return `true` when GLFW dynamically located a Vulkan loader and ICD.
+    vulkanSupported = fun self: ptr $R Self -> Bool with [/mem/Read R, /host/Interop].
+        when not self.initialized. return false
+        G/glfwVulkanSupported () == G/GLFW_TRUE
+
+    ;;; Process all pending OS window and input events on the main thread.
+    pollEvents = fun self: ptr $R Self -> () with [
+        /mem/Read R
+        /thread/Affinity 'Main
+        /host/Interop
+    ].
+        (/thread/Affinity 'Main).check ()
+        when self.initialized.
+            G/glfwPollEvents ()
+
+;;; Native desktop GLFW 3.4 window wrapper enforcing `/thread/Affinity 'Main`.
+public GlfwWindow = newtype struct {
+    ;;; Underlying GLFW window handle (`null` after `destroy`).
+    .handle: opt ptr 'C G/GLFWwindow = null
+    ;;; Logical window identifier mirrored into `WindowState` and Host Meta-World.
+    .id: wt/WindowId = wt/WindowId.primary
+    ;;; Requested vertical synchronization preference.
+    .vsync: Bool = true
+    ;;; Active windowing platform.
+    .platform: wt/WindowPlatform = .any
+} with
+    ;;; Create a new client-API-free (`GLFW_NO_API`) desktop window on the main thread.
+    create = fun cfg: wt/WindowConfig -> Self with [
+        /thread/Affinity 'Main
+        /host/Interop
+        /ctrl/Err
+    ].
+        (/thread/Affinity 'Main).check ()
+        G/glfwDefaultWindowHints ()
+        G/glfwWindowHint G/GLFW_CLIENT_API G/GLFW_NO_API
+
+        when cfg.position is val pos.
+            G/glfwWindowHint G/GLFW_POSITION_X pos[0]
+            G/glfwWindowHint G/GLFW_POSITION_Y pos[1]
+
+        f = cfg.flags
+        G/glfwWindowHint G/GLFW_FOCUSED (boolHint f.focused)
+        G/glfwWindowHint G/GLFW_VISIBLE (boolHint f.visible)
+        G/glfwWindowHint G/GLFW_MAXIMIZED (boolHint f.maximized)
+        G/glfwWindowHint G/GLFW_DECORATED (boolHint f.decorated)
+        G/glfwWindowHint G/GLFW_FLOATING (boolHint f.floating)
+        G/glfwWindowHint G/GLFW_RESIZABLE (boolHint f.resizable)
+        G/glfwWindowHint G/GLFW_AUTO_ICONIFY (boolHint f.auto_iconify)
+        G/glfwWindowHint G/GLFW_FOCUS_ON_SHOW (boolHint f.focus_on_show)
+        G/glfwWindowHint G/GLFW_CENTER_CURSOR (boolHint f.center_cursor)
+        G/glfwWindowHint G/GLFW_SCALE_TO_MONITOR (boolHint f.scale_to_monitor)
+        G/glfwWindowHint G/GLFW_SCALE_FRAMEBUFFER (boolHint f.scale_framebuffer)
+        G/glfwWindowHint G/GLFW_TRANSPARENT_FRAMEBUFFER (boolHint f.transparent_framebuffer)
+        G/glfwWindowHint G/GLFW_MOUSE_PASSTHROUGH (boolHint f.mouse_passthrough)
+        G/glfwWindowHint G/GLFW_COCOA_GRAPHICS_SWITCHING (boolHint f.cocoa_graphics_switching)
+        G/glfwWindowHint G/GLFW_WIN32_KEYBOARD_MENU (boolHint f.win32_keyboard_menu)
+        G/glfwWindowHint G/GLFW_WIN32_SHOWDEFAULT (boolHint f.win32_showdefault)
+
+        s = cfg.strings
+        setOptStringHint G/GLFW_COCOA_FRAME_NAME s.cocoa_frame_name
+        setOptStringHint G/GLFW_X11_CLASS_NAME s.x11_class_name
+        setOptStringHint G/GLFW_X11_INSTANCE_NAME s.x11_instance_name
+        setOptStringHint G/GLFW_WAYLAND_APP_ID s.wayland_app_id
+
+        w_i32 = /instr/castWrap I32 (if cfg.width == 0. U32 1 else cfg.width)
+        h_i32 = /instr/castWrap I32 (if cfg.height == 0. U32 1 else cfg.height)
+        win_h = withCStr cfg.title. fun title_c.
+            G/glfwCreateWindow w_i32 h_i32 title_c null null
+        when win_h == null.
+            /ctrl/fail 'GlfwWindowCreateFailed "glfwCreateWindow returned null"
+
+        when f.iconified.
+            G/glfwIconifyWindow win_h
+
+        Self{
+            .handle = win_h
+            .id = wt/WindowId.primary
+            .vsync = cfg.vsync
+            .platform = platformFromGlfw (G/glfwGetPlatform ())
+        }
+
+    ;;; Destroy the underlying GLFW window on the main thread.
+    destroy = fun self: ptr $R Self -> () with [
+        /mem/ReadWrite R
+        /thread/Affinity 'Main
+        /host/Interop
+    ].
+        (/thread/Affinity 'Main).check ()
+        when self.handle != null.
+            G/glfwDestroyWindow self.handle
+            self.handle <- null
+
+    ;;; Create a Vulkan `VkSurfaceKHR` via GLFW using opaque handles, returning the raw `VkResult` code.
+    createVulkanSurfaceRaw = fun
+        self: ptr $R Self
+        vk_instance: opt ptr 'C Opaque
+        out_surface: ptr $Rs (opt ptr 'C Opaque)
+    -> I32 with [/mem/Read R, /mem/Write Rs, /thread/Affinity 'Main, /host/Interop].
+        (/thread/Affinity 'Main).check ()
+        G/glfwCreateWindowSurface vk_instance self.handle null (asCPtr out_surface)
+
+    ;;; Return an opaque 64-bit integer token representing the native `GLFWwindow*` pointer.
+    nativeHandleU64 = fun self: ptr $R Self -> U64 with [/mem/Read R].
+        match self.handle.
+            val raw => U64 (/unsafe/eraseAction (/refl/bitCast USize raw))
+            null => 0
+
+    ;;; Make the window visible on the main thread.
+    show = fun self: ptr $R Self -> () with [/mem/Read R, /thread/Affinity 'Main, /host/Interop].
+        (/thread/Affinity 'Main).check ()
+        when self.handle != null.
+            G/glfwShowWindow self.handle
+
+    ;;; Hide the window on the main thread.
+    hide = fun self: ptr $R Self -> () with [/mem/Read R, /thread/Affinity 'Main, /host/Interop].
+        (/thread/Affinity 'Main).check ()
+        when self.handle != null.
+            G/glfwHideWindow self.handle
+
+    ;;; Return `true` when the window has been closed or marked to close.
+    shouldClose = fun self: ptr $R Self -> Bool with [/mem/Read R, /host/Interop].
+        if self.handle == null. true
+        else G/glfwWindowShouldClose self.handle == G/GLFW_TRUE
+
+    ;;; Set the window close request flag.
+    setShouldClose = fun self: ptr $R Self, close: Bool -> () with [
+        /mem/Read R
+        /thread/Affinity 'Main
+        /host/Interop
+    ].
+        (/thread/Affinity 'Main).check ()
+        when self.handle != null.
+            G/glfwSetWindowShouldClose self.handle (boolHint close)
+
+    ;;; Update the OS window title on the main thread.
+    setTitle = fun self: ptr $R Self, title: ptr $Rt slice U8 -> () with [
+        /mem/Read R
+        /mem/Read Rt
+        /thread/Affinity 'Main
+        /host/Interop
+    ].
+        (/thread/Affinity 'Main).check ()
+        when self.handle != null.
+            withCStr title. fun cp. G/glfwSetWindowTitle self.handle cp
+
+    ;;; Resize the logical window dimensions on the main thread.
+    setSize = fun self: ptr $R Self, width: U32, height: U32 -> () with [
+        /mem/Read R
+        /thread/Affinity 'Main
+        /host/Interop
+    ].
+        (/thread/Affinity 'Main).check ()
+        when self.handle != null.
+            G/glfwSetWindowSize self.handle (/instr/castWrap I32 width) (/instr/castWrap I32 height)
+
+    ;;; Query the logical window size `[width, height]` in screen coordinates.
+    windowSize = fun self: ptr $R Self -> /math/UVec2 with [/mem/Read R, /host/Interop].
+        when self.handle == null. return [0, 0]
+        w = local I32 0
+        h = local I32 0
+        G/glfwGetWindowSize self.handle (asCPtr @w) (asCPtr @h)
+        [if w > 0. /instr/castWrap U32 w else 0, if h > 0. /instr/castWrap U32 h else 0]
+
+    ;;; Query the physical framebuffer size `[width, height]` in pixels.
+    framebufferSize = fun self: ptr $R Self -> /math/UVec2 with [/mem/Read R, /host/Interop].
+        when self.handle == null. return [0, 0]
+        w = local I32 0
+        h = local I32 0
+        G/glfwGetFramebufferSize self.handle (asCPtr @w) (asCPtr @h)
+        [if w > 0. /instr/castWrap U32 w else 0, if h > 0. /instr/castWrap U32 h else 0]
+
+    ;;; Query the horizontal display DPI content scale (`1.0` fallback).
+    contentScale = fun self: ptr $R Self -> F32 with [/mem/Read R, /host/Interop].
+        when self.handle == null. return 1.0
+        sx = local F32 1.0
+        sy = local F32 1.0
+        G/glfwGetWindowContentScale self.handle (asCPtr @sx) (asCPtr @sy)
+        if sx > 0.0. sx else 1.0
+
+    ;;; Sample GLFW keyboard and mouse state into portable `InputState`.
+    pollInput = fun self: ptr $R Self, dst: ptr $Ri wt/InputState -> () with [
+        /mem/Read R
+        /mem/ReadWrite Ri
+        /thread/Affinity 'Main
+        /host/Interop
+    ].
+        (/thread/Affinity 'Main).check ()
+        dst.clearFrameTransitions ()
+        win = match self.handle.
+            val h => h
+            null => return
+        dst.setKey wt/key_w (keyDown win G/GLFW_KEY_W)
+        dst.setKey wt/key_a (keyDown win G/GLFW_KEY_A)
+        dst.setKey wt/key_s (keyDown win G/GLFW_KEY_S)
+        dst.setKey wt/key_d (keyDown win G/GLFW_KEY_D)
+        dst.setKey wt/key_up (keyDown win G/GLFW_KEY_UP)
+        dst.setKey wt/key_down (keyDown win G/GLFW_KEY_DOWN)
+        dst.setKey wt/key_left (keyDown win G/GLFW_KEY_LEFT)
+        dst.setKey wt/key_right (keyDown win G/GLFW_KEY_RIGHT)
+        dst.setKey wt/key_h (keyDown win G/GLFW_KEY_H)
+        dst.setKey wt/key_j (keyDown win G/GLFW_KEY_J)
+        dst.setKey wt/key_k (keyDown win G/GLFW_KEY_K)
+        dst.setKey wt/key_l (keyDown win G/GLFW_KEY_L)
+        dst.setKey wt/key_e (keyDown win G/GLFW_KEY_E)
+        dst.setKey wt/key_p (keyDown win G/GLFW_KEY_P)
+        dst.setKey wt/key_r (keyDown win G/GLFW_KEY_R)
+        dst.setKey wt/key_space (keyDown win G/GLFW_KEY_SPACE)
+        dst.setKey wt/key_enter (keyDown win G/GLFW_KEY_ENTER)
+        dst.setKey wt/key_escape (keyDown win G/GLFW_KEY_ESCAPE)
+        dst.setKey wt/key_tab (keyDown win G/GLFW_KEY_TAB)
+        dst.setKey wt/key_0 (keyDown win G/GLFW_KEY_0)
+        dst.setKey wt/key_1 (keyDown win G/GLFW_KEY_1)
+        dst.setKey wt/key_2 (keyDown win G/GLFW_KEY_2)
+        dst.setKey wt/key_3 (keyDown win G/GLFW_KEY_3)
+        dst.setKey wt/key_4 (keyDown win G/GLFW_KEY_4)
+        dst.setKey wt/key_5 (keyDown win G/GLFW_KEY_5)
+        dst.setKey wt/key_6 (keyDown win G/GLFW_KEY_6)
+        dst.setKey wt/key_7 (keyDown win G/GLFW_KEY_7)
+        dst.setKey wt/key_8 (keyDown win G/GLFW_KEY_8)
+        dst.setKey wt/key_9 (keyDown win G/GLFW_KEY_9)
+        dst.setKey wt/key_shift (keyDown win G/GLFW_KEY_LEFT_SHIFT or keyDown win G/GLFW_KEY_RIGHT_SHIFT)
+        dst.setKey wt/key_ctrl (keyDown win G/GLFW_KEY_LEFT_CONTROL or keyDown win G/GLFW_KEY_RIGHT_CONTROL)
+        dst.setKey wt/key_alt (keyDown win G/GLFW_KEY_LEFT_ALT or keyDown win G/GLFW_KEY_RIGHT_ALT)
+        mx = local F64 0.0
+        my = local F64 0.0
+        G/glfwGetCursorPos win (asCPtr @mx) (asCPtr @my)
+        dst.setMousePos (/refl/convert F32 mx) (/refl/convert F32 my)
+        dst.setMouseButton wt/mouse_left (G/glfwGetMouseButton win G/GLFW_MOUSE_BUTTON_1 == G/GLFW_PRESS)
+        dst.setMouseButton wt/mouse_right (G/glfwGetMouseButton win G/GLFW_MOUSE_BUTTON_2 == G/GLFW_PRESS)
+        dst.setMouseButton wt/mouse_middle (G/glfwGetMouseButton win G/GLFW_MOUSE_BUTTON_3 == G/GLFW_PRESS)
+
+    ;;; Synchronize window dimensions, DPI scale, close flag, and native handle into `WindowState`.
+    syncState = fun self: ptr $R Self, dst: ptr $Rs wt/WindowState -> () with [
+        /mem/Read R
+        /mem/ReadWrite Rs
+        /host/Interop
+    ].
+        wsz = self.windowSize ()
+        fsz = self.framebufferSize ()
+        dst.window_id <- self.id
+        dst.width <- wsz[0]
+        dst.height <- wsz[1]
+        dst.fb_width <- fsz[0]
+        dst.fb_height <- fsz[1]
+        dst.content_scale <- self.contentScale ()
+        dst.should_close <- self.shouldClose ()
+        dst.is_open <- self.handle != null and not dst.should_close
+        dst.native_handle <- self.nativeHandleU64 ()
+        dst.platform <- self.platform
+
+    ;;; Update the `ecs/WindowHandle` component on `entity` inside the Host `MetaWorld`.
+    syncMetaWorld = fun
+        self: ptr $R Self
+        state: ptr $Rs wt/WindowState
+        meta: ptr $Rm (ecs/MetaWorld $RM)
+        entity: ecs/EntityId
+    -> () with [
+        /mem/Read R
+        /mem/ReadWrite Rs
+        /mem/ReadWrite Rm
+        /mem/ReadWrite RM
+        /mem/Alloc RM
+        /host/Interop
+        /ctrl/Err
+    ].
+        self.syncState state
+        h = state.toMetaWindowHandle ()
+        w = meta.worldPtr ()
+        w.add entity meta.handles.window_handle h
+        w.flush ()
+
+;;; Discharge `KitWindow` and `KitInput` directly against a live main-thread `GlfwWindow` and `WindowState`.
+public runGlfwWindow = fun
+    win: ptr $Rw GlfwWindow
+    state: ptr $Rs wt/WindowState
+    body: fun () -> $Out with [wc/KitWindow, wc/KitInput, ...$Rest]
+-> Out with [
+    /mem/Read Rw
+    /mem/ReadWrite Rs
+    /thread/Affinity 'Main
+    /host/Interop
+    ...Rest
+].
+    (/thread/Affinity 'Main).check ()
+    win.syncState state
+    do body () where
+        wc/KitWindow.width () => (win.windowSize ())[0]
+        wc/KitWindow.height () => (win.windowSize ())[1]
+        wc/KitWindow.framebufferWidth () => (win.framebufferSize ())[0]
+        wc/KitWindow.framebufferHeight () => (win.framebufferSize ())[1]
+        wc/KitWindow.contentScale () => win.contentScale ()
+        wc/KitWindow.shouldClose () => win.shouldClose ()
+        wc/KitWindow.requestClose () => do
+            win.setShouldClose true
+            state.should_close <- true
+        wc/KitWindow.setTitle title => do
+            win.setTitle title
+            state.setTitle title
+        wc/KitWindow.pollEvents () => do
+            G/glfwPollEvents ()
+            win.pollInput @state.input
+            win.syncState state
+            state.poll_count <- state.poll_count + 1
+        wc/KitInput.isKeyDown key => state.input.isKeyDown key
+        wc/KitInput.isKeyPressed key => state.input.isKeyPressed key
+        wc/KitInput.mouseX () => state.input.mouse_x
+        wc/KitInput.mouseY () => state.input.mouse_y
+        wc/KitInput.isMouseDown btn => state.input.isMouseDown btn
+        wc/KitInput.scrollY () => state.input.scroll_y

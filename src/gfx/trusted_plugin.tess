@@ -1,0 +1,191 @@
+;;; Dual native/`wasm32` trusted plugin facade unifying `/kit/ecs`, `/kit/gfx`, and `/kit/window`.
+;;;
+;;; Extensions written against `PluginEffects` compile identically to:
+;;; - Sandboxed `.wasm` guest mods (compiler-lowered `"kit.ecs"`, `"kit.gfx"`, `"kit.window"`,
+;;;   and `"kit.input"` Wasm imports + Schema v2 `tess.abi` + `tess.shaders` custom sections)
+;;; - Statically linked trusted native plugins discharged with zero marshaling overhead via
+;;;   nested `where` handlers (`runPluginHost`).
+
+ecs = ~/ecs
+gfx = ~/gfx/contract
+win = ~/window
+mod = ~/mod
+reload = ~/reload
+
+;;; Canonical portable effect row available to both sandboxed Wasm mods and trusted native plugins.
+public PluginEffects : Row = [
+    ecs/KitEcs
+    gfx/KitGfx
+    win/KitWindow
+    win/KitInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+]
+
+;;; Execution mode selected for a dual-target extension.
+public PluginRuntimeMode = enum [/attr/backing U8] {
+    ;;; Statically linked native code executed directly via zero-overhead `where` handlers.
+    .trusted_native = 0
+    ;;; Sandboxed WebAssembly module executed inside Wasmtime or a browser WebGPU host.
+    .sandboxed_wasm = 1
+}
+
+;;; Function-pointer type for a zero-argument plugin lifecycle callback (`on_load` / `on_unload`).
+public PluginLifecycleFn = ptr 'Constant (fun () -> () with PluginEffects)
+
+;;; Function-pointer type for a per-frame plugin update callback taking `dt` seconds and returning a status/count word.
+public PluginFrameFn = ptr 'Constant (fun F32 -> U32 with PluginEffects)
+
+;;; Function-pointer type for a per-frame plugin render callback taking elapsed time in seconds.
+public PluginRenderFn = ptr 'Constant (fun F32 -> () with PluginEffects)
+
+;;; Portable lifecycle callback table exported by a trusted native plugin (mirroring Wasm guest exports).
+public TrustedPluginCallbacks = struct {
+    ;;; Human-readable plugin identifier matching its `ModManifest.id`.
+    .id: ptr 'Constant slice U8 = ""
+    ;;; Optional startup callback mirroring Wasm `on_load`.
+    .on_load: opt PluginLifecycleFn = null
+    ;;; Optional per-frame update callback mirroring Wasm `on_frame`.
+    .on_frame: opt PluginFrameFn = null
+    ;;; Optional per-frame render callback mirroring Wasm `on_render`.
+    .on_render: opt PluginRenderFn = null
+    ;;; Optional teardown callback mirroring Wasm `on_unload`.
+    .on_unload: opt PluginLifecycleFn = null
+}
+
+;;; Host context bundle binding a Simulation World, `GfxRecorder`, and `WindowState` for trusted native execution.
+public TrustedHostContext = fun RM: Region, RSlab: Region, Rw: Region, Rg: Region, Rwin: Region -> Type.
+    struct {
+        ;;; Active Simulation World discharging `KitEcs`.
+        .world: ptr Rw (ecs/World RM RSlab)
+        ;;; Active GPU recorder/backend discharging `KitGfx`.
+        .gfx: ptr Rg (gfx/GfxRecorder RM)
+        ;;; Active window and input state discharging `KitWindow` and `KitInput`.
+        .window: ptr Rwin win/WindowState
+    }
+
+;;; Construct a `TrustedHostContext` inferring all pointer regions automatically.
+public makeHostContext = fun
+    world: ptr $Rw (ecs/World $RM $RSlab)
+    rec: ptr $Rg (gfx/GfxRecorder RM)
+    window: ptr $Rwin win/WindowState
+-> TrustedHostContext RM RSlab Rw Rg Rwin.
+    (TrustedHostContext RM RSlab Rw Rg Rwin){
+        .world = world
+        .gfx = rec
+        .window = window
+    }
+
+;;; Discharge `PluginEffects` (`KitEcs`, `KitGfx`, `KitWindow`, `KitInput`) natively via zero-overhead `where` handlers.
+public runPluginHost = fun
+    world: ptr $Rw (ecs/World $RM $RSlab)
+    rec: ptr $Rg (gfx/GfxRecorder RM)
+    window: ptr $Rwin win/WindowState
+    body: fun () -> $Out with [...PluginEffects, ...$Rest]
+-> Out with [
+    /mem/Read Rw
+    /mem/ReadWrite Rg
+    /mem/ReadWrite Rwin
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+    ...Rest
+].
+    ecs/runWithWorld world. fun ().
+        gfx/runWithGfxRecorder rec. fun ().
+            win/runWithWindowState window body
+
+;;; Invoke `plugin.on_load` natively inside `ctx` (no-op when `on_load == null`).
+public invokeTrustedLoad = fun
+    ctx: TrustedHostContext $RM $RSlab $Rw $Rg $Rwin
+    plugin: TrustedPluginCallbacks
+-> () with [
+    /mem/Read Rw
+    /mem/ReadWrite Rg
+    /mem/ReadWrite Rwin
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when plugin.on_load is val f.
+        runPluginHost ctx.world ctx.gfx ctx.window. fun (). f ()
+
+;;; Invoke `plugin.on_frame dt` natively inside `ctx`, returning `0` when `on_frame == null`.
+public invokeTrustedFrame = fun
+    ctx: TrustedHostContext $RM $RSlab $Rw $Rg $Rwin
+    plugin: TrustedPluginCallbacks
+    dt: F32
+-> U32 with [
+    /mem/Read Rw
+    /mem/ReadWrite Rg
+    /mem/ReadWrite Rwin
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    match plugin.on_frame.
+        val f => runPluginHost ctx.world ctx.gfx ctx.window. fun (). f dt
+        null => 0
+
+;;; Invoke `plugin.on_render time_s` natively inside `ctx` (no-op when `on_render == null`).
+public invokeTrustedRender = fun
+    ctx: TrustedHostContext $RM $RSlab $Rw $Rg $Rwin
+    plugin: TrustedPluginCallbacks
+    time_s: F32
+-> () with [
+    /mem/Read Rw
+    /mem/ReadWrite Rg
+    /mem/ReadWrite Rwin
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when plugin.on_render is val f.
+        runPluginHost ctx.world ctx.gfx ctx.window. fun (). f time_s
+
+;;; Invoke `plugin.on_unload` natively inside `ctx` (no-op when `on_unload == null`).
+public invokeTrustedUnload = fun
+    ctx: TrustedHostContext $RM $RSlab $Rw $Rg $Rwin
+    plugin: TrustedPluginCallbacks
+-> () with [
+    /mem/Read Rw
+    /mem/ReadWrite Rg
+    /mem/ReadWrite Rwin
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when plugin.on_unload is val f.
+        runPluginHost ctx.world ctx.gfx ctx.window. fun (). f ()
+
+;;; Build a `/kit/reload/DualModeExtension RM` pairing a trusted native `NativeExtensionDesc RM`
+;;; (used when `dev_mode == false`) with a hot-reloadable Wasm source entry (used when `dev_mode == true`).
+public makeDualModeExtension = fun
+    RM: Region
+    native_desc: mod/NativeExtensionDesc RM
+    wasm_source_path: ptr $Rp slice U8
+-> reload/DualModeExtension RM with [
+    /mem/Read Rp
+    /mem/ReadWrite RM
+    /mem/Alloc RM
+    /ctrl/Err
+].
+    src_buf = local (/mem/ArrayList RM U8).empty
+    unwind defer src_buf.deinit ()
+    when wasm_source_path.len > 0.
+        src_buf.appendSlice wasm_source_path
+    (reload/DualModeExtension RM){
+        .native_desc = native_desc
+        .wasm_source_path = src_buf
+        .dep_paths = (/mem/ArrayList RM (/mem/ArrayList RM U8)).empty
+    }

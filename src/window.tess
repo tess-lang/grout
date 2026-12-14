@@ -1,7 +1,86 @@
 ;;; Layer 2 portable windowing and input module (`/kit/window`).
 ;;;
-;;; Placeholder facade reserved for Milestone 8 (vendored GLFW 3.4 on desktop and browser
-;;; canvas/input backend on `wasm32`).
+;;; Provides:
+;;; - Portable window/input types (`WindowConfig`, `WindowFlags`, `InputState`, `WindowState`)
+;;; - Compiler-lowered boundary effects `KitWindow` (`"kit.window"`) and `KitInput` (`"kit.input"`)
+;;; - Main-thread-affined (`with [/thread/Affinity 'Main]`) vendored GLFW 3.4 desktop backend
+;;; - Browser `<canvas>` and DOM input helpers for `wasm32` hosts.
 
 ;;; Version tag of the `/kit/window` module contract.
-public module_version : U32 = 0
+public module_version : U32 = 1
+
+public types = ~/window/types
+public contract = ~/window/contract
+public glfw_ffi = ~/window/glfw_ffi
+public glfw_backend = ~/window/glfw_backend
+public web_backend = ~/window/web_backend
+
+public WindowId = ~/window/types/WindowId
+public KeyCode = ~/window/types/KeyCode
+public MouseButton = ~/window/types/MouseButton
+public key_unknown = ~/window/types/key_unknown
+public key_tab = ~/window/types/key_tab
+public key_enter = ~/window/types/key_enter
+public key_escape = ~/window/types/key_escape
+public key_space = ~/window/types/key_space
+public key_0 = ~/window/types/key_0
+public key_1 = ~/window/types/key_1
+public key_2 = ~/window/types/key_2
+public key_3 = ~/window/types/key_3
+public key_4 = ~/window/types/key_4
+public key_5 = ~/window/types/key_5
+public key_6 = ~/window/types/key_6
+public key_7 = ~/window/types/key_7
+public key_8 = ~/window/types/key_8
+public key_9 = ~/window/types/key_9
+public key_a = ~/window/types/key_a
+public key_d = ~/window/types/key_d
+public key_e = ~/window/types/key_e
+public key_h = ~/window/types/key_h
+public key_j = ~/window/types/key_j
+public key_k = ~/window/types/key_k
+public key_l = ~/window/types/key_l
+public key_p = ~/window/types/key_p
+public key_r = ~/window/types/key_r
+public key_s = ~/window/types/key_s
+public key_w = ~/window/types/key_w
+public key_up = ~/window/types/key_up
+public key_down = ~/window/types/key_down
+public key_left = ~/window/types/key_left
+public key_right = ~/window/types/key_right
+public key_shift = ~/window/types/key_shift
+public key_ctrl = ~/window/types/key_ctrl
+public key_alt = ~/window/types/key_alt
+public mouse_left = ~/window/types/mouse_left
+public mouse_right = ~/window/types/mouse_right
+public mouse_middle = ~/window/types/mouse_middle
+public WindowPlatform = ~/window/types/WindowPlatform
+public WindowFlags = ~/window/types/WindowFlags
+public WindowStrings = ~/window/types/WindowStrings
+public WindowConfig = ~/window/types/WindowConfig
+public InputState = ~/window/types/InputState
+public WindowState = ~/window/types/WindowState
+
+public KitWindow = ~/window/contract/KitWindow
+public KitInput = ~/window/contract/KitInput
+public windowSize = ~/window/contract/windowSize
+public framebufferSize = ~/window/contract/framebufferSize
+public mousePos = ~/window/contract/mousePos
+public isKeyDown = ~/window/contract/isKeyDown
+public isKeyPressed = ~/window/contract/isKeyPressed
+public isMouseDown = ~/window/contract/isMouseDown
+public scrollY = ~/window/contract/scrollY
+public runWithWindowState = ~/window/contract/runWithWindowState
+public runWindowOnMainThread = ~/window/contract/runWindowOnMainThread
+
+public GlfwVersion = ~/window/glfw_backend/GlfwVersion
+public GlfwRuntime = ~/window/glfw_backend/GlfwRuntime
+public GlfwWindow = ~/window/glfw_backend/GlfwWindow
+public runGlfwWindow = ~/window/glfw_backend/runGlfwWindow
+
+public WebCanvasConfig = ~/window/web_backend/WebCanvasConfig
+public BrowserSurfaceInfo = ~/window/web_backend/BrowserSurfaceInfo
+public computeCanvasSurface = ~/window/web_backend/computeCanvasSurface
+public applyBrowserResize = ~/window/web_backend/applyBrowserResize
+public domCodeToKeyCode = ~/window/web_backend/domCodeToKeyCode
+public domButtonToMouseButton = ~/window/web_backend/domButtonToMouseButton

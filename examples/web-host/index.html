@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>Tess Kit — WebGPU Host Demo</title>
+    <style>
+      :root {
+        --bg: #070b14;
+        --panel: #0e1526;
+        --border: #1e2a45;
+        --text: #e6eefc;
+        --muted: #8ea1c2;
+        --accent: #38bdf8;
+        --accent2: #f472b6;
+        --ok: #34d399;
+        --err: #fb7185;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        display: grid;
+        grid-template-rows: auto 1fr;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+      header h1 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 650;
+        letter-spacing: 0.02em;
+      }
+      .subtitle {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        border: 1px solid var(--border);
+        background: #0a1020;
+      }
+      .badge.ok {
+        color: var(--ok);
+        border-color: rgba(52, 211, 153, 0.35);
+      }
+      .badge.err {
+        color: var(--err);
+        border-color: rgba(251, 113, 133, 0.35);
+      }
+      main {
+        display: grid;
+        grid-template-columns: minmax(0, 1.4fr) minmax(320px, 0.9fr);
+        gap: 16px;
+        padding: 16px;
+      }
+      @media (max-width: 980px) {
+        main {
+          grid-template-columns: 1fr;
+        }
+      }
+      .stage-card,
+      .inspector-card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .stage-wrap {
+        position: relative;
+        flex: 1;
+        min-height: 420px;
+        background: #03060c;
+      }
+      canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+        cursor: crosshair;
+      }
+      .controls {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 14px;
+        border-top: 1px solid var(--border);
+        font-size: 12px;
+        color: var(--muted);
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .controls kbd {
+        background: #17233d;
+        border: 1px solid #2b3c61;
+        border-radius: 4px;
+        padding: 1px 6px;
+        color: var(--text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+      }
+      .inspector-card {
+        padding: 14px;
+        gap: 12px;
+      }
+      .stat-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .stat {
+        background: #090f1d;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+      }
+      .stat-label {
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .stat-val {
+        font-size: 15px;
+        font-weight: 650;
+        margin-top: 2px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      h2 {
+        margin: 4px 0 0;
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--accent);
+      }
+      .cap-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .cap-chip {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        padding: 3px 8px;
+        border-radius: 6px;
+        background: #0a1428;
+        border: 1px solid #22355c;
+        color: var(--text);
+      }
+      pre {
+        margin: 0;
+        padding: 10px;
+        border-radius: 8px;
+        background: #060a14;
+        border: 1px solid var(--border);
+        color: #b7d2ff;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        line-height: 1.45;
+        max-height: 290px;
+        overflow: auto;
+        white-space: pre;
+      }
+      .error-banner {
+        display: none;
+        margin: 12px;
+        padding: 12px 14px;
+        border-radius: 8px;
+        background: rgba(251, 113, 133, 0.12);
+        border: 1px solid rgba(251, 113, 133, 0.45);
+        color: #fecdd3;
+        font-size: 13px;
+        white-space: pre-wrap;
+      }
+      .error-banner.visible {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1 id="mod-title">Tess Kit — WebGPU Host Demo</h1>
+        <div class="subtitle">
+          Single <code>demo_mod.wasm</code> (ECS + inline <code>shader.</code> SPIR-V 1.6 + <code>.asset.tess</code>) via <code>tess-runtime.mjs</code> + <code>naga.wasm</code> + WebGPU
+        </div>
+      </div>
+      <div id="status-badge" class="badge">Initializing WebGPU…</div>
+    </header>
+
+    <div id="error-banner" class="error-banner"></div>
+
+    <main>
+      <section class="stage-card">
+        <div class="stage-wrap">
+          <canvas id="tess-canvas" width="960" height="540"></canvas>
+        </div>
+        <div class="controls">
+          <div>Move pointer to warp ripples · <kbd>Space</kbd> Pause / Resume · <kbd>R</kbd> Reset clock</div>
+          <div id="fps-readout">0 fps</div>
+        </div>
+      </section>
+
+      <aside class="inspector-card">
+        <h2>Live ECS &amp; Runtime Telemetry</h2>
+        <div class="stat-grid">
+          <div class="stat">
+            <div class="stat-label">ECS Entities</div>
+            <div class="stat-val" id="stat-entities">—</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Ticks / Energy</div>
+            <div class="stat-val" id="stat-energy">—</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Inline Shader Hash</div>
+            <div class="stat-val" id="stat-hash">—</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Hook Chain Result</div>
+            <div class="stat-val" id="stat-hook">—</div>
+          </div>
+        </div>
+
+        <h2>Embedded <code>tess.abi</code> v2 Capabilities</h2>
+        <div id="cap-list" class="cap-list"></div>
+
+        <h2>Translated WGSL (<code>tess.shaders</code> → <code>naga.wasm</code>)</h2>
+        <pre id="wgsl-code">Loading naga.wasm…</pre>
+      </aside>
+    </main>
+
+    <script type="module" src="./main.mjs"></script>
+  </body>
+</html>

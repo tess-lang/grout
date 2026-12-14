@@ -1,0 +1,125 @@
+;;; Freestanding unit tests for `/kit/window`:
+;;; - `WindowConfig`, `WindowState`, and `InputState` edge-triggered key & pointer transitions
+;;; - `KitWindow` and `KitInput` boundary effect handlers via `runWithWindowState`
+;;; - Host `MetaWorld` `WindowHandle` synchronization
+;;; - Browser `<canvas>` DPR computation and DOM key/button mapping (`web_backend`)
+;;; - Compile-time `/thread/Affinity 'Main` enforcement via `runWindowOnMainThread`
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+ecs = ~/ecs
+win = ~/window
+
+private test_heap = shared (array 262144 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 262144]
+    fl.run body
+
+test window_state_input_transitions_and_effects = fun () -> () with [/ctrl/Err].
+    ws = local win/WindowState.fromConfig win/WindowConfig{
+        .title = "Kit Window"
+        .width = 1024
+        .height = 600
+        .platform = .null_headless
+    }
+    ws.setFramebufferSize 2048 1200
+    ws.content_scale <- 2.0
+
+    ;; First press triggers both down and pressed; sustained hold clears pressed after frame transitions.
+    ws.input.setKey win/key_space true
+    /testing/expect. ws.input.isKeyDown win/key_space
+    /testing/expect. ws.input.isKeyPressed win/key_space
+
+    ws.input.clearFrameTransitions ()
+    ws.input.setKey win/key_space true
+    /testing/expect. ws.input.isKeyDown win/key_space
+    /testing/expect. not ws.input.isKeyPressed win/key_space
+
+    ws.input.setMousePos 320.0 180.0
+    ws.input.setMouseButton win/mouse_left true
+    ws.input.addScroll 0.0 -3.5
+
+    win/runWithWindowState @ws. fun ().
+        sz = win/windowSize ()
+        fb = win/framebufferSize ()
+        mp = win/mousePos ()
+        /testing/expectEqual (U32 1024) sz[0]
+        /testing/expectEqual (U32 600) sz[1]
+        /testing/expectEqual (U32 2048) fb[0]
+        /testing/expectEqual (U32 1200) fb[1]
+        /testing/expect. win/KitWindow.contentScale () == 2.0
+        /testing/expect. win/isKeyDown win/key_space
+        /testing/expect. win/isMouseDown win/mouse_left
+        /testing/expect. not win/isMouseDown win/mouse_right
+        /testing/expect. mp[0] == 320.0 and mp[1] == 180.0
+        /testing/expect. win/scrollY () == -3.5
+
+        win/KitWindow.setTitle "Updated Title"
+        win/KitWindow.pollEvents ()
+        /testing/expect. not win/KitWindow.shouldClose ()
+        win/KitWindow.requestClose ()
+        /testing/expect. win/KitWindow.shouldClose ()
+
+    /testing/expect. ws.title.eqlSlice "Updated Title"
+    /testing/expectEqual (U64 1) ws.poll_count
+    /testing/expect. ws.should_close
+
+test window_meta_world_sync_and_web_canvas_helpers = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ws = local win/WindowState.fromConfig win/WindowConfig{
+            .title = "Canvas Host"
+            .width = 800
+            .height = 450
+            .platform = .web_canvas
+        }
+        info = win/computeCanvasSurface 800 450 2.5 2.0
+        /testing/expectEqual (U32 1600) info.fb_width
+        /testing/expectEqual (U32 900) info.fb_height
+        /testing/expect. info.dpr == 2.0
+        win/applyBrowserResize @ws info
+
+        /testing/expectEqual win/key_w (win/domCodeToKeyCode "KeyW")
+        /testing/expectEqual win/key_space (win/domCodeToKeyCode "Space")
+        /testing/expectEqual win/key_up (win/domCodeToKeyCode "ArrowUp")
+        /testing/expectEqual win/key_3 (win/domCodeToKeyCode "Digit3")
+        /testing/expectEqual win/key_unknown (win/domCodeToKeyCode "UnknownKey")
+        /testing/expect. win/domButtonToMouseButton 0 == win/mouse_left
+        /testing/expect. win/domButtonToMouseButton 1 == win/mouse_middle
+        /testing/expect. win/domButtonToMouseButton 2 == win/mouse_right
+        /testing/expect. win/domButtonToMouseButton 9 == null
+
+        ;; Sync `WindowState` into Host Meta-World `WindowHandle` entity.
+        meta = local (ecs/MetaWorld 'Shared).init ()
+        defer (meta.deinit () catch ())
+        we = meta.spawnWindow (ws.toMetaWindowHandle ()) null
+        mw = meta.worldPtr ()
+        wh = mw.get we meta.handles.window_handle orelse unreachable
+        /testing/expectEqual (U32 1600) wh.width
+        /testing/expectEqual (U32 900) wh.height
+        /testing/expect. wh.is_open
+        /testing/expect. wh.is_primary
+
+test window_main_thread_affinity_discharge = fun () -> () with [/ctrl/Err].
+    ws = local win/WindowState.fromConfig win/WindowConfig{
+        .title = "Main Thread"
+        .width = 640
+        .height = 480
+    }
+    ;; Simulate discharging `/thread/Affinity 'Main` cleanly without requiring OS thread syscalls on wasm32.
+    res = do
+        win/runWindowOnMainThread @ws. fun ().
+            win/KitWindow.width () + win/KitWindow.height ()
+    where
+        (/thread/Affinity 'Main).check () => ()
+    /testing/expectEqual (U32 1120) res

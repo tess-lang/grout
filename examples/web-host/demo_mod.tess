@@ -1,0 +1,431 @@
+;;; Shared dual-target portable mod (`demo_mod.tess`) combining:
+;;; - Declarative `.asset.tess` configuration embedded via `/comptime/embedAsset`
+;;; - Inline `.spirv32` vertex + fragment `shader.` sharing `std140` `FrameUniforms`
+;;; - Portable `/kit/ecs` simulation (`KitEcs`), `/kit/gfx` rendering (`KitGfx`), and `/kit/window` input
+;;; - Layer 1 re-entrant `HookNext` (`"tess.hook"`) interceptor for cross-boundary Hook Chains
+;;;
+;;; Compiles identically to a standalone `.wasm` guest (run in browsers via `tess-runtime.mjs` +
+;;; `naga-wasm` + WebGPU) and to a trusted native plugin executed via `where` handlers.
+
+ecs = ~/ecs
+gfx = ~/gfx
+win = ~/window
+
+;;; Pure-Tess declarative palette schema matching `palette.asset.tess`.
+public PaletteAsset = struct {
+    ;;; Display title shown by the host UI or window title bar.
+    .title: /asset/RelStr = ""
+    ;;; Initial number of orbiting ECS entities spawned during `on_load`.
+    .initial_entities: U32 = 8
+    ;;; Base angular wave animation speed multiplier.
+    .wave_speed: F32 = 1.0
+    ;;; Render pass clear color `[r, g, b, a]`.
+    .clear_color: vec 4 F32 = [0.03, 0.04, 0.09, 1.0]
+    ;;; Primary interference wave tint `[r, g, b, a]`.
+    .color_a: vec 4 F32 = [0.10, 0.78, 0.98, 1.0]
+    ;;; Secondary accent wave tint `[r, g, b, a]`.
+    .color_b: vec 4 F32 = [0.96, 0.32, 0.64, 1.0]
+}
+
+;;; Zero-copy embedded palette asset compiled directly from `palette.asset.tess`.
+public palette_asset : ptr 'Constant PaletteAsset = /comptime/embedAsset "palette.asset.tess"
+
+;;; 64-byte `std140` GPU uniform block shared identically across CPU, Wasm32, SPIR-V, and WGSL.
+public FrameUniforms = struct [/attr/std140] {
+    ;;; Accumulated simulation time in seconds.
+    .time: F32 = 0.0
+    ;;; Viewport aspect ratio (`width / height`).
+    .aspect: F32 = 1.7777778
+    ;;; Normalized pointer X coordinate in `[0.0, 1.0]`.
+    .mouse_x: F32 = 0.5
+    ;;; Normalized pointer Y coordinate in `[0.0, 1.0]`.
+    .mouse_y: F32 = 0.5
+    ;;; Primary palette tint color.
+    .color_a: vec 4 F32 = [0.10, 0.78, 0.98, 1.0]
+    ;;; Secondary palette tint color.
+    .color_b: vec 4 F32 = [0.96, 0.32, 0.64, 1.0]
+    ;;; Live ECS simulation energy driving wave amplitude and glow.
+    .energy: F32 = 1.0
+    ;;; Number of live orbiting ECS entities as float.
+    .entity_count: F32 = 12.0
+    ;;; `1.0` while simulation is paused via Spacebar, else `0.0`.
+    .paused: F32 = 0.0
+    ;;; Explicit 16-byte tail alignment padding.
+    .pad: F32 = 0.0
+}
+
+;;; Portable ECS component attached to each simulated orbital oscillator entity.
+public OrbitNode = struct {
+    ;;; Current orbital phase angle in radians.
+    .phase: F32 = 0.0
+    ;;; Orbital radius weight.
+    .radius: F32 = 1.0
+    ;;; Angular velocity multiplier.
+    .speed: F32 = 1.0
+}
+
+;;; Portable ECS singleton resource exposing live simulation telemetry to the host.
+public DemoMetrics = struct {
+    ;;; Total frames simulated since `on_load` or last reset.
+    .tick_count: U32 = 0
+    ;;; Number of live ECS entities tracked by this mod.
+    .entity_count: U32 = 0
+    ;;; Instantaneous aggregate orbital energy.
+    .energy: F32 = 1.0
+    ;;; Last observed normalized pointer X coordinate.
+    .mouse_x: F32 = 0.5
+    ;;; Last observed normalized pointer Y coordinate.
+    .mouse_y: F32 = 0.5
+}
+
+private waveBoost = fun x: F32 -> F32.
+    0.5 + 0.5 * (/math/sin x)
+
+;;; Inline `.spirv32` graphics shader (WebGPU + Vulkan compatible) rendering an interactive procedural wave field.
+public wave_shader = shader.
+    uniforms = shared 'Uniform [/attr/binding 0 0] FrameUniforms
+    vertex_index = shared 'Input [/attr/builtin .vertexIndex] U32
+    position = shared 'Output [/attr/builtin .position] (vec 4 F32)
+    vs_uv = shared 'Output [/attr/location 0] (vec 2 F32)
+    fs_uv = shared 'Input [/attr/location 0] (vec 2 F32)
+    out_color = shared 'Output [/attr/location 0] (vec 4 F32)
+
+    public vert = fun () -> () with [
+        /attr/stage .vertex
+        /mem/Read 'Input
+        /mem/Write 'Output
+    ].
+        vid: U32 = vertex_index
+        px: F32 = if vid == 1. 3.0 else -1.0
+        py: F32 = if vid == 2. 3.0 else -1.0
+        ux: F32 = if vid == 1. 2.0 else 0.0
+        uy: F32 = if vid == 2. 2.0 else 0.0
+        position <- /gpu/vec4 px py 0.0 1.0
+        vs_uv <- /gpu/vec2 ux uy
+
+    public frag = fun () -> () with [
+        /attr/stage .fragment
+        /mem/Read 'Uniform
+        /mem/Read 'Input
+        /mem/Write 'Output
+    ].
+        u: FrameUniforms = uniforms
+        uv: vec 2 F32 = fs_uv
+        p = /gpu/vec2 ((uv[0] - 0.5) * u.aspect) (uv[1] - 0.5)
+        m = /gpu/vec2 ((u.mouse_x - 0.5) * u.aspect) (0.5 - u.mouse_y)
+        dist = /gpu/length2 (p - m)
+        radial = /gpu/length2 p
+
+        t = u.time
+        w1 = waveBoost (p[0] * 7.5 + t * 1.9 + /math/sin (p[1] * 4.5 - t))
+        w2 = waveBoost (radial * 11.0 - t * 2.6 + u.energy * 0.6)
+        ripple = waveBoost (dist * 16.0 - t * 4.2)
+        mix_t = /math/clamp (w1 * 0.45 + w2 * 0.35 + ripple * 0.20) 0.0 1.0
+
+        halo = 0.24 / (dist * dist * 5.0 + 0.14)
+        base_r = /math/mix u.color_a[0] u.color_b[0] mix_t
+        base_g = /math/mix u.color_a[1] u.color_b[1] mix_t
+        base_b = /math/mix u.color_a[2] u.color_b[2] mix_t
+        dim = if u.paused > 0.5. 0.55 else 1.0
+        glow = /math/clamp (halo * (0.35 + 0.25 * u.energy)) 0.0 0.9
+
+        r = /math/clamp (base_r * (0.28 + 0.72 * w2) * dim + glow * 0.95) 0.0 1.0
+        g = /math/clamp (base_g * (0.28 + 0.72 * w2) * dim + glow * 0.85) 0.0 1.0
+        b = /math/clamp (base_b * (0.28 + 0.72 * w2) * dim + glow) 0.0 1.0
+        out_color <- /gpu/vec4 r g b 1.0
+
+private g_c_orbit_id = shared U32 0
+private g_r_metrics_id = shared U32 0
+private g_shader_id = shared U32 0
+private g_ubo_id = shared U32 0
+private g_bind_group_id = shared U32 0
+private g_pipeline_id = shared U32 0
+private g_entities = shared (array 16 ecs/EntityId) undefined
+private g_entity_len = shared U32 0
+private g_elapsed = shared F32 0.0
+private g_ticks = shared U32 0
+private g_energy = shared F32 1.0
+private g_paused = shared false
+private g_mouse_x = shared F32 0.5
+private g_mouse_y = shared F32 0.5
+
+;;; Return the byte length of the embedded `.asset.tess` palette title string.
+public asset_title_len = fun () -> U32.
+    t = palette_asset.title.asSlice ()
+    /instr/castWrap U32 t.len
+
+;;; Return the configured initial entity count from the embedded `.asset.tess` palette asset.
+public asset_initial_entities = fun () -> U32.
+    palette_asset.initial_entities
+
+;;; Initialize ECS schemas, spawn orbital entities from `palette.asset.tess`, and create GPU pipeline resources.
+public on_load = fun () -> () with [
+    ecs/KitEcs
+    gfx/KitGfx
+    win/KitWindow
+    win/KitInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    g_elapsed <- 0.0
+    g_ticks <- 0
+    g_energy <- 1.0
+    g_paused <- false
+    g_mouse_x <- 0.5
+    g_mouse_y <- 0.5
+    g_entity_len <- 0
+
+    title = palette_asset.title.asSlice ()
+    win/KitWindow.setTitle title
+
+    c_orb = ecs/sdkRegisterComponent OrbitNode "demo.OrbitNode"
+    r_met = ecs/sdkRegisterResource DemoMetrics "demo.Metrics"
+    g_c_orbit_id <- c_orb.id.raw ()
+    g_r_metrics_id <- r_met.id.raw ()
+
+    want = if palette_asset.initial_entities > 16. U32 16 else palette_asset.initial_entities
+    i = local U32 0
+    while i < want.
+        e = ecs/KitEcs.spawn ()
+        fi = /refl/convert F32 i
+        node = OrbitNode{
+            .phase = fi * 0.5235988
+            .radius = 0.25 + fi * 0.05
+            .speed = palette_asset.wave_speed * (0.7 + fi * 0.08)
+        }
+        ecs/sdkAdd e c_orb node
+        g_entities[/instr/castWrap USize i] <- e
+        i <- i + 1
+    g_entity_len <- want
+    ecs/KitEcs.flush ()
+
+    ecs/sdkInsertResource r_met DemoMetrics{
+        .tick_count = 0
+        .entity_count = ecs/KitEcs.entityCount ()
+        .energy = 1.0
+        .mouse_x = 0.5
+        .mouse_y = 0.5
+    }
+
+    sh = gfx/registerShaderBlob wave_shader
+    ubo = gfx/KitGfx.createBuffer gfx/BufferDesc{
+        .size_bytes = /instr/castWrap U32 (/refl/sizeOf FrameUniforms)
+        .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
+    }
+    entries = local [
+        gfx/BindEntry{
+            .binding = 0
+            .kind = .uniform_buffer
+            .resource_id = ubo.raw ()
+            .offset = 0
+            .size = /instr/castWrap U32 (/refl/sizeOf FrameUniforms)
+        }
+    ]
+    bg = gfx/KitGfx.createBindGroup 0 entries[0 ..< 1]
+    pipe = gfx/KitGfx.createRenderPipeline gfx/RenderPipelineDesc{
+        .shader = sh
+        .color_format = .surface_preferred
+        .topology = .triangle_list
+        .blend = .opaque
+        .cull = .none
+    }
+
+    g_shader_id <- sh.raw ()
+    g_ubo_id <- ubo.raw ()
+    g_bind_group_id <- bg.raw ()
+    g_pipeline_id <- pipe.raw ()
+
+;;; Advance the ECS orbital simulation by `dt` seconds, sample input, update `FrameUniforms`, and return live entity count.
+public on_frame = fun dt: F32 -> U32 with [
+    ecs/KitEcs
+    gfx/KitGfx
+    win/KitWindow
+    win/KitInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when win/isKeyPressed win/key_space.
+        g_paused <- not g_paused
+    when win/isKeyPressed win/key_r.
+        g_elapsed <- 0.0
+        g_ticks <- 0
+
+    w = win/KitWindow.width ()
+    h = win/KitWindow.height ()
+    wf: F32 = if w > 0. /refl/convert F32 w else 1.0
+    hf: F32 = if h > 0. /refl/convert F32 h else 1.0
+    mx = /math/clamp (win/KitInput.mouseX () / wf) 0.0 1.0
+    my = /math/clamp (win/KitInput.mouseY () / hf) 0.0 1.0
+    g_mouse_x <- mx
+    g_mouse_y <- my
+
+    step_dt: F32 = if g_paused. 0.0 else /math/clamp dt 0.0 0.1
+    g_elapsed <- g_elapsed + step_dt
+    g_ticks <- g_ticks + 1
+
+    c_orb = (ecs/Component OrbitNode).fromId (ecs/ComponentId g_c_orbit_id)
+    acc = local F32 0.0
+    n = g_entity_len
+    i = local U32 0
+    while i < n.
+        e = g_entities[/instr/castWrap USize i]
+        when ecs/sdkRead e c_orb is val cur.
+            next_phase = cur.phase + step_dt * cur.speed
+            next_node = OrbitNode{
+                .phase = next_phase
+                .radius = cur.radius
+                .speed = cur.speed
+            }
+            _ = ecs/sdkWrite e c_orb next_node
+            acc <- acc + (0.5 + 0.5 * (/math/sin next_phase)) * cur.radius
+        i <- i + 1
+
+    energy = if n > 0. acc / (/refl/convert F32 n) * 2.4 else 1.0
+    g_energy <- energy
+    live_count = ecs/KitEcs.entityCount ()
+
+    r_met = (ecs/Resource DemoMetrics).fromId (ecs/ResourceId g_r_metrics_id)
+    ecs/sdkInsertResource r_met DemoMetrics{
+        .tick_count = g_ticks
+        .entity_count = live_count
+        .energy = energy
+        .mouse_x = mx
+        .mouse_y = my
+    }
+
+    sw = gfx/KitGfx.surfaceWidth ()
+    sh = gfx/KitGfx.surfaceHeight ()
+    aspect: F32 = if sw > 0, sh > 0. (/refl/convert F32 sw) / (/refl/convert F32 sh) else wf / hf
+    u = FrameUniforms{
+        .time = g_elapsed * palette_asset.wave_speed
+        .aspect = aspect
+        .mouse_x = mx
+        .mouse_y = my
+        .color_a = palette_asset.color_a
+        .color_b = palette_asset.color_b
+        .energy = energy
+        .entity_count = /refl/convert F32 live_count
+        .paused = if g_paused. 1.0 else 0.0
+        .pad = 0.0
+    }
+    gfx/writeUniform (gfx/BufferHandle g_ubo_id) 0 u
+    live_count
+
+;;; Encode the fullscreen wave render pass using the inline SPIR-V shader pipeline and uniform bind group.
+public on_render = fun _time_s: F32 -> () with [
+    ecs/KitEcs
+    gfx/KitGfx
+    win/KitWindow
+    win/KitInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    cc = palette_asset.clear_color
+    pass = gfx/RenderPassDesc{
+        .target = gfx/TextureHandle.swapchain
+        .load_op = .clear
+        .store_op = .store
+        .clear_r = cc[0]
+        .clear_g = cc[1]
+        .clear_b = cc[2]
+        .clear_a = cc[3]
+    }
+    gfx/withRenderPass pass. fun ().
+        gfx/KitGfx.setPipeline (gfx/PipelineHandle g_pipeline_id)
+        gfx/KitGfx.setBindGroup 0 (gfx/BindGroupHandle g_bind_group_id)
+        gfx/KitGfx.draw 3 1 0 0
+
+;;; Release GPU resources owned by this mod on graceful unload.
+public on_unload = fun () -> () with [
+    ecs/KitEcs
+    gfx/KitGfx
+    win/KitWindow
+    win/KitInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when g_pipeline_id != 0.
+        gfx/KitGfx.destroyPipeline (gfx/PipelineHandle g_pipeline_id)
+        g_pipeline_id <- 0
+    when g_bind_group_id != 0.
+        gfx/KitGfx.destroyBindGroup (gfx/BindGroupHandle g_bind_group_id)
+        g_bind_group_id <- 0
+    when g_ubo_id != 0.
+        gfx/KitGfx.destroyBuffer (gfx/BufferHandle g_ubo_id)
+        g_ubo_id <- 0
+    when g_shader_id != 0.
+        gfx/KitGfx.destroyShader (gfx/ShaderHandle g_shader_id)
+        g_shader_id <- 0
+
+;;; Re-entrant `around` Hook Chain interceptor demonstrating `effect [/attr/abi "tess.hook"]` across Wasm.
+public hook_energy_around = fun tok: U32, base_energy: I32 -> I32 with [/ext/HookNext].
+    boosted = /ext/callNext I32 tok (base_energy + 5)
+    boosted * 2
+
+;;; Trusted native plugin callback table exposing the exact same lifecycle functions without Wasm glue.
+protected trustedCallbacks = fun () -> gfx/TrustedPluginCallbacks.
+    gfx/TrustedPluginCallbacks{
+        .id = "kit.demo.wave"
+        .on_load = @on_load
+        .on_frame = @on_frame
+        .on_render = @on_render
+        .on_unload = @on_unload
+    }
+
+test demo_mod_trusted_native_plugin_parity = fun () -> () with [
+    /mem/ReadWrite 'C
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /mem/ReadWrite 'Shared
+        /host/Interop
+        /ctrl/Err
+    ].
+        /testing/expectEqual (U32 24) (asset_title_len ())
+        /testing/expectEqual (U32 12) (asset_initial_entities ())
+        /testing/expect. /str/eql (palette_asset.title.asSlice ()) "Tess Kit WebGPU Wave Mod"
+
+        world = local (ecs/World 'C 'C).initWithId (ecs/WorldId 1)
+        defer (world.deinit () catch ())
+        rec = local (gfx/GfxRecorder 'C).init 960 540
+        defer rec.deinit ()
+        wstate = local win/WindowState.fromConfig win/WindowConfig{
+            .title = "initial"
+            .width = 960
+            .height = 540
+            .platform = .null_headless
+        }
+
+        ctx = gfx/makeHostContext @world @rec @wstate
+        cbs = trustedCallbacks ()
+
+        gfx/invokeTrustedLoad ctx cbs
+        /testing/expect. wstate.title.eqlSlice "Tess Kit WebGPU Wave Mod"
+        /testing/expectEqual (U32 12) (world.entityCount ())
+        /testing/expectEqual (U32 1) (rec.aliveShaderCount ())
+
+        wstate.input.setMousePos 240.0 135.0
+        n1 = gfx/invokeTrustedFrame ctx cbs 0.016
+        /testing/expectEqual (U32 12) n1
+        /testing/expectEqual (USize 64) (rec.lastWriteBytes ()).len
+
+        gfx/invokeTrustedRender ctx cbs 0.016
+        /testing/expectEqual (U32 1) rec.draw_count
+
+        wstate.input.setKey win/key_space true
+        _ = gfx/invokeTrustedFrame ctx cbs 0.016
+        wstate.input.clearFrameTransitions ()
+        wstate.input.setKey win/key_r true
+        _ = gfx/invokeTrustedFrame ctx cbs 0.016
+
+        r_met = world.registerResource DemoMetrics "demo.Metrics"
+        met = world.getResource r_met orelse unreachable
+        /testing/expectEqual (U32 1) met.tick_count
+        /testing/expectEqual (U32 12) met.entity_count
+
+        gfx/invokeTrustedUnload ctx cbs
+        /testing/expectEqual (U32 0) (rec.aliveShaderCount ())

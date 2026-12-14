@@ -1,0 +1,101 @@
+;;; Compiler-lowered boundary effects (`"kit.window"` and `"kit.input"`) and freestanding
+;;; `WindowState` handlers for portable desktop and browser applications.
+
+wt = ~/window/types
+
+;;; Compiler-lowered boundary effect (`"kit.window"`) exposing portable window queries and controls.
+public KitWindow = effect [/attr/abi "kit.window"].
+    ;;; Return the logical window width in screen coordinates / CSS pixels.
+    width : fun () -> U32
+    ;;; Return the logical window height in screen coordinates / CSS pixels.
+    height : fun () -> U32
+    ;;; Return the physical framebuffer width in pixels.
+    framebufferWidth : fun () -> U32
+    ;;; Return the physical framebuffer height in pixels.
+    framebufferHeight : fun () -> U32
+    ;;; Return the current display DPI content scale factor (`>= 1.0`).
+    contentScale : fun () -> F32
+    ;;; Return `true` when the user or host has requested the window to close.
+    shouldClose : fun () -> Bool
+    ;;; Signal that the window should close at the end of the current frame.
+    requestClose : fun () -> ()
+    ;;; Update the window title (or HTML document title in browser hosts).
+    setTitle : fun title: ptr $R slice U8 -> () with [/mem/Read R]
+    ;;; Poll pending OS or browser window/input events.
+    pollEvents : fun () -> ()
+
+;;; Compiler-lowered boundary effect (`"kit.input"`) exposing portable keyboard and pointer input.
+public KitInput = effect [/attr/abi "kit.input"].
+    ;;; Return `true` while `key` is currently held down.
+    isKeyDown : fun key: wt/KeyCode -> Bool
+    ;;; Return `true` on the frame `key` transitioned from released to pressed.
+    isKeyPressed : fun key: wt/KeyCode -> Bool
+    ;;; Return the pointer horizontal position in logical window coordinates.
+    mouseX : fun () -> F32
+    ;;; Return the pointer vertical position in logical window coordinates.
+    mouseY : fun () -> F32
+    ;;; Return `true` while mouse button `btn` is held down.
+    isMouseDown : fun btn: wt/MouseButton -> Bool
+    ;;; Return the accumulated vertical scroll wheel delta for the current frame.
+    scrollY : fun () -> F32
+
+;;; Return the logical window dimensions `[width, height]` via `KitWindow`.
+public windowSize = fun () -> /math/UVec2 with [KitWindow].
+    [KitWindow.width (), KitWindow.height ()]
+
+;;; Return the physical framebuffer dimensions `[width, height]` via `KitWindow`.
+public framebufferSize = fun () -> /math/UVec2 with [KitWindow].
+    [KitWindow.framebufferWidth (), KitWindow.framebufferHeight ()]
+
+;;; Return the current pointer position `[x, y]` via `KitInput`.
+public mousePos = fun () -> /math/Vec2 with [KitInput].
+    [KitInput.mouseX (), KitInput.mouseY ()]
+
+;;; Return `true` while `key` is held down via `KitInput`.
+public isKeyDown = fun key: wt/KeyCode -> Bool with [KitInput].
+    KitInput.isKeyDown key
+
+;;; Return `true` on the frame `key` was freshly pressed via `KitInput`.
+public isKeyPressed = fun key: wt/KeyCode -> Bool with [KitInput].
+    KitInput.isKeyPressed key
+
+;;; Return `true` while mouse button `btn` is held down via `KitInput`.
+public isMouseDown = fun btn: wt/MouseButton -> Bool with [KitInput].
+    KitInput.isMouseDown btn
+
+;;; Return the accumulated vertical scroll wheel delta for the current frame via `KitInput`.
+public scrollY = fun () -> F32 with [KitInput].
+    KitInput.scrollY ()
+
+;;; Discharge both `KitWindow` and `KitInput` against a freestanding `WindowState`.
+public runWithWindowState = fun
+    state: ptr $Rw wt/WindowState
+    body: fun () -> $Out with [KitWindow, KitInput, ...$Rest]
+-> Out with [/mem/ReadWrite Rw, ...Rest].
+    do body () where
+        KitWindow.width () => state.width
+        KitWindow.height () => state.height
+        KitWindow.framebufferWidth () => state.fb_width
+        KitWindow.framebufferHeight () => state.fb_height
+        KitWindow.contentScale () => state.content_scale
+        KitWindow.shouldClose () => state.should_close
+        KitWindow.requestClose () => do
+            state.should_close <- true
+        KitWindow.setTitle title => do
+            state.setTitle title
+        KitWindow.pollEvents () => do
+            state.poll_count <- state.poll_count + 1
+        KitInput.isKeyDown key => state.input.isKeyDown key
+        KitInput.isKeyPressed key => state.input.isKeyPressed key
+        KitInput.mouseX () => state.input.mouse_x
+        KitInput.mouseY () => state.input.mouse_y
+        KitInput.isMouseDown btn => state.input.isMouseDown btn
+        KitInput.scrollY () => state.input.scroll_y
+
+;;; Run a windowing operation requiring `/thread/Affinity 'Main`, enforcing main-thread execution at compile time.
+public runWindowOnMainThread = fun
+    state: ptr $Rw wt/WindowState
+    body: fun () -> $Out with [KitWindow, KitInput, /thread/Affinity 'Main, ...$Rest]
+-> Out with [/mem/ReadWrite Rw, /thread/Affinity 'Main, ...Rest].
+    (/thread/Affinity 'Main).check ()
+    runWithWindowState state body

@@ -1,0 +1,329 @@
+;;; Direct C-ABI bindings to vendored GLFW 3.4 (`kit/deps/glfw/`).
+;;;
+;;; Unused symbols are eliminated automatically by Tess DCE on `wasm32` and headless builds
+;;; that do not link `libglfw.a`.
+
+;;; Opaque GLFW monitor handle.
+public GLFWmonitor = newtype Opaque
+;;; Opaque GLFW window handle.
+public GLFWwindow = newtype Opaque
+
+;;; GLFW major version constant (`3`).
+public GLFW_VERSION_MAJOR : I32 = 3
+;;; GLFW minor version constant (`4`).
+public GLFW_VERSION_MINOR : I32 = 4
+;;; GLFW revision version constant (`0`).
+public GLFW_VERSION_REVISION : I32 = 0
+
+;;; GLFW boolean true (`1`).
+public GLFW_TRUE : I32 = 1
+;;; GLFW boolean false (`0`).
+public GLFW_FALSE : I32 = 0
+
+;;; Key or mouse button release action (`0`).
+public GLFW_RELEASE : I32 = 0
+;;; Key or mouse button press action (`1`).
+public GLFW_PRESS : I32 = 1
+;;; Key repeat action (`2`).
+public GLFW_REPEAT : I32 = 2
+
+;;; Init hint selecting the runtime windowing platform.
+public GLFW_PLATFORM : I32 = 0x00050003
+;;; Automatic platform selection.
+public GLFW_ANY_PLATFORM : I32 = 0x00060000
+;;; Windows Win32 platform.
+public GLFW_PLATFORM_WIN32 : I32 = 0x00060001
+;;; macOS Cocoa platform.
+public GLFW_PLATFORM_COCOA : I32 = 0x00060002
+;;; Linux Wayland platform.
+public GLFW_PLATFORM_WAYLAND : I32 = 0x00060003
+;;; Linux X11 platform.
+public GLFW_PLATFORM_X11 : I32 = 0x00060004
+;;; Headless Null platform (no display server required).
+public GLFW_PLATFORM_NULL : I32 = 0x00060005
+
+;;; Window hint selecting the client graphics API.
+public GLFW_CLIENT_API : I32 = 0x00022001
+;;; Disable OpenGL context creation (required for Vulkan / custom swapchains).
+public GLFW_NO_API : I32 = 0
+
+;;; Window focus creation hint.
+public GLFW_FOCUSED : I32 = 0x00020001
+;;; Window resizable creation hint.
+public GLFW_RESIZABLE : I32 = 0x00020003
+;;; Window visibility creation hint.
+public GLFW_VISIBLE : I32 = 0x00020004
+;;; Window OS decorations creation hint.
+public GLFW_DECORATED : I32 = 0x00020005
+;;; Window auto-iconify creation hint.
+public GLFW_AUTO_ICONIFY : I32 = 0x00020006
+;;; Window always-on-top creation hint.
+public GLFW_FLOATING : I32 = 0x00020007
+;;; Window maximized creation hint.
+public GLFW_MAXIMIZED : I32 = 0x00020008
+;;; Window center-cursor creation hint.
+public GLFW_CENTER_CURSOR : I32 = 0x00020009
+;;; Window transparent framebuffer creation hint.
+public GLFW_TRANSPARENT_FRAMEBUFFER : I32 = 0x0002000A
+;;; Window focus-on-show creation hint.
+public GLFW_FOCUS_ON_SHOW : I32 = 0x0002000C
+;;; Window mouse passthrough creation hint.
+public GLFW_MOUSE_PASSTHROUGH : I32 = 0x0002000D
+;;; Window initial X coordinate creation hint.
+public GLFW_POSITION_X : I32 = 0x0002000E
+;;; Window initial Y coordinate creation hint.
+public GLFW_POSITION_Y : I32 = 0x0002000F
+;;; Scale window to monitor DPI creation hint.
+public GLFW_SCALE_TO_MONITOR : I32 = 0x0002200C
+;;; Scale framebuffer to monitor content scale creation hint.
+public GLFW_SCALE_FRAMEBUFFER : I32 = 0x0002200D
+;;; macOS Cocoa graphics switching creation hint.
+public GLFW_COCOA_GRAPHICS_SWITCHING : I32 = 0x00023003
+;;; macOS Cocoa frame autosave string hint.
+public GLFW_COCOA_FRAME_NAME : I32 = 0x00023002
+;;; Linux X11 `WM_CLASS` class string hint.
+public GLFW_X11_CLASS_NAME : I32 = 0x00024001
+;;; Linux X11 `WM_CLASS` instance string hint.
+public GLFW_X11_INSTANCE_NAME : I32 = 0x00024002
+;;; Win32 Alt+Space keyboard menu hint.
+public GLFW_WIN32_KEYBOARD_MENU : I32 = 0x00025001
+;;; Win32 `STARTUPINFO` show-default hint.
+public GLFW_WIN32_SHOWDEFAULT : I32 = 0x00025002
+;;; Linux Wayland `xdg_toplevel` `app_id` string hint.
+public GLFW_WAYLAND_APP_ID : I32 = 0x00026001
+
+;;; GLFW Space key code.
+public GLFW_KEY_SPACE : I32 = 32
+;;; GLFW digit `0` key code.
+public GLFW_KEY_0 : I32 = 48
+;;; GLFW digit `1` key code.
+public GLFW_KEY_1 : I32 = 49
+;;; GLFW digit `2` key code.
+public GLFW_KEY_2 : I32 = 50
+;;; GLFW digit `3` key code.
+public GLFW_KEY_3 : I32 = 51
+;;; GLFW digit `4` key code.
+public GLFW_KEY_4 : I32 = 52
+;;; GLFW digit `5` key code.
+public GLFW_KEY_5 : I32 = 53
+;;; GLFW digit `6` key code.
+public GLFW_KEY_6 : I32 = 54
+;;; GLFW digit `7` key code.
+public GLFW_KEY_7 : I32 = 55
+;;; GLFW digit `8` key code.
+public GLFW_KEY_8 : I32 = 56
+;;; GLFW digit `9` key code.
+public GLFW_KEY_9 : I32 = 57
+;;; GLFW letter `A` key code.
+public GLFW_KEY_A : I32 = 65
+;;; GLFW letter `D` key code.
+public GLFW_KEY_D : I32 = 68
+;;; GLFW letter `E` key code.
+public GLFW_KEY_E : I32 = 69
+;;; GLFW letter `H` key code.
+public GLFW_KEY_H : I32 = 72
+;;; GLFW letter `J` key code.
+public GLFW_KEY_J : I32 = 74
+;;; GLFW letter `K` key code.
+public GLFW_KEY_K : I32 = 75
+;;; GLFW letter `L` key code.
+public GLFW_KEY_L : I32 = 76
+;;; GLFW letter `P` key code.
+public GLFW_KEY_P : I32 = 80
+;;; GLFW letter `R` key code.
+public GLFW_KEY_R : I32 = 82
+;;; GLFW letter `S` key code.
+public GLFW_KEY_S : I32 = 83
+;;; GLFW letter `W` key code.
+public GLFW_KEY_W : I32 = 87
+;;; GLFW Escape key code.
+public GLFW_KEY_ESCAPE : I32 = 256
+;;; GLFW Enter key code.
+public GLFW_KEY_ENTER : I32 = 257
+;;; GLFW Tab key code.
+public GLFW_KEY_TAB : I32 = 258
+;;; GLFW Right Arrow key code.
+public GLFW_KEY_RIGHT : I32 = 262
+;;; GLFW Left Arrow key code.
+public GLFW_KEY_LEFT : I32 = 263
+;;; GLFW Down Arrow key code.
+public GLFW_KEY_DOWN : I32 = 264
+;;; GLFW Up Arrow key code.
+public GLFW_KEY_UP : I32 = 265
+;;; GLFW Left Shift key code.
+public GLFW_KEY_LEFT_SHIFT : I32 = 340
+;;; GLFW Left Control key code.
+public GLFW_KEY_LEFT_CONTROL : I32 = 341
+;;; GLFW Left Alt key code.
+public GLFW_KEY_LEFT_ALT : I32 = 342
+;;; GLFW Right Shift key code.
+public GLFW_KEY_RIGHT_SHIFT : I32 = 344
+;;; GLFW Right Control key code.
+public GLFW_KEY_RIGHT_CONTROL : I32 = 345
+;;; GLFW Right Alt key code.
+public GLFW_KEY_RIGHT_ALT : I32 = 346
+
+;;; GLFW primary mouse button (`0`).
+public GLFW_MOUSE_BUTTON_1 : I32 = 0
+;;; GLFW secondary mouse button (`1`).
+public GLFW_MOUSE_BUTTON_2 : I32 = 1
+;;; GLFW middle mouse button (`2`).
+public GLFW_MOUSE_BUTTON_3 : I32 = 2
+
+;;; Initialize the GLFW library.
+public glfwInit = external "c"/"glfwInit" fun () -> I32 with [/host/Interop]
+
+;;; Terminate the GLFW library and free all remaining windows and cursors.
+public glfwTerminate = external "c"/"glfwTerminate" fun () -> () with [/host/Interop]
+
+;;; Set an initialization hint before calling `glfwInit`.
+public glfwInitHint = external "c"/"glfwInitHint" fun hint: I32, value: I32 -> () with [
+    /host/Interop
+]
+
+;;; Retrieve the runtime GLFW library version `(major, minor, rev)`.
+public glfwGetVersion =
+    external "c"/"glfwGetVersion"
+        fun major: opt ptr 'C I32, minor: opt ptr 'C I32, rev: opt ptr 'C I32 -> ()
+        with [/host/Interop]
+
+;;; Retrieve and clear the last GLFW error code and optional description pointer.
+public glfwGetError =
+    external "c"/"glfwGetError"
+        fun description: opt ptr 'C (opt ptr 'C buffer [/attr/sentinel 0] U8) -> I32
+        with [/host/Interop]
+
+;;; Return the active GLFW runtime platform constant (`GLFW_PLATFORM_*`).
+public glfwGetPlatform = external "c"/"glfwGetPlatform" fun () -> I32 with [/host/Interop]
+
+;;; Return `GLFW_TRUE` when GLFW was compiled with support for `platform`.
+public glfwPlatformSupported = external "c"/"glfwPlatformSupported" fun platform: I32 -> I32 with [
+    /host/Interop
+]
+
+;;; Reset all window creation hints to their defaults.
+public glfwDefaultWindowHints = external "c"/"glfwDefaultWindowHints" fun () -> () with [
+    /host/Interop
+]
+
+;;; Set an integer window creation hint.
+public glfwWindowHint = external "c"/"glfwWindowHint" fun hint: I32, value: I32 -> () with [
+    /host/Interop
+]
+
+;;; Set a null-terminated UTF-8 string window creation hint.
+public glfwWindowHintString =
+    external "c"/"glfwWindowHintString"
+        fun hint: I32, value: opt ptr 'C buffer [/attr/sentinel 0] U8 -> ()
+        with [/host/Interop]
+
+;;; Create a desktop window and return its handle, or `null` on failure.
+public glfwCreateWindow =
+    external "c"/"glfwCreateWindow"
+        fun
+            width: I32
+            height: I32
+            title: opt ptr 'C buffer [/attr/sentinel 0] U8
+            monitor: opt ptr 'C GLFWmonitor
+            share: opt ptr 'C GLFWwindow
+        -> opt ptr 'C GLFWwindow
+        with [/host/Interop]
+
+;;; Destroy a previously created GLFW window.
+public glfwDestroyWindow = external "c"/"glfwDestroyWindow" fun window: opt ptr 'C GLFWwindow -> ()
+    with [/host/Interop]
+
+;;; Make a hidden window visible.
+public glfwShowWindow = external "c"/"glfwShowWindow" fun window: opt ptr 'C GLFWwindow -> () with [
+    /host/Interop
+]
+
+;;; Hide a visible window.
+public glfwHideWindow = external "c"/"glfwHideWindow" fun window: opt ptr 'C GLFWwindow -> () with [
+    /host/Interop
+]
+
+;;; Minimize (iconify) a window.
+public glfwIconifyWindow = external "c"/"glfwIconifyWindow" fun window: opt ptr 'C GLFWwindow -> ()
+    with [/host/Interop]
+
+;;; Return `GLFW_TRUE` when the close flag is set on `window`.
+public glfwWindowShouldClose =
+    external "c"/"glfwWindowShouldClose"
+        fun window: opt ptr 'C GLFWwindow -> I32
+        with [/host/Interop]
+
+;;; Set the close flag on `window`.
+public glfwSetWindowShouldClose =
+    external "c"/"glfwSetWindowShouldClose"
+        fun window: opt ptr 'C GLFWwindow, value: I32 -> ()
+        with [/host/Interop]
+
+;;; Update the title of `window` from a null-terminated UTF-8 string.
+public glfwSetWindowTitle =
+    external "c"/"glfwSetWindowTitle"
+        fun window: opt ptr 'C GLFWwindow, title: opt ptr 'C buffer [/attr/sentinel 0] U8 -> ()
+        with [/host/Interop]
+
+;;; Resize `window` to `(width, height)` in screen coordinates.
+public glfwSetWindowSize =
+    external "c"/"glfwSetWindowSize"
+        fun window: opt ptr 'C GLFWwindow, width: I32, height: I32 -> ()
+        with [/host/Interop]
+
+;;; Query the logical window size in screen coordinates.
+public glfwGetWindowSize =
+    external "c"/"glfwGetWindowSize"
+        fun window: opt ptr 'C GLFWwindow, width: opt ptr 'C I32, height: opt ptr 'C I32 -> ()
+        with [/host/Interop]
+
+;;; Query the physical framebuffer size in pixels.
+public glfwGetFramebufferSize =
+    external "c"/"glfwGetFramebufferSize"
+        fun window: opt ptr 'C GLFWwindow, width: opt ptr 'C I32, height: opt ptr 'C I32 -> ()
+        with [/host/Interop]
+
+;;; Query the display content scale `(xscale, yscale)` for `window`.
+public glfwGetWindowContentScale =
+    external "c"/"glfwGetWindowContentScale"
+        fun window: opt ptr 'C GLFWwindow, xscale: opt ptr 'C F32, yscale: opt ptr 'C F32 -> ()
+        with [/host/Interop]
+
+;;; Process all pending OS window and input events without blocking.
+public glfwPollEvents = external "c"/"glfwPollEvents" fun () -> () with [/host/Interop]
+
+;;; Query the last reported state of keyboard `key` on `window`.
+public glfwGetKey = external "c"/"glfwGetKey" fun window: opt ptr 'C GLFWwindow, key: I32 -> I32
+    with [/host/Interop]
+
+;;; Query the last reported state of mouse `button` on `window`.
+public glfwGetMouseButton =
+    external "c"/"glfwGetMouseButton"
+        fun window: opt ptr 'C GLFWwindow, button: I32 -> I32
+        with [/host/Interop]
+
+;;; Query the pointer cursor coordinates `(xpos, ypos)` relative to the content area of `window`.
+public glfwGetCursorPos =
+    external "c"/"glfwGetCursorPos"
+        fun window: opt ptr 'C GLFWwindow, xpos: opt ptr 'C F64, ypos: opt ptr 'C F64 -> ()
+        with [/host/Interop]
+
+;;; Return `GLFW_TRUE` when a Vulkan loader and ICD were dynamically found by GLFW.
+public glfwVulkanSupported = external "c"/"glfwVulkanSupported" fun () -> I32 with [/host/Interop]
+
+;;; Return the required Vulkan instance extension names and write their count to `count`.
+public glfwGetRequiredInstanceExtensions =
+    external "c"/"glfwGetRequiredInstanceExtensions"
+        fun count: opt ptr 'C U32 -> opt ptr 'C buffer (opt ptr 'C buffer [/attr/sentinel 0] U8)
+        with [/host/Interop]
+
+;;; Create a Vulkan `VkSurfaceKHR` for `window` using opaque C pointers (avoids coupling `kit` to Vulkan headers).
+public glfwCreateWindowSurface =
+    external "c"/"glfwCreateWindowSurface"
+        fun
+            vk_instance: opt ptr 'C Opaque
+            window: opt ptr 'C GLFWwindow
+            allocator: opt ptr 'C Opaque
+            surface: opt ptr 'C (opt ptr 'C Opaque)
+        -> I32
+        with [/host/Interop]

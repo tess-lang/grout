@@ -2,7 +2,356 @@
 ;;;
 ;;; Usage:
 ;;;   tess build --manifest kit/package.tess --list-steps
-;;;   tess build --manifest kit/package.tess [test|test-native|test-wasm|check|fmt-check]
+;;;   tess build --manifest kit/package.tess [test|test-native|test-wasm|test-native-so|glfw|test-glfw|web-host|test-web-host|check|fmt-check]
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private glfw_common_srcs : array 13 (ptr 'Constant slice U8) = [
+    "context.c", "egl_context.c", "init.c", "input.c", "monitor.c"
+    "null_init.c", "null_joystick.c", "null_monitor.c", "null_window.c"
+    "osmesa_context.c", "platform.c", "vulkan.c", "window.c"
+]
+
+private glfw_linux_srcs : array 13 (ptr 'Constant slice U8) = [
+    "linux_joystick.c", "posix_module.c", "posix_poll.c", "posix_thread.c"
+    "posix_time.c", "xkb_unicode.c", "glx_context.c"
+    "x11_init.c", "x11_monitor.c", "x11_window.c"
+    "wl_init.c", "wl_monitor.c", "wl_window.c"
+]
+
+private glfw_macos_srcs : array 8 (ptr 'Constant slice U8) = [
+    "cocoa_init.m", "cocoa_joystick.m", "cocoa_monitor.m", "cocoa_window.m"
+    "cocoa_time.c", "nsgl_context.m", "posix_module.c", "posix_thread.c"
+]
+
+private glfw_win32_srcs : array 8 (ptr 'Constant slice U8) = [
+    "win32_init.c", "win32_joystick.c", "win32_module.c", "win32_monitor.c"
+    "win32_thread.c", "win32_time.c", "win32_window.c", "wgl_context.c"
+]
+
+private compileGlfwObj = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    host_os: /host/HostOs
+    glfw_inc: ptr $Ri slice U8
+    glfw_src_dir: ptr $Rs slice U8
+    x11_dir: ptr $Rx slice U8
+    wl_dir: ptr $Rw slice U8
+    wlp_dir: ptr $Rp slice U8
+    obj_dir: ptr $Ro slice U8
+    sname: ptr 'Constant slice U8
+    objs: ptr $Rl (/mem/ArrayList R (OwnedStr R))
+-> () with [
+    /mem/Read Ri
+    /mem/Read Rs
+    /mem/Read Rx
+    /mem/Read Rw
+    /mem/Read Rp
+    /mem/Read Ro
+    /mem/ReadWrite Rl
+    ...(/build/NativeBuildEffects R)
+].
+    stem = sname[0 ..< (sname.len - 2)]
+    src_p = /fs/pathJoin R glfw_src_dir sname
+    defer when src_p.len > 0. /mem/free src_p
+    obj_p = local (OwnedStr R).empty
+    unwind defer obj_p.deinit ()
+    obj_p.appendSlice obj_dir
+    obj_p.append (U8 '/')
+    obj_p.appendSlice stem
+    obj_p.appendSlice ".o"
+
+    cc = local (/process/Command R).init (ctx.resolveCc ())
+    defer cc.deinit ()
+    cc.arg "-O2"
+    if host_os == .macos.
+        cc.arg "-D_GLFW_COCOA=1"
+    else if host_os == .windows.
+        cc.arg "-D_GLFW_WIN32=1"
+    else
+        cc.arg "-D_GLFW_X11=1"
+        cc.arg "-D_GLFW_WAYLAND=1"
+    cc.arg "-I"
+    cc.arg glfw_inc
+    when host_os == .linux.
+        cc.arg "-isystem"
+        cc.arg x11_dir
+        cc.arg "-isystem"
+        cc.arg wl_dir
+        cc.arg "-isystem"
+        cc.arg wlp_dir
+    cc.arg "-c"
+    cc.arg src_p
+    cc.arg "-o"
+    cc.arg (obj_p.slice ())
+    ctx.runChecked @cc "failed to compile vendored GLFW 3.4 source"
+    objs.append obj_p
+
+private buildGlfw = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    lib_file = local ctx.outPath "lib/libglfw.a"
+    defer lib_file.deinit ()
+    hdr_file = local ctx.outPath "include/GLFW/glfw3.h"
+    defer hdr_file.deinit ()
+    src_hdr = local ctx.path "deps/glfw/include/GLFW/glfw3.h"
+    defer src_hdr.deinit ()
+    src_init = local ctx.path "deps/glfw/src/init.c"
+    defer src_init.deinit ()
+    build_src = local ctx.path "build.tess"
+    defer build_src.deinit ()
+
+    ins = local [src_hdr.slice (), src_init.slice (), build_src.slice ()]
+    when /fs/exists R (hdr_file.slice ()) and not ctx.isStaleOne (lib_file.slice ()) ins[0 ..< 3].
+        return
+
+    ctx.log "Building vendored GLFW 3.4 static library -> kit/tess-out/lib/libglfw.a"
+    lib_dir = local ctx.outPath "lib"
+    defer lib_dir.deinit ()
+    inc_dir = local ctx.outPath "include"
+    defer inc_dir.deinit ()
+    obj_dir = local ctx.outPath "tmp/glfw-obj"
+    defer obj_dir.deinit ()
+    /fs/mkdir R (lib_dir.slice ())
+    /fs/mkdir R (inc_dir.slice ())
+    /fs/removeTree R (obj_dir.slice ()) catch false
+    /fs/mkdir R (obj_dir.slice ())
+
+    glfw_inc = local ctx.path "deps/glfw/include"
+    defer glfw_inc.deinit ()
+    glfw_src_dir = local ctx.path "deps/glfw/src"
+    defer glfw_src_dir.deinit ()
+    x11_dir = local ctx.path "deps/glfw/linux-headers/x11"
+    defer x11_dir.deinit ()
+    wl_dir = local ctx.path "deps/glfw/linux-headers/wayland"
+    defer wl_dir.deinit ()
+    wlp_dir = local ctx.path "deps/glfw/linux-headers/wayland-protocols"
+    defer wlp_dir.deinit ()
+
+    objs = local (/mem/ArrayList R (OwnedStr R)).empty
+    defer do
+        sl = objs.slice ()
+        k = local USize 0
+        while k < sl.len.
+            sl[k].deinit ()
+            k <- k + 1
+        objs.deinit ()
+
+    host_os = /host/os ()
+    ci = local USize 0
+    while ci < 13.
+        compileGlfwObj ctx host_os (glfw_inc.slice ()) (glfw_src_dir.slice ()) (x11_dir.slice ()) (wl_dir.slice ()) (wlp_dir.slice ()) (obj_dir.slice ()) glfw_common_srcs[ci] @objs
+        ci <- ci + 1
+
+    if host_os == .macos.
+        mi = local USize 0
+        while mi < 8.
+            compileGlfwObj ctx host_os (glfw_inc.slice ()) (glfw_src_dir.slice ()) (x11_dir.slice ()) (wl_dir.slice ()) (wlp_dir.slice ()) (obj_dir.slice ()) glfw_macos_srcs[mi] @objs
+            mi <- mi + 1
+    else if host_os == .windows.
+        wi = local USize 0
+        while wi < 8.
+            compileGlfwObj ctx host_os (glfw_inc.slice ()) (glfw_src_dir.slice ()) (x11_dir.slice ()) (wl_dir.slice ()) (wlp_dir.slice ()) (obj_dir.slice ()) glfw_win32_srcs[wi] @objs
+            wi <- wi + 1
+    else
+        li = local USize 0
+        while li < 13.
+            compileGlfwObj ctx host_os (glfw_inc.slice ()) (glfw_src_dir.slice ()) (x11_dir.slice ()) (wl_dir.slice ()) (wlp_dir.slice ()) (obj_dir.slice ()) glfw_linux_srcs[li] @objs
+            li <- li + 1
+
+    car = local (/process/Command R).init (ctx.resolveAr ())
+    defer car.deinit ()
+    car.arg "rcs"
+    car.arg (lib_file.slice ())
+    oi = local USize 0
+    while oi < objs.len ().
+        car.arg (objs[oi].slice ())
+        oi <- oi + 1
+    ctx.runChecked @car "failed to archive vendored libglfw.a"
+
+    glfw_hdr_src = local ctx.path "deps/glfw/include/GLFW"
+    defer glfw_hdr_src.deinit ()
+    glfw_hdr_dst = local ctx.outPath "include/GLFW"
+    defer glfw_hdr_dst.deinit ()
+    /fs/copyDirRecursive R (glfw_hdr_src.slice ()) (glfw_hdr_dst.slice ())
+
+private testGlfw = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running native vendored GLFW 3.4 smoke integration test"
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    drv_src = local ctx.path "test/fixtures/glfw_smoke_driver.tess"
+    defer drv_src.deinit ()
+    lib_dir = local ctx.outPath "lib"
+    defer lib_dir.deinit ()
+    bin_dir = local ctx.outPath "bin"
+    defer bin_dir.deinit ()
+    /fs/mkdir R (bin_dir.slice ())
+
+    host_os = /host/os ()
+    drv_bin = local ctx.outPath (if host_os == .windows. "bin/glfw_smoke_driver.exe" else "bin/glfw_smoke_driver")
+    defer drv_bin.deinit ()
+
+    cb = local ctx.tessCmd ()
+    defer cb.deinit ()
+    cb.arg "build"
+    cb.arg "--no-build-script"
+    cb.arg "--target=native"
+    cb.arg "--manifest"
+    cb.arg (man_p.slice ())
+    ctx.addStdlibFlag @cb
+    cb.arg "-L"
+    cb.arg (lib_dir.slice ())
+    cb.arg "-l"
+    cb.arg "glfw"
+    if host_os == .linux.
+        cb.arg "-l"
+        cb.arg "dl"
+        cb.arg "-l"
+        cb.arg "pthread"
+        cb.arg "-l"
+        cb.arg "m"
+    else when host_os == .windows.
+        cb.arg "-l"
+        cb.arg "gdi32"
+        cb.arg "-l"
+        cb.arg "user32"
+        cb.arg "-l"
+        cb.arg "kernel32"
+        cb.arg "-l"
+        cb.arg "shell32"
+    cb.arg "-o"
+    cb.arg (drv_bin.slice ())
+    cb.arg (drv_src.slice ())
+    cb.setCwd (ctx.rootDir ())
+    ctx.runChecked @cb "failed to compile glfw_smoke_driver against vendored libglfw.a"
+
+    cr = local (/process/Command R).init (drv_bin.slice ())
+    defer cr.deinit ()
+    cr.setCwd (ctx.rootDir ())
+    ctx.runChecked @cr "vendored GLFW 3.4 smoke test failed"
+
+private copyIfStale = fun
+    ctx: ptr $R (/build/BuildCtx R)
+    src: ptr $Rs slice U8
+    dst: ptr $Rd slice U8
+-> () with [/mem/Read Rs, /mem/Read Rd, ...(/build/NativeBuildEffects R)].
+    ins = local [src]
+    when ctx.isStaleOne dst ins[0 ..< 1].
+        /fs/copyFile R src dst
+
+private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Building WebGPU host demo -> kit/tess-out/web-host/"
+    out_dir = local ctx.outPath "web-host"
+    defer out_dir.deinit ()
+    /fs/mkdir R (out_dir.slice ())
+
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    mod_src = local ctx.path "examples/web-host/demo_mod.tess"
+    defer mod_src.deinit ()
+    pal_src = local ctx.path "examples/web-host/palette.asset.tess"
+    defer pal_src.deinit ()
+    gfx_src = local ctx.path "src/gfx/contract.tess"
+    defer gfx_src.deinit ()
+    win_src = local ctx.path "src/window/contract.tess"
+    defer win_src.deinit ()
+    out_wasm = local ctx.outPath "web-host/demo_mod.wasm"
+    defer out_wasm.deinit ()
+    out_abi = local ctx.outPath "web-host/demo_mod.tess-abi.json"
+    defer out_abi.deinit ()
+
+    ins = local [mod_src.slice (), pal_src.slice (), gfx_src.slice (), win_src.slice (), ctx.compiler ()]
+    when not /fs/exists R (out_abi.slice ()) or ctx.isStaleOne (out_wasm.slice ()) ins[0 ..< 5].
+        ef = local (OwnedStr R).empty
+        defer ef.deinit ()
+        ef.appendSlice "--emit-abi="
+        ef.appendSlice (out_abi.slice ())
+
+        cmd = local ctx.tessCmd ()
+        defer cmd.deinit ()
+        cmd.arg "build"
+        cmd.arg "--no-build-script"
+        cmd.arg "--atomic"
+        cmd.arg "--target=wasm32"
+        cmd.arg "--manifest"
+        cmd.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd
+        cmd.arg (ef.slice ())
+        cmd.arg "-o"
+        cmd.arg (out_wasm.slice ())
+        cmd.arg (mod_src.slice ())
+        cmd.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd "failed to compile examples/web-host/demo_mod.tess to wasm32"
+
+    ;; Stage JS runtime SDK, naga.wasm, and browser demo assets.
+    rt_src = local ctx.path "../tess/host/js/tess-runtime.mjs"
+    defer rt_src.deinit ()
+    rt_dst = local ctx.outPath "web-host/tess-runtime.mjs"
+    defer rt_dst.deinit ()
+    copyIfStale ctx (rt_src.slice ()) (rt_dst.slice ())
+
+    naga_primary = local ctx.path "../site/deps/naga-wasm/target/wasm32-unknown-unknown/release/naga_wasm.wasm"
+    defer naga_primary.deinit ()
+    naga_fallback = local ctx.path "../site/tess-out/site/playground/naga.wasm"
+    defer naga_fallback.deinit ()
+    naga_dst = local ctx.outPath "web-host/naga.wasm"
+    defer naga_dst.deinit ()
+    if /fs/exists R (naga_primary.slice ()).
+        copyIfStale ctx (naga_primary.slice ()) (naga_dst.slice ())
+    else if /fs/exists R (naga_fallback.slice ()).
+        copyIfStale ctx (naga_fallback.slice ()) (naga_dst.slice ())
+    else
+        /ctrl/fail 'MissingNagaWasm "could not locate naga.wasm under site/deps/naga-wasm or site/tess-out"
+
+    s_nb = local ctx.path "examples/web-host/naga-bridge.mjs"
+    defer s_nb.deinit ()
+    d_nb = local ctx.outPath "web-host/naga-bridge.mjs"
+    defer d_nb.deinit ()
+    copyIfStale ctx (s_nb.slice ()) (d_nb.slice ())
+
+    s_wh = local ctx.path "examples/web-host/web_host.mjs"
+    defer s_wh.deinit ()
+    d_wh = local ctx.outPath "web-host/web_host.mjs"
+    defer d_wh.deinit ()
+    copyIfStale ctx (s_wh.slice ()) (d_wh.slice ())
+
+    s_mn = local ctx.path "examples/web-host/main.mjs"
+    defer s_mn.deinit ()
+    d_mn = local ctx.outPath "web-host/main.mjs"
+    defer d_mn.deinit ()
+    copyIfStale ctx (s_mn.slice ()) (d_mn.slice ())
+
+    s_idx = local ctx.path "examples/web-host/index.html"
+    defer s_idx.deinit ()
+    d_idx = local ctx.outPath "web-host/index.html"
+    defer d_idx.deinit ()
+    copyIfStale ctx (s_idx.slice ()) (d_idx.slice ())
+
+private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running native trusted-plugin parity test directly on examples/web-host/demo_mod.tess"
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    mod_src = local ctx.path "examples/web-host/demo_mod.tess"
+    defer mod_src.deinit ()
+
+    ct = local ctx.tessCmd ()
+    defer ct.deinit ()
+    ct.arg "test"
+    ct.arg "--target=native"
+    ct.arg "--manifest"
+    ct.arg (man_p.slice ())
+    ctx.addStdlibFlag @ct
+    ct.arg (mod_src.slice ())
+    ct.setCwd (ctx.rootDir ())
+    ctx.runChecked @ct "native trusted-plugin demo_mod parity test failed"
+
+    ctx.log "Running WebGPU host Node.js smoke tests (tess.abi + tess.shaders -> naga-wasm WGSL + EnvBuilder/Hooks)"
+    test_p = local ctx.path "examples/web-host/web_host.test.mjs"
+    defer test_p.deinit ()
+    cmd = local (/process/Command R).init "node"
+    defer cmd.deinit ()
+    cmd.arg "--test"
+    cmd.arg (test_p.slice ())
+    cmd.setEnv "TESS_BIN" (ctx.compiler ())
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "WebGPU host smoke tests failed"
 
 private runTestTarget = fun
     ctx: ptr $R (/build/BuildCtx R)
@@ -50,6 +399,7 @@ private testNativeSo = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
     cb = local ctx.tessCmd ()
     defer cb.deinit ()
     cb.arg "build"
+    cb.arg "--no-build-script"
     cb.arg "--target=native"
     cb.arg "--manifest"
     cb.arg (man_p.slice ())
@@ -105,21 +455,33 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.arg "--check"
     cmd.arg "src"
     cmd.arg "test"
+    cmd.arg "examples/web-host/demo_mod.tess"
+    cmd.arg "examples/web-host/palette.asset.tess"
     cmd.arg "build.tess"
     cmd.arg "package.tess"
     cmd.setCwd (ctx.rootDir ())
     ctx.runChecked @cmd "kit formatting check failed"
 
 public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
+    s_glfw = b.addNamedTask "glfw" "Build vendored GLFW 3.4 static library (kit/tess-out/lib/libglfw.a)" buildGlfw
+    s_test_glfw = b.addNamedTask "test-glfw" "Compile and run native vendored GLFW 3.4 smoke test" testGlfw
+    b.dependOn s_test_glfw s_glfw
+
+    s_web = b.addNamedTask "web-host" "Compile demo_mod.wasm and stage WebGPU host assets" buildWebHost
+    s_test_web = b.addNamedTask "test-web-host" "Run WebGPU host smoke tests (tess.abi, tess.shaders -> WGSL, EnvBuilder/Hooks)" testWebHost
+    b.dependOn s_test_web s_web
+
     s_native = b.addNamedTask "test-native" "Run kit freestanding test suite on native target" testNative
     s_wasm = b.addNamedTask "test-wasm" "Run kit freestanding test suite on wasm32 target" testWasm
     s_so = b.addNamedTask "test-native-so" "Run real native --emit=sharedlib .so hot-reload integration test" testNativeSo
     s_check = b.addNamedTask "check" "Typecheck and lower kit/src/lib.tess for native and wasm32" runCheck
     s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across kit sources and tests" runFmtCheck
 
-    s_test = b.step "test" "Run kit tests on both native and wasm32 targets (including native .so hot reload)"
+    s_test = b.step "test" "Run all kit tests (native, wasm32, .so reload, vendored GLFW, and WebGPU host smoke)"
     b.dependOn s_test s_native
     b.dependOn s_test s_wasm
     b.dependOn s_test s_so
+    b.dependOn s_test s_test_glfw
+    b.dependOn s_test s_test_web
 
-    _ = b.aliasStep "default" "Default step (runs kit native, wasm32, and .so hot-reload tests)" s_test
+    _ = b.aliasStep "default" "Default step (runs full kit verification suite)" s_test

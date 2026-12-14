@@ -1,0 +1,98 @@
+;;; Browser `<canvas>` and DOM input backend helpers for `wasm32` hosts.
+;;;
+;;; Browser guests consume `"kit.window"` and `"kit.input"` directly via compiler-lowered Wasm
+;;; imports provided by `kit/examples/web-host/web_host.mjs`; this module provides portable
+;;; canvas configuration, DPR scaling, and DOM key-code translation helpers.
+
+wt = ~/window/types
+
+;;; Configuration describing a browser HTML `<canvas>` surface bound to a WebGPU context.
+public WebCanvasConfig = struct {
+    ;;; CSS selector identifying the target `<canvas>` element.
+    .selector: ptr 'Constant slice U8 = "#tess-canvas"
+    ;;; Initial CSS logical width in pixels.
+    .css_width: U32 = 960
+    ;;; Initial CSS logical height in pixels.
+    .css_height: U32 = 540
+    ;;; Maximum device pixel ratio cap (prevents excessive 4K backing buffers on mobile).
+    .max_dpr: F32 = 2.0
+    ;;; Request an alpha-premultiplied WebGPU canvas swapchain.
+    .premultiplied_alpha: Bool = true
+}
+
+;;; Snapshot of a browser canvas surface after applying device pixel ratio scaling.
+public BrowserSurfaceInfo = struct {
+    ;;; Logical CSS width in pixels.
+    .css_width: U32 = 960
+    ;;; Logical CSS height in pixels.
+    .css_height: U32 = 540
+    ;;; Backing framebuffer width in device pixels.
+    .fb_width: U32 = 960
+    ;;; Backing framebuffer height in device pixels.
+    .fb_height: U32 = 540
+    ;;; Effective clamped device pixel ratio.
+    .dpr: F32 = 1.0
+}
+
+;;; Compute clamped WebGPU canvas framebuffer dimensions from CSS dimensions and `raw_dpr`.
+public computeCanvasSurface = fun
+    css_width: U32
+    css_height: U32
+    raw_dpr: F32
+    max_dpr: F32
+-> BrowserSurfaceInfo.
+    dpr_floor = if raw_dpr > 0.0. raw_dpr else 1.0
+    dpr_cap = if max_dpr > 0.0. max_dpr else 2.0
+    dpr = if dpr_floor > dpr_cap. dpr_cap else dpr_floor
+    cw = if css_width == 0. U32 1 else css_width
+    ch = if css_height == 0. U32 1 else css_height
+    fw_f = (/refl/convert F32 cw) * dpr
+    fh_f = (/refl/convert F32 ch) * dpr
+    fw = /instr/floatToIntSat U32 fw_f
+    fh = /instr/floatToIntSat U32 fh_f
+    BrowserSurfaceInfo{
+        .css_width = cw
+        .css_height = ch
+        .fb_width = if fw == 0. U32 1 else fw
+        .fb_height = if fh == 0. U32 1 else fh
+        .dpr = dpr
+    }
+
+;;; Synchronize a `BrowserSurfaceInfo` resize event into a freestanding `WindowState`.
+public applyBrowserResize = fun state: ptr $R wt/WindowState, info: BrowserSurfaceInfo -> () with [
+    /mem/Write R
+].
+    state.width <- info.css_width
+    state.height <- info.css_height
+    state.fb_width <- info.fb_width
+    state.fb_height <- info.fb_height
+    state.content_scale <- info.dpr
+    state.platform <- .web_canvas
+
+;;; Map a browser `KeyboardEvent.code` string (for example `"KeyW"`, `"Space"`, `"ArrowUp"`) to a portable `KeyCode`.
+public domCodeToKeyCode = fun code: ptr $R slice U8 -> wt/KeyCode with [/mem/Read R].
+    when /str/eql code "Space". return wt/key_space
+    when /str/eql code "Enter". return wt/key_enter
+    when /str/eql code "Escape". return wt/key_escape
+    when /str/eql code "Tab". return wt/key_tab
+    when /str/eql code "ArrowUp". return wt/key_up
+    when /str/eql code "ArrowDown". return wt/key_down
+    when /str/eql code "ArrowLeft". return wt/key_left
+    when /str/eql code "ArrowRight". return wt/key_right
+    when /str/eql code "ShiftLeft" or /str/eql code "ShiftRight". return wt/key_shift
+    when /str/eql code "ControlLeft" or /str/eql code "ControlRight". return wt/key_ctrl
+    when /str/eql code "AltLeft" or /str/eql code "AltRight". return wt/key_alt
+    when code.len == 4, /str/startsWith code "Key".
+        ch = code[3]
+        when ch >= 'A', ch <= 'Z'. return wt/KeyCode ch
+    when code.len == 6, /str/startsWith code "Digit".
+        ch = code[5]
+        when ch >= '0', ch <= '9'. return wt/KeyCode ch
+    wt/key_unknown
+
+;;; Map a browser `MouseEvent.button` index (`0` = left, `1` = middle, `2` = right) to a portable `MouseButton`.
+public domButtonToMouseButton = fun button: U32 -> opt wt/MouseButton.
+    if button == 0. wt/mouse_left
+    else if button == 1. wt/mouse_middle
+    else if button == 2. wt/mouse_right
+    else null

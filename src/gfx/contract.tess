@@ -1,0 +1,843 @@
+;;; Layer 2 portable GPU shader and resource loader contract (`effect [/attr/abi "kit.gfx"]`).
+;;;
+;;; Provides a thin, portable graphics resource, inline-shader registration, and render/compute
+;;; pass contract shared across desktop Vulkan 1.3 hosts (Layer 3 Mosaic) and browser WebGPU
+;;; hosts (`kit/examples/web-host/` via `naga-wasm`), plus a freestanding `GfxRecorder RM`
+;;; backend for headless testing and `HotPipeline` shader reload integration.
+
+ecs = ~/ecs
+reload = ~/reload
+
+;;; Opaque 32-bit handle identifying a registered SPIR-V / WGSL shader module.
+public ShaderHandle = newtype U32 with
+    ;;; Sentinel invalid shader handle (`0`).
+    invalid = Self 0
+    ;;; Return the underlying 32-bit handle value.
+    raw = fun self: Self -> U32. U32 self
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Opaque 32-bit handle identifying a GPU buffer (uniform, storage, vertex, or index).
+public BufferHandle = newtype U32 with
+    ;;; Sentinel invalid buffer handle (`0`).
+    invalid = Self 0
+    ;;; Return the underlying 32-bit handle value.
+    raw = fun self: Self -> U32. U32 self
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Opaque 32-bit handle identifying a 2D GPU texture or render target.
+public TextureHandle = newtype U32 with
+    ;;; Sentinel handle (`0`) representing the active swapchain or canvas surface in a render pass.
+    invalid = Self 0
+    ;;; Alias for the active presentation surface (`TextureHandle 0`).
+    swapchain = Self 0
+    ;;; Return the underlying 32-bit handle value.
+    raw = fun self: Self -> U32. U32 self
+    ;;; Return `true` when this handle refers to an explicitly allocated texture.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Opaque 32-bit handle identifying a GPU texture sampler.
+public SamplerHandle = newtype U32 with
+    ;;; Sentinel invalid sampler handle (`0`).
+    invalid = Self 0
+    ;;; Return the underlying 32-bit handle value.
+    raw = fun self: Self -> U32. U32 self
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Opaque 32-bit handle identifying a compiled render or compute pipeline.
+public PipelineHandle = newtype U32 with
+    ;;; Sentinel invalid pipeline handle (`0`).
+    invalid = Self 0
+    ;;; Return the underlying 32-bit handle value.
+    raw = fun self: Self -> U32. U32 self
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Opaque 32-bit handle identifying a descriptor set / WebGPU bind group.
+public BindGroupHandle = newtype U32 with
+    ;;; Sentinel invalid bind group handle (`0`).
+    invalid = Self 0
+    ;;; Return the underlying 32-bit handle value.
+    raw = fun self: Self -> U32. U32 self
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Portable pixel format supported across Vulkan 1.3 and WebGPU backends.
+public TextureFormat = enum [/attr/backing U8] {
+    ;;; 8-bit unsigned normalized RGBA (`VK_FORMAT_R8G8B8A8_UNORM` / `rgba8unorm`).
+    .rgba8_unorm = 0
+    ;;; 8-bit sRGB RGBA (`VK_FORMAT_R8G8B8A8_SRGB` / `rgba8unorm-srgb`).
+    .rgba8_srgb = 1
+    ;;; 8-bit unsigned normalized BGRA (`VK_FORMAT_B8G8R8A8_UNORM` / `bgra8unorm`).
+    .bgra8_unorm = 2
+    ;;; 8-bit sRGB BGRA (`VK_FORMAT_B8G8R8A8_SRGB` / `bgra8unorm-srgb`).
+    .bgra8_srgb = 3
+    ;;; 16-bit floating-point RGBA (`rgba16float`).
+    .rgba16_float = 4
+    ;;; 32-bit floating-point RGBA (`rgba32float`).
+    .rgba32_float = 5
+    ;;; Single-channel 8-bit unsigned normalized red (`r8unorm`).
+    .r8_unorm = 6
+    ;;; 32-bit floating-point depth buffer (`depth32float`).
+    .depth32_float = 7
+    ;;; 24-bit depth + 8-bit stencil buffer (`depth24plus-stencil8`).
+    .depth24_plus_stencil8 = 8
+    ;;; Backend-preferred presentation swapchain format (resolved by host at pipeline creation).
+    .surface_preferred = 9
+}
+
+;;; Buffer usage flag: vertex attribute input buffer.
+public buf_usage_vertex : U32 = 1 bshl 0
+;;; Buffer usage flag: index buffer.
+public buf_usage_index : U32 = 1 bshl 1
+;;; Buffer usage flag: uniform buffer (`'Uniform`).
+public buf_usage_uniform : U32 = 1 bshl 2
+;;; Buffer usage flag: storage buffer (`'Storage`).
+public buf_usage_storage : U32 = 1 bshl 3
+;;; Buffer usage flag: copy/transfer source.
+public buf_usage_copy_src : U32 = 1 bshl 4
+;;; Buffer usage flag: copy/transfer destination (`writeBuffer` target).
+public buf_usage_copy_dst : U32 = 1 bshl 5
+;;; Buffer usage flag: indirect draw/dispatch argument buffer.
+public buf_usage_indirect : U32 = 1 bshl 6
+
+;;; Texture usage flag: shader sampled texture (`Image2D`).
+public tex_usage_sampled : U32 = 1 bshl 0
+;;; Texture usage flag: shader storage texture.
+public tex_usage_storage : U32 = 1 bshl 1
+;;; Texture usage flag: color or depth render pass attachment.
+public tex_usage_render_attachment : U32 = 1 bshl 2
+;;; Texture usage flag: copy/transfer source.
+public tex_usage_copy_src : U32 = 1 bshl 3
+;;; Texture usage flag: copy/transfer destination (`writeTexture` target).
+public tex_usage_copy_dst : U32 = 1 bshl 4
+
+;;; Texture magnification and minification filter mode.
+public FilterMode = enum [/attr/backing U8] {
+    ;;; Point / nearest-neighbor sampling.
+    .nearest = 0
+    ;;; Bilinear linear interpolation.
+    .linear = 1
+}
+
+;;; Texture coordinate wrapping mode.
+public AddressMode = enum [/attr/backing U8] {
+    ;;; Clamp coordinates to `[0, 1]`.
+    .clamp_to_edge = 0
+    ;;; Tile / repeat coordinates modulo `1`.
+    .repeat = 1
+    ;;; Mirror-repeat coordinates across integer boundaries.
+    .mirror_repeat = 2
+}
+
+;;; Geometry assembly topology for render pipelines.
+public PrimitiveTopology = enum [/attr/backing U8] {
+    ;;; Independent triangles (3 vertices per triangle).
+    .triangle_list = 0
+    ;;; Connected triangle strip.
+    .triangle_strip = 1
+    ;;; Independent line segments.
+    .line_list = 2
+    ;;; Individual point primitives.
+    .point_list = 3
+}
+
+;;; Color attachment blending preset for render pipelines.
+public BlendMode = enum [/attr/backing U8] {
+    ;;; Overwrite destination color without blending.
+    .opaque = 0
+    ;;; Standard non-premultiplied alpha blending (`src_alpha`, `1 - src_alpha`).
+    .alpha = 1
+    ;;; Additive blending (`src_alpha`, `1`).
+    .additive = 2
+}
+
+;;; Face culling mode for render pipelines.
+public CullMode = enum [/attr/backing U8] {
+    ;;; Render both front and back faces.
+    .none = 0
+    ;;; Cull front-facing triangles.
+    .front = 1
+    ;;; Cull back-facing triangles.
+    .back = 2
+}
+
+;;; Attachment load action at the start of a render pass.
+public LoadOp = enum [/attr/backing U8] {
+    ;;; Clear the attachment to the pass clear color.
+    .clear = 0
+    ;;; Preserve existing attachment contents.
+    .load = 1
+}
+
+;;; Attachment store action at the end of a render pass.
+public StoreOp = enum [/attr/backing U8] {
+    ;;; Store rendered results to memory.
+    .store = 0
+    ;;; Discard results after the pass finishes.
+    .discard = 1
+}
+
+;;; Resource kind placed in a portable descriptor set / WebGPU bind group entry.
+public BindResourceKind = enum [/attr/backing U8] {
+    ;;; Uniform buffer binding (`BufferHandle`).
+    .uniform_buffer = 0
+    ;;; Storage buffer binding (`BufferHandle`).
+    .storage_buffer = 1
+    ;;; Sampled 2D texture binding (`TextureHandle`).
+    .sampled_texture = 2
+    ;;; Texture sampler binding (`SamplerHandle`).
+    .sampler = 3
+}
+
+;;; Creation parameters for a portable GPU buffer.
+public BufferDesc = struct {
+    ;;; Buffer size in bytes (rounded up by the backend if alignment requires it).
+    .size_bytes: U32 = 0
+    ;;; Bitwise OR of `buf_usage_*` flags.
+    .usage: U32 = buf_usage_uniform bor buf_usage_copy_dst
+}
+
+;;; Creation parameters for a portable 2D GPU texture.
+public TextureDesc = struct {
+    ;;; Texture width in texels.
+    .width: U32 = 1
+    ;;; Texture height in texels.
+    .height: U32 = 1
+    ;;; Texel format.
+    .format: TextureFormat = .rgba8_unorm
+    ;;; Bitwise OR of `tex_usage_*` flags.
+    .usage: U32 = tex_usage_sampled bor tex_usage_copy_dst
+    ;;; Mipmap level count (`1` for non-mipmapped textures).
+    .mip_levels: U32 = 1
+}
+
+;;; Creation parameters for a portable GPU sampler.
+public SamplerDesc = struct {
+    ;;; Minification filter.
+    .min_filter: FilterMode = .linear
+    ;;; Magnification filter.
+    .mag_filter: FilterMode = .linear
+    ;;; Horizontal U address mode.
+    .address_u: AddressMode = .clamp_to_edge
+    ;;; Vertical V address mode.
+    .address_v: AddressMode = .clamp_to_edge
+}
+
+;;; Creation parameters for a portable graphics render pipeline backed by an inline shader.
+public RenderPipelineDesc = struct {
+    ;;; Registered shader handle providing vertex and fragment entry points.
+    .shader: ShaderHandle = ShaderHandle.invalid
+    ;;; Target color attachment format (`.surface_preferred` matches the active swapchain/canvas).
+    .color_format: TextureFormat = .surface_preferred
+    ;;; Primitive assembly topology.
+    .topology: PrimitiveTopology = .triangle_list
+    ;;; Color blending preset.
+    .blend: BlendMode = .opaque
+    ;;; Triangle face culling mode.
+    .cull: CullMode = .none
+    ;;; Enable depth testing.
+    .depth_test: Bool = false
+    ;;; Enable depth buffer writes.
+    .depth_write: Bool = false
+}
+
+;;; Creation parameters for a portable compute pipeline backed by an inline shader.
+public ComputePipelineDesc = struct {
+    ;;; Registered shader handle providing a compute entry point.
+    .shader: ShaderHandle = ShaderHandle.invalid
+}
+
+;;; Single resource binding inside a descriptor set / WebGPU bind group.
+public BindEntry = struct {
+    ;;; Binding slot index (`@binding(N)` / `/attr/binding set N`).
+    .binding: U32 = 0
+    ;;; Resource classification.
+    .kind: BindResourceKind = .uniform_buffer
+    ;;; Underlying 32-bit handle (`BufferHandle.raw ()`, `TextureHandle.raw ()`, or `SamplerHandle.raw ()`).
+    .resource_id: U32 = 0
+    ;;; Byte offset within a buffer resource (`0` for textures/samplers).
+    .offset: U32 = 0
+    ;;; Bound byte range within a buffer (`0` binds the entire remaining buffer).
+    .size: U32 = 0
+}
+
+;;; Parameters opening a portable render pass.
+public RenderPassDesc = struct {
+    ;;; Target texture handle (`TextureHandle.swapchain` targets the active presentation surface).
+    .target: TextureHandle = TextureHandle.swapchain
+    ;;; Color load operation.
+    .load_op: LoadOp = .clear
+    ;;; Color store operation.
+    .store_op: StoreOp = .store
+    ;;; Clear color red channel (`[0.0, 1.0]`).
+    .clear_r: F32 = 0.0
+    ;;; Clear color green channel (`[0.0, 1.0]`).
+    .clear_g: F32 = 0.0
+    ;;; Clear color blue channel (`[0.0, 1.0]`).
+    .clear_b: F32 = 0.0
+    ;;; Clear color alpha channel (`[0.0, 1.0]`).
+    .clear_a: F32 = 1.0
+}
+
+;;; Compiler-lowered boundary effect (`"kit.gfx"`) exposing portable inline-shader and GPU resource operations.
+public KitGfx = effect [/attr/abi "kit.gfx"].
+    ;;; Register a compiled SPIR-V 1.6 shader binary and reflection manifest, returning a `ShaderHandle`.
+    registerShader : fun
+        name: ptr $Rn slice U8
+        target: /gpu/ShaderTarget
+        spv_hash: U64
+        spv_bytes: ptr $Rs slice U8
+        manifest_json: ptr $Rm slice U8
+    -> ShaderHandle with [/mem/Read Rn, /mem/Read Rs, /mem/Read Rm]
+    ;;; Replace an existing shader's SPIR-V bytecode and manifest in place for live `HotPipeline` reload.
+    replaceShader : fun
+        handle: ShaderHandle
+        spv_hash: U64
+        spv_bytes: ptr $Rs slice U8
+        manifest_json: ptr $Rm slice U8
+    -> Bool with [/mem/Read Rs, /mem/Read Rm]
+    ;;; Release a registered shader handle.
+    destroyShader : fun handle: ShaderHandle -> ()
+    ;;; Allocate a GPU buffer matching `desc`.
+    createBuffer : fun desc: BufferDesc -> BufferHandle
+    ;;; Upload raw `data` bytes into `handle` starting at byte `offset`.
+    writeBuffer : fun handle: BufferHandle, offset: U32, data: ptr $R slice U8 -> ()
+        with [/mem/Read R]
+    ;;; Release a GPU buffer handle.
+    destroyBuffer : fun handle: BufferHandle -> ()
+    ;;; Allocate a 2D GPU texture matching `desc`.
+    createTexture : fun desc: TextureDesc -> TextureHandle
+    ;;; Upload tightly packed RGBA/texel `pixels` into `handle`.
+    writeTexture : fun handle: TextureHandle, width: U32, height: U32, pixels: ptr $R slice U8 -> ()
+        with [/mem/Read R]
+    ;;; Release a GPU texture handle.
+    destroyTexture : fun handle: TextureHandle -> ()
+    ;;; Create a GPU texture sampler matching `desc`.
+    createSampler : fun desc: SamplerDesc -> SamplerHandle
+    ;;; Release a GPU sampler handle.
+    destroySampler : fun handle: SamplerHandle -> ()
+    ;;; Create a graphics render pipeline from `desc`.
+    createRenderPipeline : fun desc: RenderPipelineDesc -> PipelineHandle
+    ;;; Create a compute pipeline from `desc`.
+    createComputePipeline : fun desc: ComputePipelineDesc -> PipelineHandle
+    ;;; Release a render or compute pipeline handle.
+    destroyPipeline : fun handle: PipelineHandle -> ()
+    ;;; Create a descriptor set / bind group at `set_index` with `entries`.
+    createBindGroup : fun set_index: U32, entries: ptr $R slice BindEntry -> BindGroupHandle
+        with [/mem/Read R]
+    ;;; Release a bind group handle.
+    destroyBindGroup : fun handle: BindGroupHandle -> ()
+    ;;; Return the current presentation surface width in physical pixels.
+    surfaceWidth : fun () -> U32
+    ;;; Return the current presentation surface height in physical pixels.
+    surfaceHeight : fun () -> U32
+    ;;; Open a render pass targeting `desc.target` (or the swapchain when `TextureHandle.swapchain`).
+    beginRenderPass : fun desc: RenderPassDesc -> ()
+    ;;; Bind `pipeline` inside the active render or compute pass.
+    setPipeline : fun pipeline: PipelineHandle -> ()
+    ;;; Bind `group` to descriptor set / `@group(set_index)` inside the active pass.
+    setBindGroup : fun set_index: U32, group: BindGroupHandle -> ()
+    ;;; Upload inline push-constant bytes at `offset` (Vulkan native push constants / WebGPU uniform fallback).
+    setPushConstants : fun offset: U32, data: ptr $R slice U8 -> ()
+        with [/mem/Read R]
+    ;;; Bind vertex buffer `buffer` at input `slot` starting at byte `offset`.
+    setVertexBuffer : fun slot: U32, buffer: BufferHandle, offset: U32 -> ()
+    ;;; Issue a non-indexed instanced draw call inside the active render pass.
+    draw : fun vertex_count: U32, instance_count: U32, first_vertex: U32, first_instance: U32 -> ()
+    ;;; Close the active render pass.
+    endRenderPass : fun () -> ()
+    ;;; Open a compute pass.
+    beginComputePass : fun () -> ()
+    ;;; Dispatch `(workgroups_x, workgroups_y, workgroups_z)` compute workgroups inside the active compute pass.
+    dispatch : fun workgroups_x: U32, workgroups_y: U32, workgroups_z: U32 -> ()
+    ;;; Close the active compute pass.
+    endComputePass : fun () -> ()
+
+private rawBytesOf = fun p: ptr $R $T -> ptr R slice U8 with [/unsafe/Transmute].
+    sz = /refl/sizeOf T
+    buf: ptr R buffer U8 = /refl/bitCast p
+    buf[0 ..< sz]
+
+private spirvWordsAsBytes = fun words: ptr $R slice U32 -> ptr R slice U8.
+    when words.len == 0. return /mem/emptySlice R U8
+    /unsafe/eraseAction do
+        b: ptr R buffer U8 = /refl/bitCast words.ptr
+        b[0 ..< words.len * 4]
+
+;;; Register an inline `shader.` or `/gpu/ShaderBlob` through `KitGfx` (zero-copy over SPIR-V words).
+public registerShaderBlob = fun blob: /gpu/ShaderBlob -> ShaderHandle with [KitGfx].
+    spv_bytes = spirvWordsAsBytes blob.spirv
+    KitGfx.registerShader blob.name blob.target blob.spv_hash spv_bytes blob.manifest_json
+
+;;; Register a decoded `tess.shaders` Wasm custom-section entry through `KitGfx`.
+public registerEmbeddedShader = fun entry: /ext/EmbeddedShaderEntry $Rw -> ShaderHandle with [
+    KitGfx
+    /mem/Read Rw
+].
+    tgt: /gpu/ShaderTarget = if entry.target == 1. .spirv64 else .spirv32
+    KitGfx.registerShader entry.name tgt entry.spv_hash entry.spv_bytes entry.manifest_json
+
+;;; Upload a typed value `value` into GPU buffer `handle` at byte `offset`.
+public writeUniform = fun handle: BufferHandle, offset: U32, value: $T -> () with [KitGfx].
+    loc = local value
+    KitGfx.writeBuffer handle offset (/unsafe/eraseAction (rawBytesOf @loc))
+
+;;; Upload a typed push-constant value `value` at byte `offset`.
+public pushConstants = fun offset: U32, value: $T -> () with [KitGfx].
+    loc = local value
+    KitGfx.setPushConstants offset (/unsafe/eraseAction (rawBytesOf @loc))
+
+;;; Execute `body` inside a scoped render pass, always closing the pass via `defer`.
+public withRenderPass = fun
+    desc: RenderPassDesc
+    body: fun () -> $Out with [KitGfx, ...$Rest]
+-> Out with [KitGfx, ...Rest].
+    KitGfx.beginRenderPass desc
+    defer KitGfx.endRenderPass ()
+    body ()
+
+;;; Execute `body` inside a scoped compute pass, always closing the pass via `defer`.
+public withComputePass = fun body: fun () -> $Out with [KitGfx, ...$Rest] -> Out with [
+    KitGfx
+    ...Rest
+].
+    KitGfx.beginComputePass ()
+    defer KitGfx.endComputePass ()
+    body ()
+
+;;; Recorded metadata for one shader registered with `GfxRecorder`.
+public RecordedShader = struct {
+    ;;; Allocated shader handle.
+    .handle: ShaderHandle = ShaderHandle.invalid
+    ;;; Short UTF-8 shader name.
+    .name: ecs/ShortName = ecs/ShortName.empty
+    ;;; SPIR-V target architecture (`.spirv32` or `.spirv64`).
+    .target: /gpu/ShaderTarget = .spirv32
+    ;;; Latest deterministic 64-bit `spv_hash`.
+    .spv_hash: U64 = 0
+    ;;; Byte length of the latest SPIR-V payload.
+    .spv_byte_len: U32 = 0
+    ;;; Byte length of the latest `.tess-spv.json` reflection manifest.
+    .manifest_byte_len: U32 = 0
+    ;;; Number of live `replaceShader` swaps applied to this handle.
+    .replace_count: U32 = 0
+    ;;; `true` while the handle has not been destroyed.
+    .alive: Bool = true
+}
+
+;;; Recorded metadata for one buffer registered with `GfxRecorder`.
+public RecordedBuffer = struct {
+    ;;; Allocated buffer handle.
+    .handle: BufferHandle = BufferHandle.invalid
+    ;;; Buffer size in bytes.
+    .size_bytes: U32 = 0
+    ;;; Buffer usage bitmask.
+    .usage: U32 = 0
+    ;;; Number of `writeBuffer` calls targeting this buffer.
+    .write_count: U32 = 0
+    ;;; Total bytes uploaded via `writeBuffer`.
+    .bytes_written: U64 = 0
+    ;;; `true` while the handle has not been destroyed.
+    .alive: Bool = true
+}
+
+;;; Recorded metadata for one render or compute pipeline registered with `GfxRecorder`.
+public RecordedPipeline = struct {
+    ;;; Allocated pipeline handle.
+    .handle: PipelineHandle = PipelineHandle.invalid
+    ;;; Backing shader handle.
+    .shader: ShaderHandle = ShaderHandle.invalid
+    ;;; `true` for a compute pipeline, `false` for a graphics render pipeline.
+    .is_compute: Bool = false
+    ;;; Target color format (graphics pipelines only).
+    .color_format: TextureFormat = .surface_preferred
+    ;;; `true` while the handle has not been destroyed.
+    .alive: Bool = true
+}
+
+;;; Command classification recorded by `GfxRecorder` for pass and submission verification.
+public RecordedCommandKind = enum [/attr/backing U8] {
+    ;;; `beginRenderPass` command.
+    .begin_render_pass = 0
+    ;;; `setPipeline` command.
+    .set_pipeline = 1
+    ;;; `setBindGroup` command.
+    .set_bind_group = 2
+    ;;; `setPushConstants` command.
+    .set_push_constants = 3
+    ;;; `setVertexBuffer` command.
+    .set_vertex_buffer = 4
+    ;;; `draw` command.
+    .draw = 5
+    ;;; `endRenderPass` command.
+    .end_render_pass = 6
+    ;;; `beginComputePass` command.
+    .begin_compute_pass = 7
+    ;;; `dispatch` command.
+    .dispatch = 8
+    ;;; `endComputePass` command.
+    .end_compute_pass = 9
+}
+
+;;; Compact recorded render or compute pass command entry.
+public RecordedCommand = struct {
+    ;;; Command category.
+    .kind: RecordedCommandKind = .draw
+    ;;; Primary argument (pipeline/group/slot/vertex_count/workgroups_x).
+    .arg0: U32 = 0
+    ;;; Secondary argument (group/buffer/instance_count/workgroups_y).
+    .arg1: U32 = 0
+    ;;; Tertiary argument (offset/first_vertex/workgroups_z).
+    .arg2: U32 = 0
+    ;;; Quaternary argument (first_instance).
+    .arg3: U32 = 0
+}
+
+;;; Freestanding in-memory `KitGfx` recording and validation backend for native and `wasm32` hosts.
+public GfxRecorder = fun RM: Region -> Type.
+    ShaderList = /mem/ArrayList RM RecordedShader
+    BufferList = /mem/ArrayList RM RecordedBuffer
+    PipelineList = /mem/ArrayList RM RecordedPipeline
+    CmdList = /mem/ArrayList RM RecordedCommand
+    ByteBuf = /mem/ArrayList RM U8
+
+    newtype struct {
+        ;;; Simulated presentation surface width in pixels.
+        .surface_width: U32 = 1280
+        ;;; Simulated presentation surface height in pixels.
+        .surface_height: U32 = 720
+        ;;; Registered shader records.
+        .shaders: ShaderList = ShaderList.empty
+        ;;; Registered buffer records.
+        .buffers: BufferList = BufferList.empty
+        ;;; Registered pipeline records.
+        .pipelines: PipelineList = PipelineList.empty
+        ;;; Recorded render/compute commands.
+        .commands: CmdList = CmdList.empty
+        ;;; Last bytes written via `writeBuffer` (useful for uniform layout assertions).
+        .last_buffer_write: ByteBuf = ByteBuf.empty
+        ;;; Last clear color observed in `beginRenderPass`.
+        .last_clear_color: /math/Vec4 = [0.0, 0.0, 0.0, 1.0]
+        ;;; Next monotonic handle counters.
+        .next_shader_id: U32 = 1
+        .next_buffer_id: U32 = 1
+        .next_texture_id: U32 = 1
+        .next_sampler_id: U32 = 1
+        .next_pipeline_id: U32 = 1
+        .next_bind_group_id: U32 = 1
+        ;;; Aggregate resource and pass counters.
+        .textures_created: U32 = 0
+        .samplers_created: U32 = 0
+        .bind_groups_created: U32 = 0
+        .draw_count: U32 = 0
+        .dispatch_count: U32 = 0
+        .in_render_pass: Bool = false
+        .in_compute_pass: Bool = false
+    } with
+        ;;; Initialize a new `GfxRecorder` with presentation dimensions `(width, height)`.
+        init = fun width: U32, height: U32 -> Self.
+            Self{ .surface_width = width, .surface_height = height }
+
+        ;;; Release all recorded lists and buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.shaders.deinit ()
+            self.buffers.deinit ()
+            self.pipelines.deinit ()
+            self.commands.deinit ()
+            self.last_buffer_write.deinit ()
+
+        ;;; Clear recorded commands and frame draw/dispatch counters while preserving GPU resources.
+        clearCommands = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs].
+            self.commands.clear ()
+            self.draw_count <- 0
+            self.dispatch_count <- 0
+
+        ;;; Look up a recorded shader by `handle`.
+        findShaderPtr = fun self: ptr $Rs Self, handle: ShaderHandle -> opt ptr RM RecordedShader
+            with [/mem/Read Rs, /mem/Read RM].
+                i = local USize 0
+                while i < self.shaders.len ().
+                    sp = self.shaders.getPtr i catch unreachable
+                    when sp.handle == handle. return sp
+                    i <- i + 1
+                null
+
+        ;;; Look up an alive recorded shader by `name`.
+        findShaderByNamePtr = fun
+            self: ptr $Rs Self
+            name: ptr $Rn slice U8
+        -> opt ptr RM RecordedShader with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
+            i = local USize 0
+            while i < self.shaders.len ().
+                sp = self.shaders.getPtr i catch unreachable
+                when sp.alive, sp.name.eqlSlice name. return sp
+                i <- i + 1
+            null
+
+        ;;; Look up a recorded buffer by `handle`.
+        findBufferPtr = fun self: ptr $Rs Self, handle: BufferHandle -> opt ptr RM RecordedBuffer
+            with [/mem/Read Rs, /mem/Read RM].
+                i = local USize 0
+                while i < self.buffers.len ().
+                    bp = self.buffers.getPtr i catch unreachable
+                    when bp.handle == handle. return bp
+                    i <- i + 1
+                null
+
+        ;;; Return the number of currently alive registered shaders.
+        aliveShaderCount = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs, /mem/Read RM].
+            cnt = local U32 0
+            i = local USize 0
+            while i < self.shaders.len ().
+                sp = self.shaders.getPtr i catch unreachable
+                when sp.alive. cnt <- cnt + 1
+                i <- i + 1
+            cnt
+
+        ;;; Return the total number of recorded commands.
+        commandCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.commands.len ()
+
+        ;;; Borrow the raw bytes from the most recent `writeBuffer` upload.
+        lastWriteBytes = fun self: ptr $Rs Self -> ptr RM slice U8 with [
+            /mem/Read Rs
+            /mem/Read RM
+        ].
+            self.last_buffer_write.slice ()
+
+;;; Discharge `KitGfx` against a freestanding `GfxRecorder RM` via a zero-overhead `where` handler.
+public runWithGfxRecorder = fun
+    rec: ptr $Rr (GfxRecorder $RM)
+    body: fun () -> $Out with [KitGfx, ...$Rest]
+-> Out with [/mem/ReadWrite Rr, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err, ...Rest].
+    do body () where
+        KitGfx.registerShader name target spv_hash spv_bytes manifest_json => do
+            ;; Reject malformed SPIR-V payloads (must be 4-byte aligned with SPIR-V magic 0x07230203).
+            when spv_bytes.len < 20 or spv_bytes.len % 4 != 0. return ShaderHandle.invalid
+            magic: U32 = U32 spv_bytes[0] bor (U32 spv_bytes[1] bshl 8) bor (U32 spv_bytes[2] bshl 16) bor (U32 spv_bytes[3] bshl 24)
+            when magic != 0x07230203. return ShaderHandle.invalid
+            h = ShaderHandle rec.next_shader_id
+            rec.next_shader_id <- rec.next_shader_id + 1
+            rec.shaders.append RecordedShader{
+                .handle = h
+                .name = ecs/ShortName.fromSlice name
+                .target = target
+                .spv_hash = spv_hash
+                .spv_byte_len = /instr/castWrap U32 spv_bytes.len
+                .manifest_byte_len = /instr/castWrap U32 manifest_json.len
+                .replace_count = 0
+                .alive = true
+            }
+            h
+        KitGfx.replaceShader handle spv_hash spv_bytes manifest_json => do
+            when spv_bytes.len < 20 or spv_bytes.len % 4 != 0. return false
+            magic: U32 = U32 spv_bytes[0] bor (U32 spv_bytes[1] bshl 8) bor (U32 spv_bytes[2] bshl 16) bor (U32 spv_bytes[3] bshl 24)
+            when magic != 0x07230203. return false
+            match rec.findShaderPtr handle.
+                val sp => do
+                    when not sp.alive. return false
+                    sp.spv_hash <- spv_hash
+                    sp.spv_byte_len <- /instr/castWrap U32 spv_bytes.len
+                    sp.manifest_byte_len <- /instr/castWrap U32 manifest_json.len
+                    sp.replace_count <- sp.replace_count + 1
+                    true
+                null => false
+        KitGfx.destroyShader handle => do
+            when rec.findShaderPtr handle is val sp.
+                sp.alive <- false
+        KitGfx.createBuffer desc => do
+            h = BufferHandle rec.next_buffer_id
+            rec.next_buffer_id <- rec.next_buffer_id + 1
+            rec.buffers.append RecordedBuffer{
+                .handle = h
+                .size_bytes = desc.size_bytes
+                .usage = desc.usage
+                .alive = true
+            }
+            h
+        KitGfx.writeBuffer handle _offset data => do
+            when rec.findBufferPtr handle is val bp, bp.alive.
+                bp.write_count <- bp.write_count + 1
+                bp.bytes_written <- bp.bytes_written + U64 data.len
+                rec.last_buffer_write.clear ()
+                when data.len > 0.
+                    rec.last_buffer_write.appendSlice data
+        KitGfx.destroyBuffer handle => do
+            when rec.findBufferPtr handle is val bp.
+                bp.alive <- false
+        KitGfx.createTexture _desc => do
+            h = TextureHandle rec.next_texture_id
+            rec.next_texture_id <- rec.next_texture_id + 1
+            rec.textures_created <- rec.textures_created + 1
+            h
+        KitGfx.writeTexture _handle _w _h _pixels => ()
+        KitGfx.destroyTexture _handle => ()
+        KitGfx.createSampler _desc => do
+            h = SamplerHandle rec.next_sampler_id
+            rec.next_sampler_id <- rec.next_sampler_id + 1
+            rec.samplers_created <- rec.samplers_created + 1
+            h
+        KitGfx.destroySampler _handle => ()
+        KitGfx.createRenderPipeline desc => do
+            h = PipelineHandle rec.next_pipeline_id
+            rec.next_pipeline_id <- rec.next_pipeline_id + 1
+            rec.pipelines.append RecordedPipeline{
+                .handle = h
+                .shader = desc.shader
+                .is_compute = false
+                .color_format = desc.color_format
+                .alive = true
+            }
+            h
+        KitGfx.createComputePipeline desc => do
+            h = PipelineHandle rec.next_pipeline_id
+            rec.next_pipeline_id <- rec.next_pipeline_id + 1
+            rec.pipelines.append RecordedPipeline{
+                .handle = h
+                .shader = desc.shader
+                .is_compute = true
+                .alive = true
+            }
+            h
+        KitGfx.destroyPipeline handle => do
+            i = local USize 0
+            while i < rec.pipelines.len ().
+                pp = rec.pipelines.getPtr i catch unreachable
+                when pp.handle == handle.
+                    pp.alive <- false
+                    break
+                i <- i + 1
+        KitGfx.createBindGroup _set_idx _entries => do
+            h = BindGroupHandle rec.next_bind_group_id
+            rec.next_bind_group_id <- rec.next_bind_group_id + 1
+            rec.bind_groups_created <- rec.bind_groups_created + 1
+            h
+        KitGfx.destroyBindGroup _handle => ()
+        KitGfx.surfaceWidth () => rec.surface_width
+        KitGfx.surfaceHeight () => rec.surface_height
+        KitGfx.beginRenderPass desc => do
+            rec.in_render_pass <- true
+            rec.last_clear_color <- [desc.clear_r, desc.clear_g, desc.clear_b, desc.clear_a]
+            rec.commands.append RecordedCommand{
+                .kind = .begin_render_pass
+                .arg0 = desc.target.raw ()
+            }
+        KitGfx.setPipeline pipeline => do
+            rec.commands.append RecordedCommand{
+                .kind = .set_pipeline
+                .arg0 = pipeline.raw ()
+            }
+        KitGfx.setBindGroup set_idx group => do
+            rec.commands.append RecordedCommand{
+                .kind = .set_bind_group
+                .arg0 = set_idx
+                .arg1 = group.raw ()
+            }
+        KitGfx.setPushConstants offset data => do
+            rec.commands.append RecordedCommand{
+                .kind = .set_push_constants
+                .arg0 = offset
+                .arg1 = /instr/castWrap U32 data.len
+            }
+        KitGfx.setVertexBuffer slot buf offset => do
+            rec.commands.append RecordedCommand{
+                .kind = .set_vertex_buffer
+                .arg0 = slot
+                .arg1 = buf.raw ()
+                .arg2 = offset
+            }
+        KitGfx.draw vc ic fv fi => do
+            rec.draw_count <- rec.draw_count + 1
+            rec.commands.append RecordedCommand{
+                .kind = .draw
+                .arg0 = vc
+                .arg1 = ic
+                .arg2 = fv
+                .arg3 = fi
+            }
+        KitGfx.endRenderPass () => do
+            rec.in_render_pass <- false
+            rec.commands.append RecordedCommand{ .kind = .end_render_pass }
+        KitGfx.beginComputePass () => do
+            rec.in_compute_pass <- true
+            rec.commands.append RecordedCommand{ .kind = .begin_compute_pass }
+        KitGfx.dispatch wx wy wz => do
+            rec.dispatch_count <- rec.dispatch_count + 1
+            rec.commands.append RecordedCommand{
+                .kind = .dispatch
+                .arg0 = wx
+                .arg1 = wy
+                .arg2 = wz
+            }
+        KitGfx.endComputePass () => do
+            rec.in_compute_pass <- false
+            rec.commands.append RecordedCommand{ .kind = .end_compute_pass }
+
+;;; Discharge `/kit/reload/ShaderPipelineSwapper RM` against a live `GfxRecorder RM`, replacing
+;;; existing shaders in place or registering new inline shaders discovered during hot reload.
+public runRecorderShaderSwapper = fun
+    RM: Region
+    rec: ptr $Rr (GfxRecorder RM)
+    body: fun () -> $Out with [reload/ShaderPipelineSwapper RM, ...$Rest]
+-> Out with [/mem/ReadWrite Rr, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err, ...Rest].
+    do body () where
+        (reload/ShaderPipelineSwapper RM).swapShader _mod_id entry => do
+            runWithGfxRecorder rec. fun ().
+                match rec.findShaderByNamePtr entry.name.
+                    val existing => do
+                        ok = KitGfx.replaceShader existing.handle entry.spv_hash entry.spv_bytes entry.manifest_json
+                        unless ok.
+                            /ctrl/fail 'ShaderSwapFailed "failed to replace inline shader in GfxRecorder"
+                    null => do
+                        h = registerEmbeddedShader entry
+                        unless h.isValid ().
+                            /ctrl/fail 'ShaderSwapFailed "failed to register reloaded inline shader in GfxRecorder"

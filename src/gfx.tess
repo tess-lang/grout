@@ -1,7 +1,78 @@
 ;;; Layer 2 portable GPU shader and resource loader contract (`/kit/gfx`).
 ;;;
-;;; Placeholder facade reserved for Milestone 8 (`effect [/attr/abi "kit.gfx"]` and dual
-;;; native/wasm32 trusted plugin facade).
+;;; Provides:
+;;; - Portable GPU handle types and Vulkan/WebGPU-compatible resource/pass descriptors
+;;; - Compiler-lowered boundary effect `KitGfx` (`effect [/attr/abi "kit.gfx"]`)
+;;; - Freestanding `GfxRecorder RM` backend and `/kit/reload/ShaderPipelineSwapper` bridge
+;;; - Dual native/`wasm32` trusted plugin facade (`PluginEffects`, `TrustedPluginCallbacks`, `runPluginHost`).
 
 ;;; Version tag of the `/kit/gfx` module contract.
-public module_version : U32 = 0
+public module_version : U32 = 1
+
+public contract = ~/gfx/contract
+public trusted_plugin = ~/gfx/trusted_plugin
+
+public ShaderHandle = ~/gfx/contract/ShaderHandle
+public BufferHandle = ~/gfx/contract/BufferHandle
+public TextureHandle = ~/gfx/contract/TextureHandle
+public SamplerHandle = ~/gfx/contract/SamplerHandle
+public PipelineHandle = ~/gfx/contract/PipelineHandle
+public BindGroupHandle = ~/gfx/contract/BindGroupHandle
+public TextureFormat = ~/gfx/contract/TextureFormat
+public buf_usage_vertex = ~/gfx/contract/buf_usage_vertex
+public buf_usage_index = ~/gfx/contract/buf_usage_index
+public buf_usage_uniform = ~/gfx/contract/buf_usage_uniform
+public buf_usage_storage = ~/gfx/contract/buf_usage_storage
+public buf_usage_copy_src = ~/gfx/contract/buf_usage_copy_src
+public buf_usage_copy_dst = ~/gfx/contract/buf_usage_copy_dst
+public buf_usage_indirect = ~/gfx/contract/buf_usage_indirect
+public tex_usage_sampled = ~/gfx/contract/tex_usage_sampled
+public tex_usage_storage = ~/gfx/contract/tex_usage_storage
+public tex_usage_render_attachment = ~/gfx/contract/tex_usage_render_attachment
+public tex_usage_copy_src = ~/gfx/contract/tex_usage_copy_src
+public tex_usage_copy_dst = ~/gfx/contract/tex_usage_copy_dst
+public FilterMode = ~/gfx/contract/FilterMode
+public AddressMode = ~/gfx/contract/AddressMode
+public PrimitiveTopology = ~/gfx/contract/PrimitiveTopology
+public BlendMode = ~/gfx/contract/BlendMode
+public CullMode = ~/gfx/contract/CullMode
+public LoadOp = ~/gfx/contract/LoadOp
+public StoreOp = ~/gfx/contract/StoreOp
+public BindResourceKind = ~/gfx/contract/BindResourceKind
+public BufferDesc = ~/gfx/contract/BufferDesc
+public TextureDesc = ~/gfx/contract/TextureDesc
+public SamplerDesc = ~/gfx/contract/SamplerDesc
+public RenderPipelineDesc = ~/gfx/contract/RenderPipelineDesc
+public ComputePipelineDesc = ~/gfx/contract/ComputePipelineDesc
+public BindEntry = ~/gfx/contract/BindEntry
+public RenderPassDesc = ~/gfx/contract/RenderPassDesc
+public KitGfx = ~/gfx/contract/KitGfx
+public registerShaderBlob = ~/gfx/contract/registerShaderBlob
+public registerEmbeddedShader = ~/gfx/contract/registerEmbeddedShader
+public writeUniform = ~/gfx/contract/writeUniform
+public pushConstants = ~/gfx/contract/pushConstants
+public withRenderPass = ~/gfx/contract/withRenderPass
+public withComputePass = ~/gfx/contract/withComputePass
+public RecordedShader = ~/gfx/contract/RecordedShader
+public RecordedBuffer = ~/gfx/contract/RecordedBuffer
+public RecordedPipeline = ~/gfx/contract/RecordedPipeline
+public RecordedCommandKind = ~/gfx/contract/RecordedCommandKind
+public RecordedCommand = ~/gfx/contract/RecordedCommand
+public GfxRecorder = ~/gfx/contract/GfxRecorder
+public runWithGfxRecorder = ~/gfx/contract/runWithGfxRecorder
+public runRecorderShaderSwapper = ~/gfx/contract/runRecorderShaderSwapper
+
+public PluginEffects = ~/gfx/trusted_plugin/PluginEffects
+public PluginRuntimeMode = ~/gfx/trusted_plugin/PluginRuntimeMode
+public PluginLifecycleFn = ~/gfx/trusted_plugin/PluginLifecycleFn
+public PluginFrameFn = ~/gfx/trusted_plugin/PluginFrameFn
+public PluginRenderFn = ~/gfx/trusted_plugin/PluginRenderFn
+public TrustedPluginCallbacks = ~/gfx/trusted_plugin/TrustedPluginCallbacks
+public TrustedHostContext = ~/gfx/trusted_plugin/TrustedHostContext
+public makeHostContext = ~/gfx/trusted_plugin/makeHostContext
+public runPluginHost = ~/gfx/trusted_plugin/runPluginHost
+public invokeTrustedLoad = ~/gfx/trusted_plugin/invokeTrustedLoad
+public invokeTrustedFrame = ~/gfx/trusted_plugin/invokeTrustedFrame
+public invokeTrustedRender = ~/gfx/trusted_plugin/invokeTrustedRender
+public invokeTrustedUnload = ~/gfx/trusted_plugin/invokeTrustedUnload
+public makeDualModeExtension = ~/gfx/trusted_plugin/makeDualModeExtension

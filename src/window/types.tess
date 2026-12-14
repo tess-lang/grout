@@ -1,0 +1,386 @@
+;;; Portable window configuration, platform selection, and input state types for `/kit/window`.
+;;;
+;;; Freestanding fixed-width types shared across desktop GLFW (`native`), headless tests,
+;;; and browser canvas hosts (`wasm32`).
+
+ecs = ~/ecs
+
+;;; Unique 32-bit identifier for a logical application window.
+public WindowId = newtype U32 with
+    ;;; Sentinel invalid window identifier (`0`).
+    invalid = Self 0
+    ;;; Primary default application window identifier (`1`).
+    primary = Self 1
+
+    ;;; Return the underlying 32-bit identifier value.
+    raw = fun self: Self -> U32. U32 self
+
+    ;;; Return `true` when this identifier is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Portable keyboard key identifier shared between native GLFW and browser DOM input bridges.
+public KeyCode = U16
+
+;;; Portable mouse button identifier (`0` = left, `1` = right, `2` = middle).
+public MouseButton = U8
+
+;;; Unknown or unmapped keyboard key.
+public key_unknown : KeyCode = 0
+;;; Tab key.
+public key_tab : KeyCode = 9
+;;; Enter / Return key.
+public key_enter : KeyCode = 13
+;;; Escape key.
+public key_escape : KeyCode = 27
+;;; Spacebar key.
+public key_space : KeyCode = 32
+;;; Digit `0` key.
+public key_0 : KeyCode = 48
+;;; Digit `1` key.
+public key_1 : KeyCode = 49
+;;; Digit `2` key.
+public key_2 : KeyCode = 50
+;;; Digit `3` key.
+public key_3 : KeyCode = 51
+;;; Digit `4` key.
+public key_4 : KeyCode = 52
+;;; Digit `5` key.
+public key_5 : KeyCode = 53
+;;; Digit `6` key.
+public key_6 : KeyCode = 54
+;;; Digit `7` key.
+public key_7 : KeyCode = 55
+;;; Digit `8` key.
+public key_8 : KeyCode = 56
+;;; Digit `9` key.
+public key_9 : KeyCode = 57
+;;; Letter `A` key.
+public key_a : KeyCode = 65
+;;; Letter `B` key.
+public key_b : KeyCode = 66
+;;; Letter `C` key.
+public key_c : KeyCode = 67
+;;; Letter `D` key.
+public key_d : KeyCode = 68
+;;; Letter `E` key.
+public key_e : KeyCode = 69
+;;; Letter `F` key.
+public key_f : KeyCode = 70
+;;; Letter `G` key.
+public key_g : KeyCode = 71
+;;; Letter `H` key.
+public key_h : KeyCode = 72
+;;; Letter `I` key.
+public key_i : KeyCode = 73
+;;; Letter `J` key.
+public key_j : KeyCode = 74
+;;; Letter `K` key.
+public key_k : KeyCode = 75
+;;; Letter `L` key.
+public key_l : KeyCode = 76
+;;; Letter `M` key.
+public key_m : KeyCode = 77
+;;; Letter `N` key.
+public key_n : KeyCode = 78
+;;; Letter `O` key.
+public key_o : KeyCode = 79
+;;; Letter `P` key.
+public key_p : KeyCode = 80
+;;; Letter `Q` key.
+public key_q : KeyCode = 81
+;;; Letter `R` key.
+public key_r : KeyCode = 82
+;;; Letter `S` key.
+public key_s : KeyCode = 83
+;;; Letter `T` key.
+public key_t : KeyCode = 84
+;;; Letter `U` key.
+public key_u : KeyCode = 85
+;;; Letter `V` key.
+public key_v : KeyCode = 86
+;;; Letter `W` key.
+public key_w : KeyCode = 87
+;;; Letter `X` key.
+public key_x : KeyCode = 88
+;;; Letter `Y` key.
+public key_y : KeyCode = 89
+;;; Letter `Z` key.
+public key_z : KeyCode = 90
+;;; Up arrow key.
+public key_up : KeyCode = 128
+;;; Down arrow key.
+public key_down : KeyCode = 129
+;;; Left arrow key.
+public key_left : KeyCode = 130
+;;; Right arrow key.
+public key_right : KeyCode = 131
+;;; Shift modifier key.
+public key_shift : KeyCode = 132
+;;; Control modifier key.
+public key_ctrl : KeyCode = 133
+;;; Alt modifier key.
+public key_alt : KeyCode = 134
+
+;;; Primary (left) mouse button.
+public mouse_left : MouseButton = 0
+;;; Secondary (right) mouse button.
+public mouse_right : MouseButton = 1
+;;; Middle (wheel) mouse button.
+public mouse_middle : MouseButton = 2
+
+;;; Windowing backend platform selector for GLFW 3.4 runtime detection or browser canvas hosting.
+public WindowPlatform = enum [/attr/backing U8] {
+    ;;; Automatic runtime detection (Wayland/X11/Win32/Cocoa/Null).
+    .any = 0
+    ;;; Linux Wayland backend (dynamically loaded via `dlopen`).
+    .wayland = 1
+    ;;; Linux X11 backend (dynamically loaded via `dlopen`, useful for RenderDoc).
+    .x11 = 2
+    ;;; Windows Win32 backend.
+    .win32 = 3
+    ;;; macOS Cocoa backend.
+    .cocoa = 4
+    ;;; Headless GLFW Null platform for automated testing and CI.
+    .null_headless = 5
+    ;;; Browser HTML `<canvas>` WebGPU/DOM backend (`wasm32`).
+    .web_canvas = 6
+}
+
+;;; Boolean creation hints mapped to desktop GLFW window hints (ignored on headless/web where inapplicable).
+public WindowFlags = struct {
+    ;;; Give the window initial input focus on creation.
+    .focused: Bool = true
+    ;;; Start the window minimized / iconified.
+    .iconified: Bool = false
+    ;;; Show the window immediately on creation.
+    .visible: Bool = true
+    ;;; Start the window maximized.
+    .maximized: Bool = false
+    ;;; Draw OS title bar and border decorations.
+    .decorated: Bool = true
+    ;;; Keep the window floating above regular windows.
+    .floating: Bool = false
+    ;;; Allow user resizing of the window.
+    .resizable: Bool = true
+    ;;; Automatically iconify fullscreen windows on focus loss.
+    .auto_iconify: Bool = true
+    ;;; Focus the window whenever `show` is called.
+    .focus_on_show: Bool = true
+    ;;; Center the cursor when entering fullscreen mode.
+    .center_cursor: Bool = false
+    ;;; Scale window dimensions automatically to monitor DPI.
+    .scale_to_monitor: Bool = false
+    ;;; Scale framebuffer to monitor content scale on high-DPI displays.
+    .scale_framebuffer: Bool = true
+    ;;; Request a transparent compositor framebuffer when supported.
+    .transparent_framebuffer: Bool = false
+    ;;; Allow mouse events to pass through the window.
+    .mouse_passthrough: Bool = false
+    ;;; Enable automatic GPU switching on macOS Cocoa.
+    .cocoa_graphics_switching: Bool = false
+    ;;; Enable Alt+Space keyboard menu on Win32.
+    .win32_keyboard_menu: Bool = false
+    ;;; Honor Win32 `STARTUPINFO` show state on first show.
+    .win32_showdefault: Bool = true
+}
+
+;;; Optional platform-specific string hints applied before desktop window creation.
+public WindowStrings = struct {
+    ;;; macOS Cocoa frame autosave name.
+    .cocoa_frame_name: opt ptr 'Constant slice U8 = null
+    ;;; Linux X11 `WM_CLASS` class name.
+    .x11_class_name: opt ptr 'Constant slice U8 = null
+    ;;; Linux X11 `WM_CLASS` instance name.
+    .x11_instance_name: opt ptr 'Constant slice U8 = null
+    ;;; Linux Wayland `xdg_toplevel` `app_id`.
+    .wayland_app_id: opt ptr 'Constant slice U8 = null
+}
+
+;;; Portable window creation configuration for desktop GLFW and browser canvas hosts.
+public WindowConfig = struct {
+    ;;; Initial window title or HTML document/canvas label.
+    .title: ptr 'Constant slice U8 = "Tess Kit Window"
+    ;;; Initial logical width in screen coordinates / CSS pixels.
+    .width: U32 = 1280
+    ;;; Initial logical height in screen coordinates / CSS pixels.
+    .height: U32 = 720
+    ;;; Optional initial screen position `(x, y)` on desktop backends.
+    .position: opt /math/IVec2 = null
+    ;;; Enable vertical synchronization when supported by the presentation surface.
+    .vsync: Bool = true
+    ;;; Desktop boolean window creation flags.
+    .flags: WindowFlags = WindowFlags{}
+    ;;; Optional platform-specific string hints.
+    .strings: WindowStrings = WindowStrings{}
+    ;;; Requested windowing platform backend (`.any` by default).
+    .platform: WindowPlatform = .any
+}
+
+;;; Portable fixed-width keyboard and pointer state polled once per frame.
+public InputState = newtype struct {
+    ;;; Level-triggered key state (`1` = currently held).
+    .keys_down: array 256 U8 = [U8 0] ** 256
+    ;;; Edge-triggered key transitions (`1` = pressed on the current frame).
+    .keys_pressed: array 256 U8 = [U8 0] ** 256
+    ;;; Pointer horizontal position in logical window coordinates.
+    .mouse_x: F32 = 0.0
+    ;;; Pointer vertical position in logical window coordinates.
+    .mouse_y: F32 = 0.0
+    ;;; Accumulated horizontal scroll delta for the current frame.
+    .scroll_x: F32 = 0.0
+    ;;; Accumulated vertical scroll delta for the current frame.
+    .scroll_y: F32 = 0.0
+    ;;; Bitmask of currently pressed mouse buttons (bit `btn`).
+    .mouse_buttons: U8 = 0
+} with
+    ;;; Empty initial input state with no pressed keys or buttons.
+    empty = Self{}
+
+    ;;; Clear per-frame edge transitions (`keys_pressed` and scroll deltas) before polling new input.
+    clearFrameTransitions = fun self: ptr $R Self -> () with [/mem/Write R].
+        i = local USize 0
+        while i < 256.
+            self.keys_pressed[i] <- 0
+            i <- i + 1
+        self.scroll_x <- 0.0
+        self.scroll_y <- 0.0
+
+    ;;; Update the level state of `key` and record a fresh press edge on `false -> true`.
+    setKey = fun self: ptr $R Self, key: KeyCode, down: Bool -> () with [/mem/ReadWrite R].
+        idx = /instr/castWrap USize key
+        when idx < 256.
+            was_down = self.keys_down[idx] != 0
+            self.keys_down[idx] <- if down. 1 else 0
+            when down, not was_down.
+                self.keys_pressed[idx] <- 1
+
+    ;;; Return `true` while `key` is held down.
+    isKeyDown = fun self: ptr $R Self, key: KeyCode -> Bool with [/mem/Read R].
+        idx = /instr/castWrap USize key
+        when idx >= 256. return false
+        self.keys_down[idx] != 0
+
+    ;;; Return `true` on the frame `key` transitioned from up to down.
+    isKeyPressed = fun self: ptr $R Self, key: KeyCode -> Bool with [/mem/Read R].
+        idx = /instr/castWrap USize key
+        when idx >= 256. return false
+        self.keys_pressed[idx] != 0
+
+    ;;; Update the pointer coordinates `(x, y)`.
+    setMousePos = fun self: ptr $R Self, x: F32, y: F32 -> () with [/mem/Write R].
+        self.mouse_x <- x
+        self.mouse_y <- y
+
+    ;;; Return the current pointer coordinates as a `Vec2`.
+    mousePos = fun self: ptr $R Self -> /math/Vec2 with [/mem/Read R].
+        [self.mouse_x, self.mouse_y]
+
+    ;;; Update whether mouse button `btn` is pressed.
+    setMouseButton = fun self: ptr $R Self, btn: MouseButton, down: Bool -> () with [
+        /mem/ReadWrite R
+    ].
+        when btn < 8.
+            bit = U8 1 bshl btn
+            if down.
+                self.mouse_buttons <- self.mouse_buttons bor bit
+            else
+                self.mouse_buttons <- self.mouse_buttons band bnot bit
+
+    ;;; Return `true` while mouse button `btn` is held down.
+    isMouseDown = fun self: ptr $R Self, btn: MouseButton -> Bool with [/mem/Read R].
+        when btn >= 8. return false
+        bit = U8 1 bshl btn
+        self.mouse_buttons band bit != 0
+
+    ;;; Accumulate a scroll wheel delta `(dx, dy)` for the current frame.
+    addScroll = fun self: ptr $R Self, dx: F32, dy: F32 -> () with [/mem/ReadWrite R].
+        self.scroll_x <- self.scroll_x + dx
+        self.scroll_y <- self.scroll_y + dy
+
+;;; Portable runtime state snapshot of a window and its input device state.
+public WindowState = newtype struct {
+    ;;; Logical window identifier.
+    .window_id: WindowId = WindowId.primary
+    ;;; Logical window width in screen coordinates.
+    .width: U32 = 1280
+    ;;; Logical window height in screen coordinates.
+    .height: U32 = 720
+    ;;; Physical framebuffer width in pixels.
+    .fb_width: U32 = 1280
+    ;;; Physical framebuffer height in pixels.
+    .fb_height: U32 = 720
+    ;;; Display DPI content scale factor (`1.0` at standard DPI).
+    .content_scale: F32 = 1.0
+    ;;; Whether this window is the primary application window.
+    .is_primary: Bool = true
+    ;;; Whether the window is currently open.
+    .is_open: Bool = true
+    ;;; Whether a close request has been observed.
+    .should_close: Bool = false
+    ;;; Whether the window currently holds OS/browser input focus.
+    .focused: Bool = true
+    ;;; Opaque host handle token (`0` on headless or web canvas).
+    .native_handle: U64 = 0
+    ;;; Active windowing platform.
+    .platform: WindowPlatform = .null_headless
+    ;;; Current window title (truncated to 64 UTF-8 bytes).
+    .title: ecs/ShortName = ecs/ShortName.empty
+    ;;; Current keyboard and pointer input state.
+    .input: InputState = InputState.empty
+    ;;; Number of times `pollEvents` has been invoked on this window.
+    .poll_count: U64 = 0
+} with
+    ;;; Construct a `WindowState` initialized from `cfg`.
+    fromConfig = fun cfg: WindowConfig -> Self.
+        Self{
+            .window_id = WindowId.primary
+            .width = cfg.width
+            .height = cfg.height
+            .fb_width = cfg.width
+            .fb_height = cfg.height
+            .content_scale = 1.0
+            .is_primary = true
+            .is_open = true
+            .should_close = false
+            .focused = cfg.flags.focused
+            .platform = cfg.platform
+            .title = ecs/ShortName.fromSlice cfg.title
+        }
+
+    ;;; Update logical window dimensions.
+    setSize = fun self: ptr $R Self, w: U32, h: U32 -> () with [/mem/Write R].
+        self.width <- w
+        self.height <- h
+
+    ;;; Update physical framebuffer dimensions.
+    setFramebufferSize = fun self: ptr $R Self, w: U32, h: U32 -> () with [/mem/Write R].
+        self.fb_width <- w
+        self.fb_height <- h
+
+    ;;; Update the stored window title.
+    setTitle = fun self: ptr $R Self, title: ptr $Rt slice U8 -> () with [
+        /mem/Write R
+        /mem/Read Rt
+    ].
+        self.title <- ecs/ShortName.fromSlice title
+
+    ;;; Project this window state into a Host Meta-World `ecs/WindowHandle` component.
+    toMetaWindowHandle = fun self: ptr $R Self -> ecs/WindowHandle with [/mem/Read R].
+        ecs/WindowHandle{
+            .window_id = self.window_id.raw ()
+            .width = self.fb_width
+            .height = self.fb_height
+            .is_primary = self.is_primary
+            .is_open = self.is_open and not self.should_close
+            .native_handle = self.native_handle
+        }

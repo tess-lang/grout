@@ -1,0 +1,1110 @@
+// Portable Browser WebGPU + Headless Node.js host for Layer 2 `kit` Wasm32 mods.
+//
+// Wires `tess-runtime.mjs` (`EnvBuilder`, `HookRegistry`, `readAbiManifest`, `readShadersSection`)
+// and `NagaBridge` (`naga.wasm` SPIR-V 1.6 -> WGSL) to the `"kit.ecs"`, `"kit.gfx"`,
+// `"kit.window"`, and `"kit.input"` boundary effects.
+
+import {
+  readAbiManifest,
+  readShadersSection,
+  CapPolicy,
+  HookPhase,
+  HookRegistry,
+  EnvBuilder,
+} from "./tess-runtime.mjs";
+import { NagaBridge } from "./naga-bridge.mjs";
+
+const TEXT_DECODER = new TextDecoder("utf-8");
+
+const TEXTURE_FORMATS = [
+  "rgba8unorm",
+  "rgba8unorm-srgb",
+  "bgra8unorm",
+  "bgra8unorm-srgb",
+  "rgba16float",
+  "rgba32float",
+  "r8unorm",
+  "depth32float",
+  "depth24plus-stencil8",
+  "surface_preferred",
+];
+
+const TOPOLOGIES = ["triangle-list", "triangle-strip", "line-list", "point-list"];
+const CULL_MODES = ["none", "front", "back"];
+const FILTER_MODES = ["nearest", "linear"];
+const ADDRESS_MODES = ["clamp-to-edge", "repeat", "mirror-repeat"];
+
+const DOM_CODE_MAP = Object.freeze({
+  Space: 32,
+  Enter: 13,
+  Escape: 27,
+  Tab: 9,
+  ArrowUp: 128,
+  ArrowDown: 129,
+  ArrowLeft: 130,
+  ArrowRight: 131,
+  ShiftLeft: 132,
+  ShiftRight: 132,
+  ControlLeft: 133,
+  ControlRight: 133,
+  AltLeft: 134,
+  AltRight: 134,
+});
+
+export function domCodeToKeyCode(code) {
+  if (code in DOM_CODE_MAP) return DOM_CODE_MAP[code];
+  if (typeof code === "string" && code.length === 4 && code.startsWith("Key")) {
+    const ch = code.charCodeAt(3);
+    if (ch >= 65 && ch <= 90) return ch;
+  }
+  if (typeof code === "string" && code.length === 6 && code.startsWith("Digit")) {
+    const ch = code.charCodeAt(5);
+    if (ch >= 48 && ch <= 57) return ch;
+  }
+  return 0;
+}
+
+function decodeUtf8(u8OrStr) {
+  if (typeof u8OrStr === "string") return u8OrStr;
+  if (!u8OrStr || u8OrStr.byteLength === 0) return "";
+  return TEXT_DECODER.decode(u8OrStr);
+}
+
+function captureSliceBuffer(u8, onBuffer) {
+  if (u8 && u8.buffer instanceof ArrayBuffer && u8.buffer.byteLength > 0 && onBuffer) {
+    onBuffer(u8.buffer);
+  }
+}
+
+/**
+ * Lightweight JS implementation of the `"kit.ecs"` boundary capability.
+ */
+export class JsEcsWorld {
+  constructor(worldId = 1) {
+    this.worldId = worldId;
+    this.nextCompId = 1;
+    this.nextResId = 1;
+    this.nextEventId = 1;
+    this.nextRelId = 1;
+    this.nextEntityIdx = 1;
+
+    this.compByName = new Map();
+    this.resByName = new Map();
+    this.eventByName = new Map();
+    this.relByName = new Map();
+
+    this.aliveEntities = new Set();
+    this.stagedSpawns = new Set();
+    this.stagedDespawns = new Set();
+    this.stagedAdds = [];
+    this.stagedRemoves = [];
+
+    this.components = new Map();
+    this.resources = new Map();
+    this.edges = new Map();
+  }
+
+  registerComponent(name, layoutHash, size, align) {
+    if (this.compByName.has(name)) return this.compByName.get(name).id;
+    const id = this.nextCompId++;
+    this.compByName.set(name, { id, name, layoutHash, size, align });
+    return id;
+  }
+
+  registerResource(name, layoutHash, size, align) {
+    if (this.resByName.has(name)) return this.resByName.get(name).id;
+    const id = this.nextResId++;
+    this.resByName.set(name, { id, name, layoutHash, size, align });
+    return id;
+  }
+
+  spawn() {
+    const idx = BigInt(this.nextEntityIdx++);
+    const gen = 1n;
+    const eid = (gen << 32n) | idx;
+    this.stagedSpawns.add(eid);
+    return eid;
+  }
+
+  despawn(eid) {
+    this.stagedDespawns.add(BigInt(eid));
+  }
+
+  addRaw(eid, cid, bytes) {
+    this.stagedAdds.push({ eid: BigInt(eid), cid: cid >>> 0, bytes: bytes.slice() });
+  }
+
+  removeRaw(eid, cid) {
+    this.stagedRemoves.push({ eid: BigInt(eid), cid: cid >>> 0 });
+  }
+
+  flush() {
+    for (const eid of this.stagedSpawns) {
+      this.aliveEntities.add(eid);
+      if (!this.components.has(eid)) this.components.set(eid, new Map());
+    }
+    this.stagedSpawns.clear();
+
+    for (const item of this.stagedAdds) {
+      if (!this.aliveEntities.has(item.eid)) continue;
+      let cmap = this.components.get(item.eid);
+      if (!cmap) {
+        cmap = new Map();
+        this.components.set(item.eid, cmap);
+      }
+      cmap.set(item.cid, item.bytes);
+    }
+    this.stagedAdds.length = 0;
+
+    for (const item of this.stagedRemoves) {
+      const cmap = this.components.get(item.eid);
+      if (cmap) cmap.delete(item.cid);
+    }
+    this.stagedRemoves.length = 0;
+
+    for (const eid of this.stagedDespawns) {
+      this.aliveEntities.delete(eid);
+      this.components.delete(eid);
+    }
+    this.stagedDespawns.clear();
+  }
+
+  readRaw(eid, cid) {
+    const cmap = this.components.get(BigInt(eid));
+    if (!cmap) return null;
+    return cmap.get(cid >>> 0) ?? null;
+  }
+
+  writeRaw(eid, cid, bytes) {
+    const key = BigInt(eid);
+    if (!this.aliveEntities.has(key)) return false;
+    let cmap = this.components.get(key);
+    if (!cmap) {
+      cmap = new Map();
+      this.components.set(key, cmap);
+    }
+    cmap.set(cid >>> 0, bytes.slice());
+    return true;
+  }
+
+  hasComp(eid, cid) {
+    const cmap = this.components.get(BigInt(eid));
+    return Boolean(cmap && cmap.has(cid >>> 0));
+  }
+
+  insertResourceRaw(rid, bytes) {
+    this.resources.set(rid >>> 0, bytes.slice());
+  }
+
+  readResourceRaw(rid) {
+    return this.resources.get(rid >>> 0) ?? null;
+  }
+
+  readResourceByName(name) {
+    const meta = this.resByName.get(name);
+    if (!meta) return null;
+    return this.resources.get(meta.id) ?? null;
+  }
+
+  entityCount() {
+    return this.aliveEntities.size;
+  }
+
+  capabilityHandlers(onBuffer) {
+    return {
+      activeWorld: () => this.worldId,
+      registerComponent: (nameU8, lh, sz, al) => {
+        captureSliceBuffer(nameU8, onBuffer);
+        return this.registerComponent(decodeUtf8(nameU8), lh, sz >>> 0, al >>> 0);
+      },
+      registerResource: (nameU8, lh, sz, al) => {
+        captureSliceBuffer(nameU8, onBuffer);
+        return this.registerResource(decodeUtf8(nameU8), lh, sz >>> 0, al >>> 0);
+      },
+      registerEvent: (nameU8, _lh, _sz, _al) => {
+        captureSliceBuffer(nameU8, onBuffer);
+        const name = decodeUtf8(nameU8);
+        if (this.eventByName.has(name)) return this.eventByName.get(name);
+        const id = this.nextEventId++;
+        this.eventByName.set(name, id);
+        return id;
+      },
+      registerRelation: (nameU8, _kind) => {
+        captureSliceBuffer(nameU8, onBuffer);
+        const name = decodeUtf8(nameU8);
+        if (this.relByName.has(name)) return this.relByName.get(name);
+        const id = this.nextRelId++;
+        this.relByName.set(name, id);
+        return id;
+      },
+      spawn: () => this.spawn(),
+      despawn: (eid) => this.despawn(eid),
+      addRaw: (eid, cid, dataU8) => {
+        captureSliceBuffer(dataU8, onBuffer);
+        this.addRaw(eid, cid, dataU8);
+      },
+      removeRaw: (eid, cid) => this.removeRaw(eid, cid),
+      readRaw: (eid, cid, outU8) => {
+        captureSliceBuffer(outU8, onBuffer);
+        const src = this.readRaw(eid, cid);
+        if (!src || !outU8) return 0;
+        const n = Math.min(outU8.byteLength, src.byteLength);
+        outU8.set(src.subarray(0, n));
+        return n;
+      },
+      writeRaw: (eid, cid, dataU8) => {
+        captureSliceBuffer(dataU8, onBuffer);
+        return this.writeRaw(eid, cid, dataU8) ? 1 : 0;
+      },
+      hasComp: (eid, cid) => (this.hasComp(eid, cid) ? 1 : 0),
+      getCompOffset: () => 0,
+      insertResourceRaw: (rid, dataU8) => {
+        captureSliceBuffer(dataU8, onBuffer);
+        this.insertResourceRaw(rid, dataU8);
+      },
+      readResourceRaw: (rid, outU8) => {
+        captureSliceBuffer(outU8, onBuffer);
+        const src = this.readResourceRaw(rid);
+        if (!src || !outU8) return 0;
+        const n = Math.min(outU8.byteLength, src.byteLength);
+        outU8.set(src.subarray(0, n));
+        return n;
+      },
+      removeResourceRaw: (rid) => (this.resources.delete(rid >>> 0) ? 1 : 0),
+      hasResource: (rid) => (this.resources.has(rid >>> 0) ? 1 : 0),
+      getResourceOffset: () => 0,
+      link: (src, rel, dst) => {
+        const k = `${src}:${rel}`;
+        if (!this.edges.has(k)) this.edges.set(k, new Set());
+        this.edges.get(k).add(BigInt(dst));
+      },
+      unlink: (src, rel, dst) => {
+        this.edges.get(`${src}:${rel}`)?.delete(BigInt(dst));
+      },
+      unlinkAll: (src, rel) => {
+        this.edges.delete(`${src}:${rel}`);
+      },
+      hasEdge: (src, rel, dst) => (this.edges.get(`${src}:${rel}`)?.has(BigInt(dst)) ? 1 : 0),
+      flush: () => this.flush(),
+      isAlive: (eid) => (this.aliveEntities.has(BigInt(eid)) ? 1 : 0),
+      entityCount: () => this.entityCount(),
+      queryBegin: () => 0,
+      queryEnd: () => undefined,
+    };
+  }
+}
+
+/**
+ * Browser `<canvas>` and DOM input host implementing `"kit.window"` and `"kit.input"`.
+ */
+export class BrowserWindowHost {
+  constructor({ width = 960, height = 540, dpr = 1.0, canvas = null } = {}) {
+    this.canvas = canvas;
+    this.width = width;
+    this.height = height;
+    this.dpr = dpr;
+    this.fbWidth = Math.max(1, Math.round(width * dpr));
+    this.fbHeight = Math.max(1, Math.round(height * dpr));
+    this.title = "Tess Kit WebGPU Host";
+    this.shouldClose = false;
+    this.pollCount = 0;
+
+    this.keysDown = new Uint8Array(256);
+    this.keysPressed = new Uint8Array(256);
+    this.mouseX = width * 0.5;
+    this.mouseY = height * 0.5;
+    this.mouseButtons = 0;
+    this.scrollY = 0;
+
+    this._listeners = [];
+    if (canvas) {
+      this._attachDomEvents(canvas);
+    }
+  }
+
+  _attachDomEvents(canvas) {
+    const syncSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
+      const cw = Math.max(64, Math.floor(rect.width || this.width));
+      const ch = Math.max(64, Math.floor(rect.height || this.height));
+      this.width = cw;
+      this.height = ch;
+      this.dpr = dpr;
+      this.fbWidth = Math.max(1, Math.floor(cw * dpr));
+      this.fbHeight = Math.max(1, Math.floor(ch * dpr));
+      if (canvas.width !== this.fbWidth || canvas.height !== this.fbHeight) {
+        canvas.width = this.fbWidth;
+        canvas.height = this.fbHeight;
+      }
+    };
+    syncSize();
+
+    const onPointerMove = (e) => {
+      const rect = canvas.getBoundingClientRect();
+      this.mouseX = e.clientX - rect.left;
+      this.mouseY = e.clientY - rect.top;
+    };
+    const onPointerDown = (e) => {
+      onPointerMove(e);
+      if (e.button >= 0 && e.button < 8) {
+        this.mouseButtons |= 1 << e.button;
+      }
+    };
+    const onPointerUp = (e) => {
+      if (e.button >= 0 && e.button < 8) {
+        this.mouseButtons &= ~(1 << e.button);
+      }
+    };
+    const onWheel = (e) => {
+      this.scrollY += e.deltaY;
+    };
+    const onKeyDown = (e) => {
+      const kc = domCodeToKeyCode(e.code);
+      if (kc > 0 && kc < 256) {
+        if (!this.keysDown[kc]) this.keysPressed[kc] = 1;
+        this.keysDown[kc] = 1;
+        if (e.code === "Space") e.preventDefault();
+      }
+    };
+    const onKeyUp = (e) => {
+      const kc = domCodeToKeyCode(e.code);
+      if (kc > 0 && kc < 256) {
+        this.keysDown[kc] = 0;
+      }
+    };
+
+    const add = (target, ev, fn, opts) => {
+      target.addEventListener(ev, fn, opts);
+      this._listeners.push(() => target.removeEventListener(ev, fn, opts));
+    };
+    add(globalThis, "resize", syncSize);
+    add(canvas, "pointermove", onPointerMove);
+    add(canvas, "pointerdown", onPointerDown);
+    add(globalThis, "pointerup", onPointerUp);
+    add(canvas, "wheel", onWheel, { passive: true });
+    add(globalThis, "keydown", onKeyDown);
+    add(globalThis, "keyup", onKeyUp);
+  }
+
+  detach() {
+    for (const off of this._listeners) off();
+    this._listeners.length = 0;
+  }
+
+  setKey(keyCode, down) {
+    const idx = keyCode & 0xff;
+    if (down && !this.keysDown[idx]) this.keysPressed[idx] = 1;
+    this.keysDown[idx] = down ? 1 : 0;
+  }
+
+  setMousePos(x, y) {
+    this.mouseX = x;
+    this.mouseY = y;
+  }
+
+  endFrameTransitions() {
+    this.keysPressed.fill(0);
+    this.scrollY = 0;
+  }
+
+  windowHandlers(onBuffer) {
+    return {
+      width: () => this.width >>> 0,
+      height: () => this.height >>> 0,
+      framebufferWidth: () => this.fbWidth >>> 0,
+      framebufferHeight: () => this.fbHeight >>> 0,
+      contentScale: () => this.dpr,
+      shouldClose: () => (this.shouldClose ? 1 : 0),
+      requestClose: () => {
+        this.shouldClose = true;
+      },
+      setTitle: (titleU8) => {
+        captureSliceBuffer(titleU8, onBuffer);
+        this.title = decodeUtf8(titleU8);
+        if (typeof globalThis.document !== "undefined") {
+          globalThis.document.title = this.title;
+        }
+      },
+      pollEvents: () => {
+        this.pollCount += 1;
+      },
+    };
+  }
+
+  inputHandlers() {
+    return {
+      isKeyDown: (kc) => (kc >= 0 && kc < 256 && this.keysDown[kc] ? 1 : 0),
+      isKeyPressed: (kc) => (kc >= 0 && kc < 256 && this.keysPressed[kc] ? 1 : 0),
+      mouseX: () => this.mouseX,
+      mouseY: () => this.mouseY,
+      isMouseDown: (btn) => (btn >= 0 && btn < 8 && (this.mouseButtons & (1 << btn)) !== 0 ? 1 : 0),
+      scrollY: () => this.scrollY,
+    };
+  }
+}
+
+/**
+ * WebGPU + Headless implementation of the `"kit.gfx"` boundary capability.
+ */
+export class WebGpuGfxHost {
+  constructor({ naga, device = null, context = null, surfaceFormat = "bgra8unorm", windowHost = null } = {}) {
+    this.naga = naga;
+    this.device = device;
+    this.context = context;
+    this.surfaceFormat = surfaceFormat;
+    this.windowHost = windowHost;
+
+    this.nextShaderId = 1;
+    this.nextBufferId = 1;
+    this.nextTextureId = 1;
+    this.nextSamplerId = 1;
+    this.nextPipelineId = 1;
+    this.nextBindGroupId = 1;
+
+    this.shaders = new Map();
+    this.buffers = new Map();
+    this.textures = new Map();
+    this.samplers = new Map();
+    this.pipelines = new Map();
+    this.bindGroups = new Map();
+
+    this.recordedCommands = [];
+    this.drawCount = 0;
+    this.dispatchCount = 0;
+    this.lastClearColor = [0, 0, 0, 1];
+    this.lastBufferWrite = new Uint8Array(0);
+
+    this._encoder = null;
+    this._renderPass = null;
+    this._computePass = null;
+    this._activePipelineId = 0;
+  }
+
+  _mapBufferUsage(mask) {
+    if (typeof GPUBufferUsage === "undefined") return mask;
+    let out = 0;
+    if (mask & (1 << 0)) out |= GPUBufferUsage.VERTEX;
+    if (mask & (1 << 1)) out |= GPUBufferUsage.INDEX;
+    if (mask & (1 << 2)) out |= GPUBufferUsage.UNIFORM;
+    if (mask & (1 << 3)) out |= GPUBufferUsage.STORAGE;
+    if (mask & (1 << 4)) out |= GPUBufferUsage.COPY_SRC;
+    if (mask & (1 << 5)) out |= GPUBufferUsage.COPY_DST;
+    if (mask & (1 << 6)) out |= GPUBufferUsage.INDIRECT;
+    return out || (GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+  }
+
+  _mapTextureUsage(mask) {
+    if (typeof GPUTextureUsage === "undefined") return mask;
+    let out = 0;
+    if (mask & (1 << 0)) out |= GPUTextureUsage.TEXTURE_BINDING;
+    if (mask & (1 << 1)) out |= GPUTextureUsage.STORAGE_BINDING;
+    if (mask & (1 << 2)) out |= GPUTextureUsage.RENDER_ATTACHMENT;
+    if (mask & (1 << 3)) out |= GPUTextureUsage.COPY_SRC;
+    if (mask & (1 << 4)) out |= GPUTextureUsage.COPY_DST;
+    return out || (GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
+  }
+
+  _resolveFormat(code) {
+    const f = TEXTURE_FORMATS[code] ?? "surface_preferred";
+    return f === "surface_preferred" ? this.surfaceFormat : f;
+  }
+
+  _blendConfig(blendCode) {
+    if (blendCode === 1) {
+      return {
+        color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      };
+    }
+    if (blendCode === 2) {
+      return {
+        color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      };
+    }
+    return undefined;
+  }
+
+  _compileShader(name, targetCode, spvHash, spvBytes, manifestJson) {
+    if (spvBytes.byteLength < 20 || spvBytes.byteLength % 4 !== 0) {
+      throw new Error(`Invalid SPIR-V byte length for shader '${name}': ${spvBytes.byteLength}`);
+    }
+    const dv = new DataView(spvBytes.buffer, spvBytes.byteOffset, spvBytes.byteLength);
+    const magic = dv.getUint32(0, true);
+    if (magic !== 0x07230203) {
+      throw new Error(`Invalid SPIR-V magic for shader '${name}': 0x${magic.toString(16)}`);
+    }
+    const res = this.naga.spvToWgsl(spvBytes);
+    if (!res.ok) {
+      throw new Error(`Naga SPIR-V -> WGSL failed for '${name}': ${res.error}`);
+    }
+    const manifest = manifestJson ? JSON.parse(manifestJson) : {};
+    const gpuModule = this.device
+      ? this.device.createShaderModule({ label: name, code: res.wgsl })
+      : null;
+
+    const stages = manifest.stages ?? manifest.entry_points ?? [];
+    const vertEntry = stages.find((s) => s.stage === "vertex")?.name ?? "vert";
+    const fragEntry = stages.find((s) => s.stage === "fragment")?.name ?? "frag";
+    const compEntry = stages.find((s) => s.stage === "compute")?.name ?? "compMain";
+
+    return {
+      name,
+      target: targetCode === 1 ? "spirv64" : "spirv32",
+      spvHash: BigInt(spvHash),
+      spvByteLen: spvBytes.byteLength,
+      manifestJson,
+      manifest,
+      wgsl: res.wgsl,
+      gpuModule,
+      vertEntry,
+      fragEntry,
+      compEntry,
+      replaceCount: 0,
+      alive: true,
+    };
+  }
+
+  _ensureGpuBindGroup(bgRecord, pipelineRecord) {
+    if (!this.device) return null;
+    if (bgRecord.gpuBindGroup) return bgRecord.gpuBindGroup;
+    if (!pipelineRecord?.gpuPipeline) return null;
+    const layout = pipelineRecord.gpuPipeline.getBindGroupLayout(bgRecord.setIndex);
+    const entries = bgRecord.entries.map((e) => {
+      if (e.kind === 0 || e.kind === 1) {
+        const buf = this.buffers.get(e.resourceId);
+        if (!buf?.gpuBuffer) throw new Error(`Missing GPU buffer handle ${e.resourceId}`);
+        const res = { buffer: buf.gpuBuffer, offset: e.offset };
+        if (e.size > 0) res.size = e.size;
+        return { binding: e.binding, resource: res };
+      }
+      if (e.kind === 2) {
+        const tex = this.textures.get(e.resourceId);
+        if (!tex?.gpuTexture) throw new Error(`Missing GPU texture handle ${e.resourceId}`);
+        return { binding: e.binding, resource: tex.gpuTexture.createView() };
+      }
+      const samp = this.samplers.get(e.resourceId);
+      if (!samp?.gpuSampler) throw new Error(`Missing GPU sampler handle ${e.resourceId}`);
+      return { binding: e.binding, resource: samp.gpuSampler };
+    });
+    bgRecord.gpuBindGroup = this.device.createBindGroup({
+      label: `kit_bg_${bgRecord.id}`,
+      layout,
+      entries,
+    });
+    return bgRecord.gpuBindGroup;
+  }
+
+  clearRecordedCommands() {
+    this.recordedCommands.length = 0;
+    this.drawCount = 0;
+    this.dispatchCount = 0;
+  }
+
+  capabilityHandlers(getBuffer, onBuffer) {
+    return {
+      registerShader: (nameU8, targetCode, spvHash, spvU8, manifestU8) => {
+        captureSliceBuffer(spvU8, onBuffer);
+        const name = decodeUtf8(nameU8);
+        const spvBytes = spvU8.slice();
+        const manifestJson = decodeUtf8(manifestU8);
+        const rec = this._compileShader(name, targetCode >>> 0, spvHash, spvBytes, manifestJson);
+        const id = this.nextShaderId++;
+        rec.id = id;
+        this.shaders.set(id, rec);
+        return id;
+      },
+
+      replaceShader: (handle, spvHash, spvU8, manifestU8) => {
+        captureSliceBuffer(spvU8, onBuffer);
+        const existing = this.shaders.get(handle >>> 0);
+        if (!existing || !existing.alive) return 0;
+        const spvBytes = spvU8.slice();
+        const manifestJson = decodeUtf8(manifestU8);
+        const updated = this._compileShader(
+          existing.name,
+          existing.target === "spirv64" ? 1 : 0,
+          spvHash,
+          spvBytes,
+          manifestJson,
+        );
+        updated.id = existing.id;
+        updated.replaceCount = existing.replaceCount + 1;
+        this.shaders.set(existing.id, updated);
+        return 1;
+      },
+
+      destroyShader: (handle) => {
+        const s = this.shaders.get(handle >>> 0);
+        if (s) s.alive = false;
+      },
+
+      createBuffer: (sizeBytes, usage) => {
+        const alignedSize = Math.max(16, Math.ceil((sizeBytes >>> 0) / 16) * 16);
+        const id = this.nextBufferId++;
+        const gpuBuffer = this.device
+          ? this.device.createBuffer({
+              label: `kit_buf_${id}`,
+              size: alignedSize,
+              usage: this._mapBufferUsage(usage >>> 0),
+            })
+          : null;
+        this.buffers.set(id, {
+          id,
+          sizeBytes: sizeBytes >>> 0,
+          alignedSize,
+          usage: usage >>> 0,
+          gpuBuffer,
+          writeCount: 0,
+          bytesWritten: 0,
+          alive: true,
+        });
+        return id;
+      },
+
+      writeBuffer: (handle, offset, dataU8) => {
+        captureSliceBuffer(dataU8, onBuffer);
+        const buf = this.buffers.get(handle >>> 0);
+        if (!buf || !buf.alive) return;
+        const data = dataU8.slice();
+        buf.writeCount += 1;
+        buf.bytesWritten += data.byteLength;
+        this.lastBufferWrite = data;
+        if (this.device && buf.gpuBuffer && data.byteLength > 0) {
+          this.device.queue.writeBuffer(buf.gpuBuffer, offset >>> 0, data);
+        }
+      },
+
+      destroyBuffer: (handle) => {
+        const buf = this.buffers.get(handle >>> 0);
+        if (buf) {
+          buf.alive = false;
+          buf.gpuBuffer?.destroy();
+        }
+      },
+
+      createTexture: (descPtr) => {
+        const buf = getBuffer();
+        const dv = new DataView(buf, descPtr >>> 0, 20);
+        const width = dv.getUint32(0, true);
+        const height = dv.getUint32(4, true);
+        const fmtCode = dv.getUint8(8);
+        const usage = dv.getUint32(12, true);
+        const mipLevels = Math.max(1, dv.getUint32(16, true));
+        const id = this.nextTextureId++;
+        const format = this._resolveFormat(fmtCode);
+        const gpuTexture = this.device
+          ? this.device.createTexture({
+              label: `kit_tex_${id}`,
+              size: [Math.max(1, width), Math.max(1, height), 1],
+              mipLevelCount: mipLevels,
+              format,
+              usage: this._mapTextureUsage(usage),
+            })
+          : null;
+        this.textures.set(id, { id, width, height, format, usage, mipLevels, gpuTexture, alive: true });
+        return id;
+      },
+
+      writeTexture: (handle, width, height, pixelsU8) => {
+        captureSliceBuffer(pixelsU8, onBuffer);
+        const tex = this.textures.get(handle >>> 0);
+        if (!tex || !tex.alive) return;
+        const pixels = pixelsU8.slice();
+        if (this.device && tex.gpuTexture && pixels.byteLength > 0) {
+          this.device.queue.writeTexture(
+            { texture: tex.gpuTexture },
+            pixels,
+            { bytesPerRow: (width >>> 0) * 4 },
+            [width >>> 0, height >>> 0, 1],
+          );
+        }
+      },
+
+      destroyTexture: (handle) => {
+        const tex = this.textures.get(handle >>> 0);
+        if (tex) {
+          tex.alive = false;
+          tex.gpuTexture?.destroy();
+        }
+      },
+
+      createSampler: (packed) => {
+        const id = this.nextSamplerId++;
+        const minFilter = FILTER_MODES[packed & 0xff] ?? "linear";
+        const magFilter = FILTER_MODES[(packed >>> 8) & 0xff] ?? "linear";
+        const addressU = ADDRESS_MODES[(packed >>> 16) & 0xff] ?? "clamp-to-edge";
+        const addressV = ADDRESS_MODES[(packed >>> 24) & 0xff] ?? "clamp-to-edge";
+        const gpuSampler = this.device
+          ? this.device.createSampler({
+              minFilter,
+              magFilter,
+              addressModeU: addressU,
+              addressModeV: addressV,
+            })
+          : null;
+        this.samplers.set(id, { id, minFilter, magFilter, addressU, addressV, gpuSampler, alive: true });
+        return id;
+      },
+
+      destroySampler: (handle) => {
+        const s = this.samplers.get(handle >>> 0);
+        if (s) s.alive = false;
+      },
+
+      createRenderPipeline: (descPtr) => {
+        const buf = getBuffer();
+        const dv = new DataView(buf, descPtr >>> 0, 12);
+        const shaderId = dv.getUint32(0, true);
+        const formatCode = dv.getUint8(4);
+        const topoCode = dv.getUint8(5);
+        const blendCode = dv.getUint8(6);
+        const cullCode = dv.getUint8(7);
+        const shader = this.shaders.get(shaderId);
+        if (!shader || !shader.alive) {
+          throw new Error(`createRenderPipeline: invalid shader handle ${shaderId}`);
+        }
+        const id = this.nextPipelineId++;
+        const format = this._resolveFormat(formatCode);
+        const topology = TOPOLOGIES[topoCode] ?? "triangle-list";
+        const cullMode = CULL_MODES[cullCode] ?? "none";
+        const blend = this._blendConfig(blendCode);
+
+        const gpuPipeline = this.device
+          ? this.device.createRenderPipeline({
+              label: `kit_rpipe_${id}_${shader.name}`,
+              layout: "auto",
+              vertex: { module: shader.gpuModule, entryPoint: shader.vertEntry },
+              fragment: {
+                module: shader.gpuModule,
+                entryPoint: shader.fragEntry,
+                targets: [blend ? { format, blend } : { format }],
+              },
+              primitive: { topology, cullMode },
+            })
+          : null;
+
+        this.pipelines.set(id, {
+          id,
+          shaderId,
+          isCompute: false,
+          format,
+          topology,
+          cullMode,
+          gpuPipeline,
+          alive: true,
+        });
+        return id;
+      },
+
+      createComputePipeline: (shaderId) => {
+        const shader = this.shaders.get(shaderId >>> 0);
+        if (!shader || !shader.alive) {
+          throw new Error(`createComputePipeline: invalid shader handle ${shaderId}`);
+        }
+        const id = this.nextPipelineId++;
+        const gpuPipeline = this.device
+          ? this.device.createComputePipeline({
+              label: `kit_cpipe_${id}_${shader.name}`,
+              layout: "auto",
+              compute: { module: shader.gpuModule, entryPoint: shader.compEntry },
+            })
+          : null;
+        this.pipelines.set(id, { id, shaderId: shader.id, isCompute: true, gpuPipeline, alive: true });
+        return id;
+      },
+
+      destroyPipeline: (handle) => {
+        const p = this.pipelines.get(handle >>> 0);
+        if (p) p.alive = false;
+      },
+
+      createBindGroup: (setIndex, entriesPtrOrPair, maybeLen) => {
+        const [entriesPtr, entriesLen] = Array.isArray(entriesPtrOrPair)
+          ? entriesPtrOrPair
+          : [entriesPtrOrPair, maybeLen];
+        const buf = getBuffer();
+        const count = entriesLen >>> 0;
+        const entries = [];
+        const base = entriesPtr >>> 0;
+        // `BindEntry` is 20 bytes: binding@0(u32), kind@4(u8), resource_id@8(u32), offset@12(u32), size@16(u32).
+        for (let i = 0; i < count; i += 1) {
+          const dv = new DataView(buf, base + i * 20, 20);
+          entries.push({
+            binding: dv.getUint32(0, true),
+            kind: dv.getUint8(4),
+            resourceId: dv.getUint32(8, true),
+            offset: dv.getUint32(12, true),
+            size: dv.getUint32(16, true),
+          });
+        }
+        const id = this.nextBindGroupId++;
+        this.bindGroups.set(id, { id, setIndex: setIndex >>> 0, entries, gpuBindGroup: null, alive: true });
+        return id;
+      },
+
+      destroyBindGroup: (handle) => {
+        const bg = this.bindGroups.get(handle >>> 0);
+        if (bg) bg.alive = false;
+      },
+
+      surfaceWidth: () => (this.windowHost ? this.windowHost.fbWidth : 960) >>> 0,
+      surfaceHeight: () => (this.windowHost ? this.windowHost.fbHeight : 540) >>> 0,
+
+      beginRenderPass: (descPtr) => {
+        const buf = getBuffer();
+        const dv = new DataView(buf, descPtr >>> 0, 24);
+        const target = dv.getUint32(0, true);
+        const loadOp = dv.getUint8(4) === 1 ? "load" : "clear";
+        const storeOp = dv.getUint8(5) === 1 ? "discard" : "store";
+        const r = dv.getFloat32(8, true);
+        const g = dv.getFloat32(12, true);
+        const b = dv.getFloat32(16, true);
+        const a = dv.getFloat32(20, true);
+        this.lastClearColor = [r, g, b, a];
+        this.recordedCommands.push({ kind: "begin_render_pass", target, loadOp, storeOp, clear: [r, g, b, a] });
+
+        if (this.device && this.context) {
+          const view =
+            target === 0
+              ? this.context.getCurrentTexture().createView()
+              : this.textures.get(target)?.gpuTexture?.createView();
+          if (view) {
+            this._encoder = this.device.createCommandEncoder();
+            this._renderPass = this._encoder.beginRenderPass({
+              colorAttachments: [
+                {
+                  view,
+                  clearValue: { r, g, b, a },
+                  loadOp,
+                  storeOp,
+                },
+              ],
+            });
+          }
+        }
+      },
+
+      setPipeline: (pipeId) => {
+        this._activePipelineId = pipeId >>> 0;
+        this.recordedCommands.push({ kind: "set_pipeline", pipeId: this._activePipelineId });
+        const pipe = this.pipelines.get(this._activePipelineId);
+        if (pipe?.gpuPipeline) {
+          if (this._renderPass && !pipe.isCompute) this._renderPass.setPipeline(pipe.gpuPipeline);
+          if (this._computePass && pipe.isCompute) this._computePass.setPipeline(pipe.gpuPipeline);
+        }
+      },
+
+      setBindGroup: (setIndex, bgId) => {
+        const id = bgId >>> 0;
+        this.recordedCommands.push({ kind: "set_bind_group", setIndex: setIndex >>> 0, bgId: id });
+        const bg = this.bindGroups.get(id);
+        const pipe = this.pipelines.get(this._activePipelineId);
+        if (bg && pipe && this.device) {
+          const gbg = this._ensureGpuBindGroup(bg, pipe);
+          if (gbg) {
+            if (this._renderPass) this._renderPass.setBindGroup(setIndex >>> 0, gbg);
+            if (this._computePass) this._computePass.setBindGroup(setIndex >>> 0, gbg);
+          }
+        }
+      },
+
+      setPushConstants: (offset, dataU8) => {
+        captureSliceBuffer(dataU8, onBuffer);
+        this.recordedCommands.push({ kind: "set_push_constants", offset: offset >>> 0, len: dataU8.byteLength });
+      },
+
+      setVertexBuffer: (slot, bufId, offset) => {
+        this.recordedCommands.push({ kind: "set_vertex_buffer", slot: slot >>> 0, bufId: bufId >>> 0, offset: offset >>> 0 });
+        const buf = this.buffers.get(bufId >>> 0);
+        if (this._renderPass && buf?.gpuBuffer) {
+          this._renderPass.setVertexBuffer(slot >>> 0, buf.gpuBuffer, offset >>> 0);
+        }
+      },
+
+      draw: (vc, ic, fv, fi) => {
+        this.drawCount += 1;
+        this.recordedCommands.push({
+          kind: "draw",
+          vertexCount: vc >>> 0,
+          instanceCount: ic >>> 0,
+          firstVertex: fv >>> 0,
+          firstInstance: fi >>> 0,
+        });
+        if (this._renderPass) {
+          this._renderPass.draw(vc >>> 0, ic >>> 0, fv >>> 0, fi >>> 0);
+        }
+      },
+
+      endRenderPass: () => {
+        this.recordedCommands.push({ kind: "end_render_pass" });
+        if (this._renderPass) {
+          this._renderPass.end();
+          this._renderPass = null;
+        }
+        if (this._encoder && this.device) {
+          this.device.queue.submit([this._encoder.finish()]);
+          this._encoder = null;
+        }
+      },
+
+      beginComputePass: () => {
+        this.recordedCommands.push({ kind: "begin_compute_pass" });
+        if (this.device) {
+          this._encoder = this.device.createCommandEncoder();
+          this._computePass = this._encoder.beginComputePass();
+        }
+      },
+
+      dispatch: (wx, wy, wz) => {
+        this.dispatchCount += 1;
+        this.recordedCommands.push({ kind: "dispatch", wx: wx >>> 0, wy: wy >>> 0, wz: wz >>> 0 });
+        if (this._computePass) {
+          this._computePass.dispatchWorkgroups(wx >>> 0, wy >>> 0, wz >>> 0);
+        }
+      },
+
+      endComputePass: () => {
+        this.recordedCommands.push({ kind: "end_compute_pass" });
+        if (this._computePass) {
+          this._computePass.end();
+          this._computePass = null;
+        }
+        if (this._encoder && this.device) {
+          this.device.queue.submit([this._encoder.finish()]);
+          this._encoder = null;
+        }
+      },
+    };
+  }
+}
+
+/**
+ * Complete Layer 2 WebGPU + `EnvBuilder` + `HookRegistry` host for loading `demo_mod.wasm`.
+ */
+export class TessWebHost {
+  constructor({ naga, device = null, context = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
+    this.naga = naga;
+    this.ecs = new JsEcsWorld(1);
+    this.window = new BrowserWindowHost({ width, height, canvas });
+    this.gfx = new WebGpuGfxHost({
+      naga,
+      device,
+      context,
+      surfaceFormat,
+      windowHost: this.window,
+    });
+    this.hooks = new HookRegistry();
+    this.hooks.definePoint("demo.energy", { input: "i32", output: "i32" });
+    this.guest = null;
+    this._guestMemBuffer = null;
+    this.abi = null;
+    this.embeddedShaders = [];
+    this.wgslByShader = new Map();
+  }
+
+  static async create({ nagaUrlOrBytes = "./naga.wasm", device = null, context = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
+    const naga = await NagaBridge.load(nagaUrlOrBytes);
+    return new TessWebHost({ naga, device, context, surfaceFormat, canvas, width, height });
+  }
+
+  buildEnv({ denyCaps = [], mockCaps = [] } = {}) {
+    const onBuffer = (buf) => {
+      this._guestMemBuffer = buf;
+    };
+    const getBuffer = () => this.guest?.defaultMemory?.buffer ?? this._guestMemBuffer;
+    const denySet = new Set(denyCaps);
+    const mockSet = new Set(mockCaps);
+
+    const builder = new EnvBuilder().attachHooks(this.hooks);
+    const caps = [
+      ["kit.ecs", this.ecs.capabilityHandlers(onBuffer)],
+      ["kit.gfx", this.gfx.capabilityHandlers(getBuffer, onBuffer)],
+      ["kit.window", this.window.windowHandlers(onBuffer)],
+      ["kit.input", this.window.inputHandlers()],
+    ];
+    for (const [name, handlers] of caps) {
+      if (denySet.has(name)) {
+        builder.deny(name, `capability '${name}' denied by host policy`);
+      } else if (mockSet.has(name)) {
+        builder.mock(name);
+      } else {
+        builder.provide(name, handlers);
+      }
+    }
+    return builder;
+  }
+
+  async loadMod(wasmUrlOrBytes, { ownerId = 1, depRank = 0, envOptions = {} } = {}) {
+    let wasmBytes;
+    if (wasmUrlOrBytes instanceof Uint8Array || wasmUrlOrBytes instanceof ArrayBuffer) {
+      wasmBytes = wasmUrlOrBytes instanceof Uint8Array ? wasmUrlOrBytes : new Uint8Array(wasmUrlOrBytes);
+    } else {
+      const resp = await fetch(wasmUrlOrBytes);
+      if (!resp.ok) throw new Error(`Failed to fetch ${wasmUrlOrBytes}: ${resp.status} ${resp.statusText}`);
+      wasmBytes = new Uint8Array(await resp.arrayBuffer());
+    }
+
+    this.abi = readAbiManifest(wasmBytes);
+    this.embeddedShaders = readShadersSection(wasmBytes);
+    this.wgslByShader.clear();
+    for (const sh of this.embeddedShaders) {
+      const res = this.naga.spvToWgsl(sh.spirvBytes);
+      if (!res.ok) {
+        throw new Error(`Embedded shader '${sh.name}' failed WGSL translation: ${res.error}`);
+      }
+      this.wgslByShader.set(sh.name, res.wgsl);
+    }
+
+    const builder = this.buildEnv(envOptions);
+    // `EnvBuilder.instantiate` automatically invokes `on_load` after wiring imports.
+    this.guest = await builder.instantiate(wasmBytes, { ownerId });
+    this._guestMemBuffer = this.guest.defaultMemory?.buffer ?? this._guestMemBuffer;
+
+    if (typeof this.guest.exports.hook_energy_around === "function") {
+      this.hooks.registerWasm("demo.energy", {
+        ownerId,
+        phase: HookPhase.AROUND,
+        depRank,
+        priority: 0,
+        guest: this.guest,
+        exportName: "hook_energy_around",
+      });
+    }
+
+    return this.guest;
+  }
+
+  stepFrame(dt, elapsedSec) {
+    if (!this.guest) return 0;
+    const count = typeof this.guest.exports.on_frame === "function" ? this.guest.exports.on_frame(dt) >>> 0 : 0;
+    if (typeof this.guest.exports.on_render === "function") {
+      this.guest.exports.on_render(elapsedSec);
+    }
+    this.window.endFrameTransitions();
+    return count;
+  }
+
+  readDemoMetrics() {
+    const raw = this.ecs.readResourceByName("demo.Metrics");
+    if (!raw || raw.byteLength < 20) return null;
+    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    return {
+      tickCount: dv.getUint32(0, true),
+      entityCount: dv.getUint32(4, true),
+      energy: dv.getFloat32(8, true),
+      mouseX: dv.getFloat32(12, true),
+      mouseY: dv.getFloat32(16, true),
+    };
+  }
+
+  unload() {
+    if (this.guest && typeof this.guest.exports.on_unload === "function") {
+      this.guest.exports.on_unload();
+    }
+    this.window.detach();
+  }
+}
+
+export { CapPolicy, HookPhase, HookRegistry, EnvBuilder, readAbiManifest, readShadersSection, NagaBridge };

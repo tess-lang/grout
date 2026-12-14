@@ -1,0 +1,17 @@
+PaletteAsset = struct {
+    .title: /asset/RelStr = ""
+    .initial_entities: U32 = 8
+    .wave_speed: F32 = 1.0
+    .clear_color: vec 4 F32 = [0.03, 0.04, 0.09, 1.0]
+    .color_a: vec 4 F32 = [0.10, 0.78, 0.98, 1.0]
+    .color_b: vec 4 F32 = [0.96, 0.32, 0.64, 1.0]
+}
+
+PaletteAsset{
+    .title = "Tess Kit WebGPU Wave Mod"
+    .initial_entities = 12
+    .wave_speed = 1.35
+    .clear_color = [0.03, 0.05, 0.10, 1.0]
+    .color_a = [0.08, 0.80, 0.98, 1.0]
+    .color_b = [0.98, 0.34, 0.62, 1.0]
+}
