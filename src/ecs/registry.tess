@@ -303,6 +303,36 @@ public TypeRegistry = fun RM: Region -> Type.
             self.comp_by_name.put nh new_idx
             new_id
 
+        ;;; Replace an existing component's metadata and `TypeSchema` in place after hot-reload migration.
+        replaceComponentSchema = fun
+            self: ptr $R Self
+            id: ComponentId
+            schema_in: Schema
+        -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            sc = local schema_in
+            idx = /instr/castWrap USize (id.raw ())
+            when idx >= self.components.len ().
+                sc.deinit ()
+                /ctrl/fail 'OutOfBounds "unknown ComponentId in replaceComponentSchema"
+            info_p = self.components.getPtr idx catch unreachable
+            name = sc.name ()
+            unless /mem/eql (self.nameSlice info_p.name_off info_p.name_len) name.
+                sc.deinit ()
+                /ctrl/fail 'InvalidArgument "replaceComponentSchema requires matching stable component name"
+            info_p.layout_hash <- sc.layout_hash
+            info_p.size <- sc.size
+            info_p.align <- sc.align
+            info_p.is_tag <- sc.size == 0
+            info_p.is_portable <- sc.is_portable
+            ex_sc = self.comp_schemas.getPtr idx catch unreachable
+            ex_sc.deinit ()
+            ex_sc.* <- sc
+
         ;;; Register a component from raw layout metadata (used across Wasm/SDK boundaries).
         registerComponentRaw = fun
             self: ptr $R Self
@@ -427,6 +457,35 @@ public TypeRegistry = fun RM: Region -> Type.
             self.res_schemas.append sc
             self.res_by_name.put nh new_idx
             new_id
+
+        ;;; Replace an existing resource's metadata and `TypeSchema` in place after hot-reload migration.
+        replaceResourceSchema = fun
+            self: ptr $R Self
+            id: ResourceId
+            schema_in: Schema
+        -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            sc = local schema_in
+            idx = /instr/castWrap USize (id.raw ())
+            when idx >= self.resources.len ().
+                sc.deinit ()
+                /ctrl/fail 'OutOfBounds "unknown ResourceId in replaceResourceSchema"
+            info_p = self.resources.getPtr idx catch unreachable
+            name = sc.name ()
+            unless /mem/eql (self.nameSlice info_p.name_off info_p.name_len) name.
+                sc.deinit ()
+                /ctrl/fail 'InvalidArgument "replaceResourceSchema requires matching stable resource name"
+            info_p.layout_hash <- sc.layout_hash
+            info_p.size <- sc.size
+            info_p.align <- sc.align
+            info_p.is_portable <- sc.is_portable
+            ex_sc = self.res_schemas.getPtr idx catch unreachable
+            ex_sc.deinit ()
+            ex_sc.* <- sc
 
         ;;; Register a portable resource from raw layout metadata.
         registerResourceRaw = fun

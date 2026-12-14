@@ -1,7 +1,53 @@
-;;; Layer 2 unified hot reload and `/refl` schema migration (`/kit/reload`).
-;;;
-;;; Placeholder facade reserved for Milestone 7 (`FieldSchema` migrator, in-process guest
-;;; reloader via `libtess`, and native `.so`/`.dll` reloader).
+;;; Public `/kit/reload` facade exporting `/refl` `FieldSchema` migration,
+;;; unified guest hot reload (`GuestReloader`), and native `.so`/`.dylib`/`.dll` reload (`NativeReloader`).
 
 ;;; Version tag of the `/kit/reload` module contract.
-public module_version : U32 = 0
+public module_version : U32 = 1
+
+public MigrationPolicy = ~/reload/migrate/MigrationPolicy
+public FieldMigrationOp = ~/reload/migrate/FieldMigrationOp
+public FieldMigrationStep = ~/reload/migrate/FieldMigrationStep
+public MigrationStatus = ~/reload/migrate/MigrationStatus
+public MigrationReport = ~/reload/migrate/MigrationReport
+public ComponentMigrationResult = ~/reload/migrate/ComponentMigrationResult
+public ResourceMigrationResult = ~/reload/migrate/ResourceMigrationResult
+public FieldMigrationPlan = ~/reload/migrate/FieldMigrationPlan
+public migrateComponentSchema = ~/reload/migrate/migrateComponentSchema
+public migrateComponent = ~/reload/migrate/migrateComponent
+public migrateResourceSchema = ~/reload/migrate/migrateResourceSchema
+public migrateResource = ~/reload/migrate/migrateResource
+public deserializeWorldMigrating = ~/reload/migrate/deserializeWorldMigrating
+
+public CompiledWasm = ~/reload/guest_reloader/CompiledWasm
+public GuestCompiler = ~/reload/guest_reloader/GuestCompiler
+public GuestSwapBackend = ~/reload/guest_reloader/GuestSwapBackend
+public ReloadMigrationHook = ~/reload/guest_reloader/ReloadMigrationHook
+public runNoopMigrationHook = ~/reload/guest_reloader/runNoopMigrationHook
+public ShaderPipelineSwapper = ~/reload/guest_reloader/ShaderPipelineSwapper
+public runNoopShaderSwapper = ~/reload/guest_reloader/runNoopShaderSwapper
+public GuestReloadOutcome = ~/reload/guest_reloader/GuestReloadOutcome
+public GuestReloadEvent = ~/reload/guest_reloader/GuestReloadEvent
+public GuestReloaderConfig = ~/reload/guest_reloader/GuestReloaderConfig
+public DualModeExtension = ~/reload/guest_reloader/DualModeExtension
+public validateCandidatePolicy = ~/reload/guest_reloader/validateCandidatePolicy
+public GuestWatchStats = ~/reload/guest_reloader/GuestWatchStats
+public GuestReloader = ~/reload/guest_reloader/GuestReloader
+public LibTessCCompiler = ~/reload/guest_reloader/LibTessCCompiler
+public CliGuestCompiler = ~/reload/guest_reloader/CliGuestCompiler
+
+public native_module_abi_version = ~/reload/native_reloader/native_module_abi_version
+public default_handoff_cap_bytes = ~/reload/native_reloader/default_handoff_cap_bytes
+public sharedLibExtension = ~/reload/native_reloader/sharedLibExtension
+public buildVersionedLibPath = ~/reload/native_reloader/buildVersionedLibPath
+public NativeSymbolNames = ~/reload/native_reloader/NativeSymbolNames
+public PersistentShell = ~/reload/native_reloader/PersistentShell
+public DynLibLoader = ~/reload/native_reloader/DynLibLoader
+public SharedLibCompiler = ~/reload/native_reloader/SharedLibCompiler
+public runHostDynLibLoader = ~/reload/native_reloader/runHostDynLibLoader
+public CliSharedLibCompiler = ~/reload/native_reloader/CliSharedLibCompiler
+public NativeReloadOutcome = ~/reload/native_reloader/NativeReloadOutcome
+public NativeReloadEvent = ~/reload/native_reloader/NativeReloadEvent
+public NativeReloaderConfig = ~/reload/native_reloader/NativeReloaderConfig
+public NativeModuleStats = ~/reload/native_reloader/NativeModuleStats
+public NativeModuleDesc = ~/reload/native_reloader/NativeModuleDesc
+public NativeReloader = ~/reload/native_reloader/NativeReloader

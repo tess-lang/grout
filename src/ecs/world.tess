@@ -596,6 +596,10 @@ public World = fun RM: Region, RSlab: Region -> Type.
         archetypesPtr = fun self: ptr $R Self -> ptr RM Archs with [/mem/Read R, /ctrl/Err].
             @(self.statePtr ()).archetypes
 
+        ;;; Borrow the singleton resource store pointer.
+        resourcesPtr = fun self: ptr $R Self -> ptr RM Res with [/mem/Read R, /ctrl/Err].
+            @(self.statePtr ()).resources
+
         ;;; Return the 32-bit slab byte offset of `comp_id` on entity `e` (`0` if absent or tag).
         getCompOffset = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId -> U32
             with [/mem/Read R, /mem/Read RM, /ctrl/Err].

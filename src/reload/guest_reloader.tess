@@ -1,0 +1,1225 @@
+;;; Unified guest hot reloader (`GuestReloader RM`) built on `/fs/FsRead`, `/time/Clock`,
+;;; `ModOrchestrator`, `/refl` `FieldSchema` migration, and inline shader `HotPipeline` swaps.
+;;;
+;;; Freestanding Layer 2 module compiling identically for `native` and `wasm32` (testable
+;;; deterministically with `/fs/MemoryFs` and `/time/StepClock`). Desktop hosts discharge
+;;; `GuestCompiler` in-process via `LibTessCCompiler` (`libtess.a` C ABI) or `/tess/embed`,
+;;; or out-of-process via `CliGuestCompiler`.
+
+ecs = ~/ecs
+mod = ~/mod
+mig = ~/reload/migrate
+
+private dupBytes = fun
+    R: Region
+    src: ptr $Rs slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    when src.len > 0.
+        out.appendSlice src
+    out
+
+private statMtimeOrZero = fun R: Region, path: ptr $Rs slice U8 -> I128
+    with [/mem/Read Rs, /fs/FsRead R].
+        when path.len == 0. return 0
+        do
+            /fs/mtimeNs R path
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> I128. 0
+
+private readFileIntoList = fun
+    R: Region
+    path: ptr $Rp slice U8
+-> /mem/ArrayList R U8 with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
+    raw = /fs/readFile R path
+    defer when raw.len > 0. /mem/free raw
+    dupBytes R raw
+
+;;; Compilation artifact returned by `GuestCompiler.compileWasmSource`.
+public CompiledWasm = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        ;;; `true` when compilation succeeded without errors.
+        .ok: Bool = false
+        ;;; Emitted `.wasm` module bytes (with embedded `tess.abi` / `tess.shaders` / `tess.mod`).
+        .wasm_bytes: ByteBuf = ByteBuf.empty
+        ;;; Optional sidecar `.tess-abi.json` reflection manifest bytes.
+        .abi_json: ByteBuf = ByteBuf.empty
+        ;;; Human-readable compiler diagnostics.
+        .diagnostics: ByteBuf = ByteBuf.empty
+        ;;; Total error count reported by the compiler.
+        .error_count: U32 = 0
+    } with
+        ;;; Release all owned byte buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.wasm_bytes.deinit ()
+            self.abi_json.deinit ()
+            self.diagnostics.deinit ()
+
+;;; Algebraic effect abstracting in-process (`libtess` / `/tess/embed`), CLI, or mock Wasm compilation.
+public GuestCompiler = effect RM: Region.
+    ;;; Compile in-memory Tess `source_bytes` (read from `source_path`) into a Wasm32 guest artifact.
+    compileWasmSource : fun
+        source_path: ptr RM slice U8
+        source_bytes: ptr RM slice U8
+        mod_id: ptr RM slice U8
+    -> CompiledWasm RM with [/mem/ReadWrite RM, /mem/Alloc RM, /fs/FsRead RM, /ctrl/Err]
+
+;;; Algebraic effect abstracting Wasmtime/JS instance staging, state transfer, and atomic swap.
+public GuestSwapBackend = effect RM: Region.
+    ;;; Compile and link a candidate Wasm instance on an isolated linker before tearing down the old instance.
+    stageWasm : fun
+        mod_id: ptr RM slice U8
+        wasm_bytes: ptr RM slice U8
+        abi_manifest: ptr RM (/ext/AbiManifest RM)
+        policy: ecs/PermissionPolicy
+        owner_id: U32
+        dep_rank: I32
+    -> U32 with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+    ;;; Drop an uncommitted staged instance on rollback.
+    discardStaged : fun staged_guest_id: U32 -> () with [/mem/ReadWrite RM, /mem/Alloc RM]
+    ;;; Capture outgoing guest state via `export_state` into `out_state`; return `true` if state was captured.
+    exportState : fun guest_id: U32, out_state: ptr RM (/mem/ArrayList RM U8) -> Bool
+        with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+    ;;; Invoke a zero-argument lifecycle or phase export on `guest_id` (e.g. `"on_unload"`, `"mod_declare"`, `"on_reload"`).
+    callLifecycle : fun guest_id: U32, export_name: ptr 'Constant slice U8 -> ()
+        with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+    ;;; Commit the swap from `old_guest_id` to `new_guest_id`, dropping the old instance and linker.
+    commitSwap : fun mod_id: ptr RM slice U8, old_guest_id: U32, new_guest_id: U32 -> ()
+        with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+    ;;; Restore captured state bytes onto the newly swapped `guest_id` via `import_state`.
+    importState : fun guest_id: U32, state_bytes: ptr RM slice U8 -> ()
+        with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+
+;;; Algebraic effect invoked between `on_unload` and `commitSwap` to run `/refl` `FieldSchema` migrations.
+public ReloadMigrationHook = effect RM: Region.
+    ;;; Migrate live ECS worlds or exported state snapshots for `mod_id`; return number of schemas migrated.
+    migrateBeforeSwap : fun
+        mod_id: ptr RM slice U8
+        new_manifest: ptr RM (/ext/AbiManifest RM)
+        exported_state: ptr RM (/mem/ArrayList RM U8)
+    -> U32 with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+
+;;; Discharge `ReloadMigrationHook RM` as a no-op when no schema migrations are pending.
+public runNoopMigrationHook = fun
+    RM: Region
+    body: fun () -> $Out with [ReloadMigrationHook RM, ...$Rest]
+-> Out with [...Rest].
+    body () where
+        (ReloadMigrationHook RM).migrateBeforeSwap _ _ _ => 0
+
+;;; Algebraic effect receiving changed inline shaders decoded from a reloaded `.wasm`'s `tess.shaders` section.
+public ShaderPipelineSwapper = effect RM: Region.
+    ;;; Rebuild and atomically swap GPU pipelines for `entry` (unwinding `/ctrl/Err` rolls back to the prior pipeline).
+    swapShader : fun mod_id: ptr RM slice U8, entry: /ext/EmbeddedShaderEntry RM -> ()
+        with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+
+;;; Discharge `ShaderPipelineSwapper RM` as a no-op for headless or non-GPU hosts.
+public runNoopShaderSwapper = fun
+    RM: Region
+    body: fun () -> $Out with [ShaderPipelineSwapper RM, ...$Rest]
+-> Out with [...Rest].
+    body () where
+        (ShaderPipelineSwapper RM).swapShader _ _ => ()
+
+;;; High-level outcome of attempting to poll or reload one watched guest mod.
+public GuestReloadOutcome = enum [/attr/backing U8] {
+    ;;; No watched source or dependency file changed.
+    .unchanged = 0
+    ;;; File change observed, waiting for `debounce_window` to settle.
+    .debouncing = 1
+    ;;; Guest recompiled, verified, migrated, swapped, and inline shaders updated.
+    .reloaded = 2
+    ;;; Compilation failed; prior live guest remains active.
+    .compile_failed = 3
+    ;;; ABI reload check or `PermissionPolicy` denied the candidate; prior guest remains active.
+    .policy_denied = 4
+    ;;; Staging/instantiation failed; prior live guest remains active.
+    .stage_failed = 5
+    ;;; `/refl` schema migration failed; staged guest discarded and prior guest remains active.
+    .migration_failed = 6
+    ;;; Atomic swap or post-swap lifecycle failed.
+    .swap_failed = 7
+    ;;; Guest swapped cleanly, but one or more inline shader `HotPipeline` swaps failed and rolled back.
+    .shader_swap_failed = 8
+}
+
+;;; Structured event record emitted for each reload attempt by `GuestReloader`.
+public GuestReloadEvent = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        ;;; Identifier of the affected mod.
+        .mod_id: ByteBuf = ByteBuf.empty
+        ;;; Reload outcome classification.
+        .outcome: GuestReloadOutcome = .unchanged
+        ;;; Active generation counter after the attempt.
+        .generation: U64 = 1
+        ;;; Number of inline shaders swapped via `ShaderPipelineSwapper`.
+        .shaders_swapped: U32 = 0
+        ;;; Number of inline shaders skipped because their `spv_hash` was unchanged.
+        .shaders_skipped: U32 = 0
+        ;;; Number of ECS schemas migrated via `ReloadMigrationHook`.
+        .schemas_migrated: U32 = 0
+        ;;; Human-readable diagnostic or summary message.
+        .detail: ByteBuf = ByteBuf.empty
+    } with
+        ;;; Release owned string buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.mod_id.deinit ()
+            self.detail.deinit ()
+
+;;; Configuration parameters for `GuestReloader RM`.
+public GuestReloaderConfig = struct {
+    ;;; Minimum monotonic interval between filesystem mtime polls.
+    .poll_interval: /time/Duration = /time/Duration.fromMs 250
+    ;;; Quiet period after an observed mtime change before recompiling (`Duration.zero` = immediate).
+    .debounce_window: /time/Duration = /time/Duration.zero
+    ;;; Default `/refl` `FieldSchema` migration policy.
+    .migration_policy: mig/MigrationPolicy = mig/MigrationPolicy{}
+    ;;; When `true`, first-party `DualModeExtension`s run as hot-reloadable Wasm; when `false`, they link statically as native plugins.
+    .dev_mode: Bool = true
+}
+
+;;; Unified registration descriptor for first-party modules supporting dev-mode Wasm hot reload
+;;; and release-mode static trusted native linkage.
+public DualModeExtension = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    PathList = /mem/ArrayList RM ByteBuf
+    newtype struct {
+        ;;; Trusted native extension descriptor used when `GuestReloaderConfig.dev_mode` is `false`.
+        .native_desc: mod/NativeExtensionDesc RM
+        ;;; Source `.tess` entry path compiled to `.wasm` when `dev_mode` is `true`.
+        .wasm_source_path: ByteBuf = ByteBuf.empty
+        ;;; Additional watched dependency paths (shared types, inline shaders, manifests) in dev mode.
+        .dep_paths: PathList = PathList.empty
+    } with
+        ;;; Release owned path buffers (does not deinit `native_desc` if already transferred).
+        deinitPaths = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.wasm_source_path.deinit ()
+            i = local USize 0
+            while i < self.dep_paths.len ().
+                (self.dep_paths.getPtr i catch unreachable).deinit ()
+                i <- i + 1
+            self.dep_paths.deinit ()
+
+private HotShaderCacheEntry = struct {
+    .name_hash: U64 = 0
+    .spv_hash: U64 = 0
+    .swap_count: U32 = 0
+}
+
+private GuestWatchEntry = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    PathList = /mem/ArrayList RM ByteBuf
+    MtimeList = /mem/ArrayList RM I128
+    ShaderList = /mem/ArrayList RM HotShaderCacheEntry
+    newtype struct {
+        .mod_id: ByteBuf = ByteBuf.empty
+        .source_path: ByteBuf = ByteBuf.empty
+        .dep_paths: PathList = PathList.empty
+        .last_src_mtime: I128 = 0
+        .last_dep_mtimes: MtimeList = MtimeList.empty
+        .pending_rebuild: Bool = false
+        .last_change_ns: I128 = 0
+        .generation: U64 = 1
+        .rebuild_count: U32 = 0
+        .fail_count: U32 = 0
+        .last_error: ByteBuf = ByteBuf.empty
+        .shaders: ShaderList = ShaderList.empty
+        .active: Bool = true
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.mod_id.deinit ()
+            self.source_path.deinit ()
+            i = local USize 0
+            while i < self.dep_paths.len ().
+                (self.dep_paths.getPtr i catch unreachable).deinit ()
+                i <- i + 1
+            self.dep_paths.deinit ()
+            self.last_dep_mtimes.deinit ()
+            self.last_error.deinit ()
+            self.shaders.deinit ()
+
+        findShaderPtr = fun self: ptr $Rs Self, name_hash: U64 -> opt ptr RM HotShaderCacheEntry
+            with [/mem/Read Rs, /mem/Read RM].
+                i = local USize 0
+                while i < self.shaders.len ().
+                    sp = self.shaders.getPtr i catch unreachable
+                    when sp.name_hash == name_hash. return sp
+                    i <- i + 1
+                null
+
+private isCapabilityAllowedByPolicy = fun
+    cap_name: ptr $Rc slice U8
+    policy: ecs/PermissionPolicy
+-> Bool with [/mem/Read Rc].
+    when /str/eql cap_name "tess.hook" or /str/eql cap_name "kit.mod".
+        return true
+    when /str/eql cap_name "fs.read" or /str/eql cap_name "tess.fs.read".
+        return policy.allow_fs_read
+    when /str/eql cap_name "fs.write" or /str/eql cap_name "tess.fs.write".
+        return policy.allow_fs_write
+    when /str/eql cap_name "net" or /str/startsWith cap_name "net.".
+        return policy.allow_net
+    when /str/eql cap_name "kit.ecs" or /str/startsWith cap_name "ecs.".
+        return policy.allow_ecs_write
+    when /str/eql cap_name "kit.gfx" or /str/startsWith cap_name "gpu." or /str/startsWith cap_name "gfx.".
+        return policy.allow_gpu
+    policy.default_policy != .deny
+
+;;; Validate a candidate Wasm `AbiManifest` against an existing manifest (if present) and `PermissionPolicy`.
+public validateCandidatePolicy = fun
+    RM: Region
+    old_manifest: opt ptr $Ro (/ext/AbiManifest RM)
+    new_manifest: ptr $Rn (/ext/AbiManifest RM)
+    policy: ecs/PermissionPolicy
+    err_out: ptr $Re (/mem/ArrayList RM U8)
+-> Bool with [
+    /mem/Read Ro
+    /mem/Read Rn
+    /mem/ReadWrite Re
+    /mem/ReadWrite RM
+    /mem/Alloc RM
+    /ctrl/Err
+].
+    when old_manifest is val om.
+        rrep = local /ext/validateReload RM om new_manifest
+        defer rrep.deinit ()
+        unless rrep.isOk ().
+            rrep.formatInto err_out
+            return false
+
+    ;; Enforce per-mod `PermissionPolicy` over all declared boundary capabilities.
+    ci = local USize 0
+    while ci < new_manifest.capabilities.len ().
+        cap = new_manifest.capabilities.getPtr ci catch unreachable
+        abi_nm = cap.abi_name.slice ()
+        unless isCapabilityAllowedByPolicy abi_nm policy.
+            err_out.appendSlice "policy denied capability '"
+            err_out.appendSlice abi_nm
+            err_out.append (U8 '\'')
+            return false
+        ci <- ci + 1
+
+    ;; Enforce ECS write permission on mutable imported linear memories.
+    mi = local USize 0
+    while mi < new_manifest.imported_memories.len ().
+        im = new_manifest.imported_memories.getPtr mi catch unreachable
+        when im.access == .read_write, not policy.allow_ecs_write.
+            err_out.appendSlice "policy denied read_write imported memory '"
+            err_out.appendSlice (im.name.slice ())
+            err_out.append (U8 '\'')
+            return false
+        mi <- mi + 1
+
+    true
+
+;;; Read-only snapshot of one watched guest mod's reload statistics.
+public GuestWatchStats = struct {
+    ;;; Active generation counter (`1` before first reload).
+    .generation: U64 = 1
+    ;;; Total successful hot reloads completed.
+    .rebuild_count: U32 = 0
+    ;;; Total failed reload attempts (compile, policy, stage, migration, or shader errors).
+    .fail_count: U32 = 0
+    ;;; Number of distinct inline shaders cached for this mod.
+    .shader_count: U32 = 0
+}
+
+;;; Live watcher and atomic hot-reload coordinator for Wasm guest mods and inline shaders.
+public GuestReloader = fun RM: Region -> Type.
+    WatchList = /mem/ArrayList RM (GuestWatchEntry RM)
+    ByteBuf = /mem/ArrayList RM U8
+
+    newtype struct {
+        ;;; Poller cadence, debounce, migration policy, and dev/release mode switch.
+        .config: GuestReloaderConfig = GuestReloaderConfig{}
+        ;;; Registered guest watch entries.
+        .entries: WatchList = WatchList.empty
+        ;;; Monotonic timestamp of the most recent poll sweep.
+        .last_poll: /time/Instant = /time/Instant.fromNs 0
+        ;;; Whether `last_poll` has been initialized against `/time/Clock`.
+        .poll_initialized: Bool = false
+    } with
+        ;;; Initialize a `GuestReloader` with `config`, recording the initial clock reading.
+        init = fun config: GuestReloaderConfig -> Self with [/time/Clock].
+            Self{
+                .config = config
+                .entries = WatchList.empty
+                .last_poll = /time/now ()
+                .poll_initialized = true
+            }
+
+        ;;; Release all watch entries and cached shader tables.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            i = local USize 0
+            while i < self.entries.len ().
+                (self.entries.getPtr i catch unreachable).deinit ()
+                i <- i + 1
+            self.entries.deinit ()
+
+        private findWatchSlot = fun self: ptr $Rs Self, mod_id: ptr $Ri slice U8 -> opt USize
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                i = local USize 0
+                while i < self.entries.len ().
+                    ep = self.entries.getPtr i catch unreachable
+                    when ep.active, /str/eql (ep.mod_id.slice ()) mod_id. return i
+                    i <- i + 1
+                null
+
+        ;;; Register a source file (and optional dependency paths) for live hot reload of `mod_id`.
+        watchMod = fun
+            self: ptr $Rs Self
+            mod_id: ptr $Rm slice U8
+            source_path: ptr $Rp slice U8
+            dep_paths: ptr $Rd slice (ptr $Rd2 slice U8)
+        -> () with [
+            /mem/Read Rm
+            /mem/Read Rp
+            /mem/Read Rd
+            /mem/Read Rd2
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            /ctrl/Err
+        ].
+            deps_copy = local (/mem/ArrayList RM ByteBuf).empty
+            unwind defer do
+                di = local USize 0
+                while di < deps_copy.len ().
+                    (deps_copy.getPtr di catch unreachable).deinit ()
+                    di <- di + 1
+                deps_copy.deinit ()
+            mtimes = local (/mem/ArrayList RM I128).empty
+            unwind defer mtimes.deinit ()
+
+            i = local USize 0
+            while i < dep_paths.len.
+                dp = dep_paths[i]
+                deps_copy.append (dupBytes RM dp)
+                mtimes.append (statMtimeOrZero RM dp)
+                i <- i + 1
+
+            src_mtime = statMtimeOrZero RM source_path
+            when self.findWatchSlot mod_id is val idx.
+                ep = self.entries.getPtr idx catch unreachable
+                ep.source_path.clear ()
+                ep.source_path.appendSlice source_path
+                di = local USize 0
+                while di < ep.dep_paths.len ().
+                    (ep.dep_paths.getPtr di catch unreachable).deinit ()
+                    di <- di + 1
+                ep.dep_paths.deinit ()
+                ep.dep_paths <- deps_copy
+                ep.last_src_mtime <- src_mtime
+                ep.last_dep_mtimes.deinit ()
+                ep.last_dep_mtimes <- mtimes
+                ep.pending_rebuild <- false
+                return
+
+            self.entries.append (GuestWatchEntry RM){
+                .mod_id = dupBytes RM mod_id
+                .source_path = dupBytes RM source_path
+                .dep_paths = deps_copy
+                .last_src_mtime = src_mtime
+                .last_dep_mtimes = mtimes
+                .generation = 1
+                .active = true
+            }
+
+        ;;; Seed initial inline shader hashes from a mod's initial `.wasm` binary so unchanged shaders skip swaps on first reload.
+        seedShadersFromWasm = fun
+            self: ptr $Rs Self
+            mod_id: ptr $Rm slice U8
+            wasm_bytes: ptr $Rw slice U8
+        -> U32 with [
+            /mem/Read Rm
+            /mem/Read Rw
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            idx = self.findWatchSlot mod_id orelse return 0
+            ep = self.entries.getPtr idx catch unreachable
+            shaders = local /ext/parseShadersFromWasm RM wasm_bytes
+            defer shaders.deinit ()
+            ep.shaders.clear ()
+            i = local USize 0
+            while i < shaders.len ().
+                sh = shaders.get i catch unreachable
+                ep.shaders.append HotShaderCacheEntry{
+                    .name_hash = /hash/fnv1aBytes sh.name
+                    .spv_hash = sh.spv_hash
+                    .swap_count = 0
+                }
+                i <- i + 1
+            /instr/castWrap U32 (shaders.len ())
+
+        ;;; Stop watching `mod_id`, returning `true` if it was actively watched.
+        unwatchMod = fun self: ptr $Rs Self, mod_id: ptr $Rm slice U8 -> Bool
+            with [/mem/Read Rm, /mem/ReadWrite Rs, /mem/ReadWrite RM].
+                idx = self.findWatchSlot mod_id orelse return false
+                ep = self.entries.getPtr idx catch unreachable
+                ep.active <- false
+                true
+
+        ;;; Return reload statistics for watched mod `mod_id`, or `null` if not watched.
+        watchStats = fun self: ptr $Rs Self, mod_id: ptr $Rm slice U8 -> opt GuestWatchStats
+            with [/mem/Read Rm, /mem/Read Rs, /mem/Read RM].
+                idx = self.findWatchSlot mod_id orelse return null
+                ep = self.entries.getPtr idx catch unreachable
+                GuestWatchStats{
+                    .generation = ep.generation
+                    .rebuild_count = ep.rebuild_count
+                    .fail_count = ep.fail_count
+                    .shader_count = /instr/castWrap U32 (ep.shaders.len ())
+                }
+
+        ;;; Return the most recent error message recorded for watched mod `mod_id`.
+        lastError = fun self: ptr $Rs Self, mod_id: ptr $Rm slice U8 -> ptr RM slice U8
+            with [/mem/Read Rm, /mem/Read Rs, /mem/Read RM].
+                idx = self.findWatchSlot mod_id orelse return /mem/emptySlice RM U8
+                (self.entries.getPtr idx catch unreachable).last_error.slice ()
+
+        ;;; Register a first-party dual-mode extension: compiles & watches as hot-reloadable Wasm when
+        ;;; `config.dev_mode` is `true`, or links statically as a trusted native extension in release mode.
+        registerDualMode = fun
+            self: ptr $Rs Self
+            orch: ptr $Ro (mod/ModOrchestrator RM)
+            desc_in: DualModeExtension RM
+        -> mod/ModHandle with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite Ro
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            GuestCompiler RM
+            /ctrl/Err
+        ].
+            desc = local desc_in
+            unless self.config.dev_mode.
+                desc.deinitPaths ()
+                return orch.registerNative desc.native_desc
+
+            defer desc.deinitPaths ()
+            mod_id_copy = local dupBytes RM (desc.native_desc.manifest.idSlice ())
+            defer mod_id_copy.deinit ()
+            src_bytes = local readFileIntoList RM (desc.wasm_source_path.slice ())
+            defer src_bytes.deinit ()
+            compiled = local (GuestCompiler RM).compileWasmSource
+                (desc.wasm_source_path.slice ())
+                (src_bytes.slice ())
+                (mod_id_copy.slice ())
+            unwind defer compiled.deinit ()
+            unless compiled.ok.
+                /ctrl/fail 'DualModeCompileFailed "dev-mode Wasm compilation of DualModeExtension failed"
+
+            wasm_copy = local dupBytes RM (compiled.wasm_bytes.slice ())
+            unwind defer wasm_copy.deinit ()
+            abi_copy = local dupBytes RM (compiled.abi_json.slice ())
+            unwind defer abi_copy.deinit ()
+            h = orch.registerWasm (mod/WasmModDesc RM){
+                .manifest = desc.native_desc.manifest
+                .policy = desc.native_desc.policy
+                .wasm_bytes = wasm_copy
+                .sidecar_abi_json = abi_copy
+            }
+            compiled.deinit ()
+
+            ;; Register watch entry and seed initial shader hashes.
+            dep_slices = local (/mem/ArrayList RM (ptr RM slice U8)).empty
+            defer dep_slices.deinit ()
+            di = local USize 0
+            while di < desc.dep_paths.len ().
+                dep_slices.append ((desc.dep_paths.getPtr di catch unreachable).slice ())
+                di <- di + 1
+            self.watchMod (mod_id_copy.slice ()) (desc.wasm_source_path.slice ()) (dep_slices.slice ())
+            when orch.findModSlot (mod_id_copy.slice ()) is val mslot.
+                _ = mslot
+            h
+
+        private executeReloadForSlot = fun
+            self: ptr $Rs Self
+            host: mod/HostRefs RM
+            orch: ptr $Ro (mod/ModOrchestrator RM)
+            slot: USize
+        -> GuestReloadEvent RM with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite Ro
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            GuestCompiler RM
+            GuestSwapBackend RM
+            ReloadMigrationHook RM
+            ShaderPipelineSwapper RM
+            /ctrl/Err
+        ].
+            ep = self.entries.getPtr slot catch unreachable
+            mod_id_copy = local dupBytes RM (ep.mod_id.slice ())
+            defer mod_id_copy.deinit ()
+            src_path_copy = local dupBytes RM (ep.source_path.slice ())
+            defer src_path_copy.deinit ()
+
+            ev = local (GuestReloadEvent RM){
+                .mod_id = dupBytes RM (mod_id_copy.slice ())
+                .outcome = .unchanged
+                .generation = ep.generation
+            }
+            unwind defer ev.deinit ()
+
+            ;; Read updated source via `/fs/FsRead` and compile via `GuestCompiler`.
+            src_bytes = local (do
+                readFileIntoList RM (src_path_copy.slice ())
+            where
+                /ctrl/Err => fun _: /ctrl/Error -> /mem/ArrayList RM U8. (/mem/ArrayList RM U8).empty)
+            defer src_bytes.deinit ()
+            when src_bytes.len () == 0.
+                ep.fail_count <- ep.fail_count + 1
+                ep.last_error.clear ()
+                ep.last_error.appendSlice "failed to read watched guest source file"
+                ev.outcome <- .compile_failed
+                ev.detail.appendSlice (ep.last_error.slice ())
+                return ev
+
+            compiled = local (GuestCompiler RM).compileWasmSource
+                (src_path_copy.slice ())
+                (src_bytes.slice ())
+                (mod_id_copy.slice ())
+            defer compiled.deinit ()
+
+            unless compiled.ok.
+                ep.fail_count <- ep.fail_count + 1
+                ep.last_error.clear ()
+                if compiled.diagnostics.len () > 0.
+                    ep.last_error.appendSlice (compiled.diagnostics.slice ())
+                else
+                    ep.last_error.appendSlice "guest Wasm compilation failed"
+                ev.outcome <- .compile_failed
+                ev.detail.appendSlice (ep.last_error.slice ())
+                return ev
+
+            ;; Parse candidate Schema v2 `AbiManifest` and validate against policy & reload compatibility.
+            sidecar_opt : opt ptr RM slice U8 = if compiled.abi_json.len () > 0.
+                compiled.abi_json.slice ()
+            else
+                null
+            new_abi_opt : opt (/ext/AbiManifest RM) = do
+                (/ext/AbiManifest RM).parseFromWasmOrJson (compiled.wasm_bytes.slice ()) sidecar_opt
+            where
+                /ctrl/Err => fun _: /ctrl/Error -> opt (/ext/AbiManifest RM). null
+
+            new_abi_box = /mem/create RM (/ext/AbiManifest RM)
+            new_abi_box.* <- match new_abi_opt.
+                val m => m
+                null => do
+                    /mem/destroy new_abi_box
+                    ep.fail_count <- ep.fail_count + 1
+                    ep.last_error.clear ()
+                    ep.last_error.appendSlice "candidate Wasm module missing valid Schema v2 AbiManifest"
+                    ev.outcome <- .policy_denied
+                    ev.detail.appendSlice (ep.last_error.slice ())
+                    return ev
+            abi_committed = local false
+            defer do
+                when not abi_committed. new_abi_box.deinit ()
+                /mem/destroy new_abi_box
+
+            policy = orch.modPolicy (mod_id_copy.slice ()) orelse ecs/PermissionPolicy{}
+            owner_id = orch.modOwnerId (mod_id_copy.slice ()) orelse U32 0
+            dep_rank = orch.modDepRank (mod_id_copy.slice ()) orelse I32 0
+            old_guest_id = orch.modGuestId (mod_id_copy.slice ()) orelse U32 0
+            old_abi_opt = orch.modAbiManifest (mod_id_copy.slice ())
+
+            pol_err = local (/mem/ArrayList RM U8).empty
+            defer pol_err.deinit ()
+            unless validateCandidatePolicy RM old_abi_opt new_abi_box policy @pol_err.
+                ep.fail_count <- ep.fail_count + 1
+                ep.last_error.clear ()
+                ep.last_error.appendSlice (pol_err.slice ())
+                ev.outcome <- .policy_denied
+                ev.detail.appendSlice (pol_err.slice ())
+                return ev
+
+            ;; Stage new Wasm instance in an isolated linker before touching the live guest.
+            stage_err = local (/mem/ArrayList RM U8).empty
+            defer stage_err.deinit ()
+            staged_id_opt : opt U32 = do
+                (GuestSwapBackend RM).stageWasm
+                    (mod_id_copy.slice ())
+                    (compiled.wasm_bytes.slice ())
+                    new_abi_box
+                    policy
+                    owner_id
+                    dep_rank
+            where
+                /ctrl/Err => fun e: /ctrl/Error -> opt U32.
+                    stage_err.appendSlice e.msg catch ()
+                    null
+
+            staged_id = match staged_id_opt.
+                val sid => sid
+                null => do
+                    ep.fail_count <- ep.fail_count + 1
+                    ep.last_error.clear ()
+                    if stage_err.len () > 0.
+                        ep.last_error.appendSlice (stage_err.slice ())
+                    else
+                        ep.last_error.appendSlice "failed to stage candidate Wasm instance"
+                    ev.outcome <- .stage_failed
+                    ev.detail.appendSlice (ep.last_error.slice ())
+                    return ev
+            swapped = local false
+            defer when not swapped. (GuestSwapBackend RM).discardStaged staged_id
+
+            ;; Decode embedded inline shaders (`tess.shaders`) prior to swap so corrupt sections fail early.
+            shaders_opt : opt (/mem/ArrayList RM (/ext/EmbeddedShaderEntry RM)) = do
+                /ext/parseShadersFromWasm RM (compiled.wasm_bytes.slice ())
+            where
+                /ctrl/Err => fun _: /ctrl/Error -> opt (/mem/ArrayList RM (/ext/EmbeddedShaderEntry RM)). null
+            shaders = local (match shaders_opt.
+                val sl => sl
+                null => do
+                    ep.fail_count <- ep.fail_count + 1
+                    ep.last_error.clear ()
+                    ep.last_error.appendSlice "corrupt 'tess.shaders' custom section in candidate Wasm binary"
+                    ev.outcome <- .stage_failed
+                    ev.detail.appendSlice (ep.last_error.slice ())
+                    return ev)
+            defer shaders.deinit ()
+
+            ;; Capture outgoing guest state (`export_state`), run best-effort `on_unload`, and detach owner hooks/services.
+            saved_state_box = /mem/create RM (/mem/ArrayList RM U8)
+            saved_state_box.* <- (/mem/ArrayList RM U8).empty
+            defer do
+                saved_state_box.deinit ()
+                /mem/destroy saved_state_box
+            has_saved_state = local false
+            when old_guest_id != 0.
+                old_has_export = match old_abi_opt.
+                    val oa => oa.lifecycle.export_state
+                    null => false
+                when old_has_export.
+                    has_saved_state <- (GuestSwapBackend RM).exportState old_guest_id saved_state_box
+                old_has_unload = match old_abi_opt.
+                    val oa => oa.lifecycle.on_unload
+                    null => false
+                when old_has_unload.
+                    do
+                        (GuestSwapBackend RM).callLifecycle old_guest_id "on_unload"
+                    where
+                        /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+            ;; Run `/refl` `FieldSchema` migration hook before committing the Wasm swap.
+            mig_err = local (/mem/ArrayList RM U8).empty
+            defer mig_err.deinit ()
+            mig_count_opt : opt U32 = do
+                (ReloadMigrationHook RM).migrateBeforeSwap (mod_id_copy.slice ()) new_abi_box saved_state_box
+            where
+                /ctrl/Err => fun e: /ctrl/Error -> opt U32.
+                    mig_err.appendSlice e.msg catch ()
+                    null
+            mig_count = match mig_count_opt.
+                val mc => mc
+                null => do
+                    ep.fail_count <- ep.fail_count + 1
+                    ep.last_error.clear ()
+                    if mig_err.len () > 0.
+                        ep.last_error.appendSlice (mig_err.slice ())
+                    else
+                        ep.last_error.appendSlice "/refl schema migration failed during guest reload"
+                    ev.outcome <- .migration_failed
+                    ev.detail.appendSlice (ep.last_error.slice ())
+                    return ev
+            ev.schemas_migrated <- mig_count
+
+            ;; Detach outgoing hooks & Tier-2 services right before committing swap.
+            when orch.isModActive (mod_id_copy.slice ()).
+                orch.detachOwnerForReload host (mod_id_copy.slice ())
+
+            ;; Commit atomic Wasm instance swap and update orchestrator metadata.
+            (GuestSwapBackend RM).commitSwap (mod_id_copy.slice ()) old_guest_id staged_id
+            swapped <- true
+
+            has_import_state = new_abi_box.lifecycle.import_state
+            reload_hook_opt = new_abi_box.reloadHookName ()
+            declare_exp_opt : opt ptr 'Constant slice U8 = if new_abi_box.hasExport "mod_declare".
+                "mod_declare"
+            else if new_abi_box.hasExport "declare".
+                "declare"
+            else
+                null
+            wire_exp_opt : opt ptr 'Constant slice U8 = if new_abi_box.hasExport "mod_wire".
+                "mod_wire"
+            else if new_abi_box.hasExport "wire".
+                "wire"
+            else
+                null
+            ready_exp_opt : opt ptr 'Constant slice U8 = if new_abi_box.hasExport "mod_ready".
+                "mod_ready"
+            else if new_abi_box.hasExport "ready".
+                "ready"
+            else
+                null
+
+            when orch.isModActive (mod_id_copy.slice ()).
+                orch.commitWasmReload host (mod_id_copy.slice ()) staged_id (compiled.wasm_bytes.slice ()) new_abi_box.*
+                abi_committed <- true
+
+            ;; Re-run Tier-2 `declare` -> `wire` -> seal -> `import_state` -> `on_reload` -> `ready`.
+            was_sealed = orch.isSealed ()
+            orch.setRegistriesSealed false
+            when declare_exp_opt is val dexp.
+                (GuestSwapBackend RM).callLifecycle staged_id dexp
+            when wire_exp_opt is val wexp.
+                (GuestSwapBackend RM).callLifecycle staged_id wexp
+            orch.setRegistriesSealed was_sealed
+
+            when has_import_state and has_saved_state.
+                (GuestSwapBackend RM).importState staged_id (saved_state_box.slice ())
+            when reload_hook_opt is val rhook.
+                (GuestSwapBackend RM).callLifecycle staged_id rhook
+            when ready_exp_opt is val rexp.
+                (GuestSwapBackend RM).callLifecycle staged_id rexp
+
+            ;; Update watch entry generation & counters.
+            ep_after = self.entries.getPtr slot catch unreachable
+            ep_after.generation <- ep_after.generation + 1
+            ep_after.rebuild_count <- ep_after.rebuild_count + 1
+            ep_after.last_error.clear ()
+            ev.generation <- ep_after.generation
+
+            ;; Diff embedded inline shaders (`tess.shaders`) and trigger `HotPipeline` swaps only for changed hashes.
+            shader_fail = local false
+            si = local USize 0
+            while si < shaders.len ().
+                sh = shaders.get si catch unreachable
+                nh = /hash/fnv1aBytes sh.name
+                existing_p = ep_after.findShaderPtr nh
+                unchanged = match existing_p.
+                    val sp => sp.spv_hash == sh.spv_hash
+                    null => false
+                if unchanged.
+                    ev.shaders_skipped <- ev.shaders_skipped + 1
+                else
+                    sh_err = local (/mem/ArrayList RM U8).empty
+                    defer sh_err.deinit ()
+                    sh_ok = do
+                        (ShaderPipelineSwapper RM).swapShader (mod_id_copy.slice ()) sh
+                        true
+                    where
+                        /ctrl/Err => fun e: /ctrl/Error -> Bool.
+                            sh_err.appendSlice e.msg catch ()
+                            false
+                    if sh_ok.
+                        match ep_after.findShaderPtr nh.
+                            val sp => do
+                                sp.spv_hash <- sh.spv_hash
+                                sp.swap_count <- sp.swap_count + 1
+                            null => ep_after.shaders.append HotShaderCacheEntry{
+                                .name_hash = nh
+                                .spv_hash = sh.spv_hash
+                                .swap_count = 1
+                            }
+                        ev.shaders_swapped <- ev.shaders_swapped + 1
+                    else
+                        shader_fail <- true
+                        ep_after.fail_count <- ep_after.fail_count + 1
+                        ep_after.last_error.clear ()
+                        if sh_err.len () > 0.
+                            ep_after.last_error.appendSlice (sh_err.slice ())
+                        else
+                            ep_after.last_error.appendSlice "inline shader HotPipeline swap failed (rolled back)"
+                        ev.detail.clear ()
+                        ev.detail.appendSlice (ep_after.last_error.slice ())
+                si <- si + 1
+
+            ev.outcome <- if shader_fail. .shader_swap_failed else .reloaded
+            ev
+
+        ;;; Force an immediate reload of watched mod `mod_id` regardless of poll interval or mtime.
+        reloadModNow = fun
+            self: ptr $Rs Self
+            host: mod/HostRefs RM
+            orch: ptr $Ro (mod/ModOrchestrator RM)
+            mod_id: ptr $Rm slice U8
+        -> GuestReloadEvent RM with [
+            /mem/Read Rm
+            /mem/ReadWrite Rs
+            /mem/ReadWrite Ro
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            GuestCompiler RM
+            GuestSwapBackend RM
+            ReloadMigrationHook RM
+            ShaderPipelineSwapper RM
+            /ctrl/Err
+        ].
+            slot = self.findWatchSlot mod_id orelse /ctrl/fail 'ModNotFound "cannot reload unwatched guest mod"
+            self.executeReloadForSlot host orch slot
+
+        ;;; Poll all watched guest mods via `/fs/FsRead` + `/time/Clock`, reloading settled changes and
+        ;;; appending events into `events_out`. Returns the number of mods successfully reloaded.
+        poll = fun
+            self: ptr $Rs Self
+            host: mod/HostRefs RM
+            orch: ptr $Ro (mod/ModOrchestrator RM)
+            events_out: ptr $Re (/mem/ArrayList RM (GuestReloadEvent RM))
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite Ro
+            /mem/ReadWrite Re
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            /time/Clock
+            GuestCompiler RM
+            GuestSwapBackend RM
+            ReloadMigrationHook RM
+            ShaderPipelineSwapper RM
+            /ctrl/Err
+        ].
+            now = /time/now ()
+            when self.poll_initialized.
+                elapsed = now.since self.last_poll
+                when elapsed.asNs () < self.config.poll_interval.asNs ().
+                    return 0
+            self.last_poll <- now
+            self.poll_initialized <- true
+
+            reloaded = local U32 0
+            n = self.entries.len ()
+            i = local USize 0
+            while i < n.
+                ep = self.entries.getPtr i catch unreachable
+                when ep.active.
+                    changed = local false
+                    cur_src = statMtimeOrZero RM (ep.source_path.slice ())
+                    when cur_src != ep.last_src_mtime.
+                        ep.last_src_mtime <- cur_src
+                        changed <- true
+
+                    di = local USize 0
+                    while di < ep.dep_paths.len ().
+                        dp = (ep.dep_paths.getPtr di catch unreachable).slice ()
+                        cur_d = statMtimeOrZero RM dp
+                        prev_d = ep.last_dep_mtimes.get di catch unreachable
+                        when cur_d != prev_d.
+                            ep.last_dep_mtimes[di] <- cur_d
+                            changed <- true
+                        di <- di + 1
+
+                    when changed.
+                        ep.pending_rebuild <- true
+                        ep.last_change_ns <- now.asNs ()
+
+                    when ep.pending_rebuild.
+                        quiet_ns = now.asNs () - ep.last_change_ns
+                        if quiet_ns < self.config.debounce_window.asNs ().
+                            ev_d = local (GuestReloadEvent RM){
+                                .mod_id = dupBytes RM (ep.mod_id.slice ())
+                                .outcome = .debouncing
+                                .generation = ep.generation
+                            }
+                            events_out.append ev_d
+                        else
+                            ep.pending_rebuild <- false
+                            ev = self.executeReloadForSlot host orch i
+                            when ev.outcome == .reloaded or ev.outcome == .shader_swap_failed.
+                                reloaded <- reloaded + 1
+                            events_out.append ev
+                i <- i + 1
+            reloaded
+
+private c_tess_compiler_new =
+    external "c"/"tess_compiler_new"
+        fun () -> opt ptr 'C Opaque
+        with [/host/Interop]
+
+private c_tess_compiler_free =
+    external "c"/"tess_compiler_free"
+        fun compiler: opt ptr 'C Opaque -> ()
+        with [/host/Interop]
+
+private c_tess_compiler_set_stdlib_root =
+    external "c"/"tess_compiler_set_stdlib_root"
+        fun compiler: opt ptr 'C Opaque, path_ptr: opt ptr 'C buffer U8, path_len: USize -> Bool
+        with [/host/Interop]
+
+private c_tess_compiler_set_manifest =
+    external "c"/"tess_compiler_set_manifest"
+        fun compiler: opt ptr 'C Opaque, path_ptr: opt ptr 'C buffer U8, path_len: USize -> Bool
+        with [/host/Interop]
+
+private c_tess_compiler_set_mode =
+    external "c"/"tess_compiler_set_mode"
+        fun compiler: opt ptr 'C Opaque, mode: U32 -> ()
+        with [/host/Interop]
+
+private c_tess_compile_wasm_source =
+    external "c"/"tess_compile_wasm_source"
+        fun
+            compiler: opt ptr 'C Opaque
+            name_ptr: opt ptr 'C buffer U8
+            name_len: USize
+            src_ptr: opt ptr 'C buffer U8
+            src_len: USize
+        -> opt ptr 'C Opaque
+        with [/host/Interop]
+
+private c_tess_result_ok =
+    external "c"/"tess_result_ok"
+        fun res: opt ptr 'C Opaque -> Bool
+        with [/host/Interop]
+
+private c_tess_result_binary_ptr =
+    external "c"/"tess_result_binary_ptr"
+        fun res: opt ptr 'C Opaque -> opt ptr 'C buffer U8
+        with [/host/Interop]
+
+private c_tess_result_binary_len =
+    external "c"/"tess_result_binary_len"
+        fun res: opt ptr 'C Opaque -> USize
+        with [/host/Interop]
+
+private c_tess_result_manifest_ptr =
+    external "c"/"tess_result_manifest_ptr"
+        fun res: opt ptr 'C Opaque -> opt ptr 'C buffer U8
+        with [/host/Interop]
+
+private c_tess_result_manifest_len =
+    external "c"/"tess_result_manifest_len"
+        fun res: opt ptr 'C Opaque -> USize
+        with [/host/Interop]
+
+private c_tess_result_diag_ptr =
+    external "c"/"tess_result_diag_ptr"
+        fun res: opt ptr 'C Opaque -> opt ptr 'C buffer U8
+        with [/host/Interop]
+
+private c_tess_result_diag_len =
+    external "c"/"tess_result_diag_len"
+        fun res: opt ptr 'C Opaque -> USize
+        with [/host/Interop]
+
+private c_tess_result_error_count =
+    external "c"/"tess_result_error_count"
+        fun res: opt ptr 'C Opaque -> U32
+        with [/host/Interop]
+
+private c_tess_result_free =
+    external "c"/"tess_result_free"
+        fun res: opt ptr 'C Opaque -> ()
+        with [/host/Interop]
+
+;;; In-process `libtess.a` C-ABI compiler adapter discharging `GuestCompiler 'C` with zero subprocesses.
+;;; Unused by `wasm32` or hosts that do not link `libtess.a` (eliminated by DCE).
+public LibTessCCompiler = newtype struct {
+    ;;; Opaque `TessCompiler*` handle allocated by `tess_compiler_new`.
+    .handle: opt ptr 'C Opaque = null
+} with
+    ;;; Create a new in-process `libtess` compiler configured with `stdlib_root` and optional `manifest_path`.
+    init = fun
+        stdlib_root: ptr 'C slice U8
+        manifest_path: ptr 'C slice U8
+        release_safe: Bool
+    -> Self with [/mem/Read 'C, /host/Interop, /ctrl/Err].
+        h = c_tess_compiler_new () orelse /ctrl/fail 'LibTessInitFailed "tess_compiler_new returned null"
+        when stdlib_root.len > 0.
+            _ = c_tess_compiler_set_stdlib_root h stdlib_root.ptr stdlib_root.len
+        when manifest_path.len > 0.
+            _ = c_tess_compiler_set_manifest h manifest_path.ptr manifest_path.len
+        c_tess_compiler_set_mode h (if release_safe. U32 1 else U32 0)
+        Self{ .handle = h }
+
+    ;;; Free the underlying `TessCompiler*` handle.
+    deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /host/Interop].
+        when self.handle is val h.
+            c_tess_compiler_free h
+            self.handle <- null
+
+    ;;; Compile in-memory Tess `source_bytes` to `.wasm` + `.tess-abi.json` in process.
+    compileSource = fun
+        self: ptr $Rs Self
+        source_path: ptr 'C slice U8
+        source_bytes: ptr 'C slice U8
+    -> CompiledWasm 'C with [
+        /mem/Read Rs
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        out = local (CompiledWasm 'C){}
+        unwind defer out.deinit ()
+        h = self.handle orelse do
+            out.diagnostics.appendSlice "LibTessCCompiler handle is null"
+            out.error_count <- 1
+            return out
+        res = c_tess_compile_wasm_source h source_path.ptr source_path.len source_bytes.ptr source_bytes.len orelse do
+            out.diagnostics.appendSlice "tess_compile_wasm_source returned null"
+            out.error_count <- 1
+            return out
+        defer c_tess_result_free res
+
+        out.ok <- c_tess_result_ok res
+        out.error_count <- c_tess_result_error_count res
+
+        blen = c_tess_result_binary_len res
+        when blen > 0, c_tess_result_binary_ptr res is val bp.
+            sl : ptr 'C slice U8 = /unsafe/eraseAction bp[0 ..< blen]
+            out.wasm_bytes.appendSlice sl
+
+        mlen = c_tess_result_manifest_len res
+        when mlen > 0, c_tess_result_manifest_ptr res is val mp.
+            sl : ptr 'C slice U8 = /unsafe/eraseAction mp[0 ..< mlen]
+            out.abi_json.appendSlice sl
+
+        dlen = c_tess_result_diag_len res
+        when dlen > 0, c_tess_result_diag_ptr res is val dp.
+            sl : ptr 'C slice U8 = /unsafe/eraseAction dp[0 ..< dlen]
+            out.diagnostics.appendSlice sl
+
+        out
+
+    ;;; Execute `body` with `GuestCompiler 'C` discharged in-process by this `libtess` compiler.
+    run = fun
+        self: ptr $Rs Self
+        body: fun () -> $Out with [GuestCompiler 'C, ...$Rest]
+    -> Out with [/mem/Read Rs, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err, ...Rest].
+        body () where
+            (GuestCompiler 'C).compileWasmSource path src _mod_id => self.compileSource path src
+
+;;; Subprocess CLI compiler adapter discharging `GuestCompiler RM` via `tess build --target=wasm32`.
+public CliGuestCompiler = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        ;;; Path to the `tess` CLI executable.
+        .tess_bin: ByteBuf = ByteBuf.empty
+        ;;; Optional `--stdlib-root` override path.
+        .stdlib_root: ByteBuf = ByteBuf.empty
+        ;;; Optional `--manifest` `package.tess` path.
+        .manifest_path: ByteBuf = ByteBuf.empty
+        ;;; Temporary directory for scratch `.wasm` compilation outputs.
+        .scratch_dir: ByteBuf = ByteBuf.empty
+        ;;; Monotonic counter producing unique scratch filenames.
+        .seq: U64 = 0
+    } with
+        ;;; Initialize a `CliGuestCompiler` targeting `tess_bin` and `scratch_dir`.
+        init = fun
+            tess_bin: ptr $R1 slice U8
+            stdlib_root: ptr $R2 slice U8
+            manifest_path: ptr $R3 slice U8
+            scratch_dir: ptr $R4 slice U8
+        -> Self with [
+            /mem/Read R1
+            /mem/Read R2
+            /mem/Read R3
+            /mem/Read R4
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            Self{
+                .tess_bin = dupBytes RM tess_bin
+                .stdlib_root = dupBytes RM stdlib_root
+                .manifest_path = dupBytes RM manifest_path
+                .scratch_dir = dupBytes RM scratch_dir
+            }
+
+        ;;; Release all owned path buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.tess_bin.deinit ()
+            self.stdlib_root.deinit ()
+            self.manifest_path.deinit ()
+            self.scratch_dir.deinit ()
+
+        ;;; Execute `body` with `GuestCompiler RM` discharged via `tess build --target=wasm32`.
+        run = fun
+            self: ptr $Rs Self
+            body: fun () -> $Out with [GuestCompiler RM, ...$Rest]
+        -> Out with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            /fs/FsWrite RM
+            /process/Process RM
+            /host/Interop
+            /ctrl/Err
+            ...Rest
+        ].
+            body () where
+                (GuestCompiler RM).compileWasmSource source_path _src_bytes _mod_id => do
+                    out = local (CompiledWasm RM){}
+                    unwind defer out.deinit ()
+                    self.seq <- self.seq + 1
+
+                    wasm_p = local (/mem/ArrayList RM U8).empty
+                    defer wasm_p.deinit ()
+                    wasm_p.appendSlice (self.scratch_dir.slice ())
+                    when wasm_p.len () > 0. wasm_p.append (U8 '/')
+                    wasm_p.appendSlice "guest_reload_"
+                    num_buf = local [U8 0] ** 24
+                    wasm_p.appendSlice (/str/formatUInt num_buf[0 ..< 24] self.seq catch unreachable)
+                    wasm_p.appendSlice ".wasm"
+
+                    cmd = local (/process/Command RM).init (self.tess_bin.slice ())
+                    defer cmd.deinit ()
+                    cmd.arg "build"
+                    cmd.arg "--target=wasm32"
+                    when self.stdlib_root.len () > 0.
+                        cmd.arg "--stdlib-root"
+                        cmd.arg (self.stdlib_root.slice ())
+                    when self.manifest_path.len () > 0.
+                        cmd.arg "--manifest"
+                        cmd.arg (self.manifest_path.slice ())
+                    cmd.arg "-o"
+                    cmd.arg (wasm_p.slice ())
+                    cmd.arg source_path
+
+                    cap = local cmd.runCaptureExt ()
+                    defer cap.deinit ()
+                    if cap.exit_code == 0.
+                        bytes = local readFileIntoList RM (wasm_p.slice ())
+                        defer bytes.deinit ()
+                        out.wasm_bytes.appendSlice (bytes.slice ())
+                        out.ok <- true
+                    else
+                        out.ok <- false
+                        out.error_count <- 1
+                        when cap.stderr.len > 0.
+                            out.diagnostics.appendSlice cap.stderr
+                    do
+                        /fs/remove RM (wasm_p.slice ())
+                    where
+                        /ctrl/Err => fun _: /ctrl/Error -> (). ()
+                    out

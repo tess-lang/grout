@@ -1,0 +1,185 @@
+;;; Real native end-to-end integration test driver for `/kit/reload` `NativeReloader`:
+;;; Compiles a real Tess module with `--target=native --emit=sharedlib` into a versioned `.so`/`.dylib`/`.dll`,
+;;; loads v1 via real OS `dlopen`/`LoadLibraryA` (`runHostDynLibLoader`), steps it against a `PersistentShell`,
+;;; verifies compile-error rollback, compiles v2 with updated logic, hot-reloads with live state handoff,
+;;; verifies preserved state + updated v2 computation + old `.so` cleanup, and unloads cleanly.
+;;;
+;;; Executed via `kit/build.tess` (`test-native-so`). Usage:
+;;;   native_so_reload_driver <tess_bin> <stdlib_root> <work_dir>
+
+reload = ~/reload
+
+private dupC = fun s: ptr $Rs slice U8 -> /mem/ArrayList 'C U8
+    with [/mem/Read Rs, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        out = local (/mem/ArrayList 'C U8).empty
+        unwind defer out.deinit ()
+        out.appendSlice s
+        out
+
+private mod_v1_src : ptr 'Constant slice U8 =
+    \\private counter = shared I32 0
+    \\
+    \\public tess_host_mod_abi_version = external "c"/"tess_host_mod_abi_version"
+    \\    fun () -> U32. 1
+    \\
+    \\public tess_host_mod_on_load = external "c"/"tess_host_mod_on_load"
+    \\    fun _shell: opt ptr 'C Opaque -> I32 with [/mem/ReadWrite 'Shared].
+    \\        counter <- 100
+    \\        0
+    \\
+    \\public tess_host_mod_on_unload = external "c"/"tess_host_mod_on_unload"
+    \\    fun _shell: opt ptr 'C Opaque -> I32. 0
+    \\
+    \\public tess_host_mod_export_state = external "c"/"tess_host_mod_export_state"
+    \\    fun _shell: opt ptr 'C Opaque, out_buf: opt ptr 'C buffer U8, cap: USize, out_len: opt ptr 'C USize -> I32
+    \\    with [/mem/Read 'Shared, /mem/ReadWrite 'C].
+    \\        when out_buf is val bp, out_len is val lp, cap >= 4.
+    \\            v = /instr/castWrap U32 counter
+    \\            sl : ptr 'C slice U8 = /unsafe/eraseAction bp[0 ..< 4]
+    \\            sl[0] <- /instr/castWrap U8 v
+    \\            sl[1] <- /instr/castWrap U8 (v bshr 8)
+    \\            sl[2] <- /instr/castWrap U8 (v bshr 16)
+    \\            sl[3] <- /instr/castWrap U8 (v bshr 24)
+    \\            lp.* <- 4
+    \\            return 0
+    \\        -1
+    \\
+    \\public tess_host_mod_on_reload = external "c"/"tess_host_mod_on_reload"
+    \\    fun _shell: opt ptr 'C Opaque, state_ptr: opt ptr 'C buffer U8, state_len: USize -> I32
+    \\    with [/mem/ReadWrite 'Shared, /mem/Read 'C].
+    \\        when state_ptr is val sp, state_len >= 4.
+    \\            sl : ptr 'C slice U8 = /unsafe/eraseAction sp[0 ..< 4]
+    \\            v = U32 sl[0] bor (U32 sl[1] bshl 8) bor (U32 sl[2] bshl 16) bor (U32 sl[3] bshl 24)
+    \\            counter <- /instr/castWrap I32 v
+    \\        0
+    \\
+    \\public tess_host_mod_step = external "c"/"tess_host_mod_step"
+    \\    fun _shell: opt ptr 'C Opaque, _dt: F32 -> I32 with [/mem/ReadWrite 'Shared].
+    \\        counter <- counter + 10
+    \\        counter
+    \\
+
+private mod_broken_src : ptr 'Constant slice U8 =
+    \\public tess_host_mod_step = fun -> SYNTAX_ERROR
+    \\
+
+private mod_v2_src : ptr 'Constant slice U8 =
+    \\private counter = shared I32 0
+    \\
+    \\public tess_host_mod_abi_version = external "c"/"tess_host_mod_abi_version"
+    \\    fun () -> U32. 1
+    \\
+    \\public tess_host_mod_on_load = external "c"/"tess_host_mod_on_load"
+    \\    fun _shell: opt ptr 'C Opaque -> I32 with [/mem/ReadWrite 'Shared].
+    \\        counter <- 1
+    \\        0
+    \\
+    \\public tess_host_mod_on_unload = external "c"/"tess_host_mod_on_unload"
+    \\    fun _shell: opt ptr 'C Opaque -> I32. 0
+    \\
+    \\public tess_host_mod_export_state = external "c"/"tess_host_mod_export_state"
+    \\    fun _shell: opt ptr 'C Opaque, out_buf: opt ptr 'C buffer U8, cap: USize, out_len: opt ptr 'C USize -> I32
+    \\    with [/mem/Read 'Shared, /mem/ReadWrite 'C].
+    \\        when out_buf is val bp, out_len is val lp, cap >= 4.
+    \\            v = /instr/castWrap U32 counter
+    \\            sl : ptr 'C slice U8 = /unsafe/eraseAction bp[0 ..< 4]
+    \\            sl[0] <- /instr/castWrap U8 v
+    \\            sl[1] <- /instr/castWrap U8 (v bshr 8)
+    \\            sl[2] <- /instr/castWrap U8 (v bshr 16)
+    \\            sl[3] <- /instr/castWrap U8 (v bshr 24)
+    \\            lp.* <- 4
+    \\            return 0
+    \\        -1
+    \\
+    \\public tess_host_mod_on_reload = external "c"/"tess_host_mod_on_reload"
+    \\    fun _shell: opt ptr 'C Opaque, state_ptr: opt ptr 'C buffer U8, state_len: USize -> I32
+    \\    with [/mem/ReadWrite 'Shared, /mem/Read 'C].
+    \\        when state_ptr is val sp, state_len >= 4.
+    \\            sl : ptr 'C slice U8 = /unsafe/eraseAction sp[0 ..< 4]
+    \\            v = U32 sl[0] bor (U32 sl[1] bshl 8) bor (U32 sl[2] bshl 16) bor (U32 sl[3] bshl 24)
+    \\            counter <- /instr/castWrap I32 v
+    \\        0
+    \\
+    \\public tess_host_mod_step = external "c"/"tess_host_mod_step"
+    \\    fun _shell: opt ptr 'C Opaque, _dt: F32 -> I32 with [/mem/ReadWrite 'Shared].
+    \\        ;; V2 adds 77 instead of 10 while preserving handed-off counter from V1.
+    \\        counter <- counter + 77
+    \\        counter
+    \\
+
+public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run. fun () -> () with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        (/fs/hostFsRead 'C).run. fun ().
+            (/fs/hostFsWrite 'C).run. fun ().
+                (/process/hostProcess 'C).run. fun ().
+                    /time/host_clock.run. fun ().
+                        /ctrl/assert 'InvalidArgs (/host/argsCount () >= 3). "usage: native_so_reload_driver <tess_bin> <stdlib_root> <work_dir>"
+                        tess_bin = /host/arg 0
+                        stdlib_root = /host/arg 1
+                        work_dir = /host/arg 2
+
+                        /fs/mkdir 'C work_dir
+                        src_path = /fs/pathJoin 'C work_dir "live_host_mod.tess"
+                        defer when src_path.len > 0. /mem/free src_path
+                        /fs/writeBytes 'C src_path mod_v1_src
+
+                        shell = local (reload/PersistentShell 'C).init null
+                        defer shell.deinit ()
+
+                        compiler = local (reload/CliSharedLibCompiler 'C).init tess_bin stdlib_root ""
+                        defer compiler.deinit ()
+
+                        ext = reload/sharedLibExtension (/host/os ())
+                        reloader = local (reload/NativeReloader 'C).init reload/NativeReloaderConfig{
+                            .poll_interval = /time/Duration.zero
+                            .debounce_window = /time/Duration.zero
+                            .expected_abi_version = reload/native_module_abi_version
+                            .lib_ext = ext
+                            .cleanup_old_files = true
+                        }
+                        defer reloader.deinit ()
+
+                        reload/runHostDynLibLoader 'C. fun ().
+                            compiler.run. fun ().
+                                ;; Load V1 (`counter = 100`, step adds 10 -> 110, 120).
+                                _ = reloader.loadModule @shell (reload/NativeModuleDesc 'C){
+                                    .name = dupC "live_mod"
+                                    .source_path = dupC src_path
+                                    .cache_dir = dupC work_dir
+                                }
+                                v1_path = local dupC (reloader.currentLibPath "live_mod")
+                                defer v1_path.deinit ()
+                                /ctrl/assert 'VerifyFailed (/fs/exists 'C (v1_path.slice ())). "v1 sharedlib missing"
+
+                                s1 = reloader.callStep "live_mod" @shell 0.016
+                                s2 = reloader.callStep "live_mod" @shell 0.016
+                                /ctrl/assert 'VerifyFailed (s1 == 110 and s2 == 120). "v1 step results mismatch"
+
+                                ;; Broken source edit -> reload fails and keeps V1 running (`120 + 10 = 130`).
+                                /fs/writeBytes 'C src_path mod_broken_src
+                                ev_bad = local reloader.reloadModuleNow @shell "live_mod"
+                                defer ev_bad.deinit ()
+                                /ctrl/assert 'VerifyFailed (ev_bad.outcome == .compile_failed). "expected compile_failed on broken source"
+
+                                s3 = reloader.callStep "live_mod" @shell 0.016
+                                /ctrl/assert 'VerifyFailed (s3 == 130). "v1 should remain active after failed compile"
+
+                                ;; V2 source edit -> reload succeeds, hands off `counter = 130`, steps `+77` -> 207!
+                                /fs/writeBytes 'C src_path mod_v2_src
+                                ev_ok = local reloader.reloadModuleNow @shell "live_mod"
+                                defer ev_ok.deinit ()
+                                /ctrl/assert 'VerifyFailed (ev_ok.outcome == .reloaded). "expected v2 reload to succeed"
+                                /ctrl/assert 'VerifyFailed (ev_ok.generation == 2). "expected generation 2"
+                                /ctrl/assert 'VerifyFailed (not /fs/exists 'C (v1_path.slice ())). "v1 sharedlib should be cleaned up"
+
+                                s4 = reloader.callStep "live_mod" @shell 0.016
+                                /ctrl/assert 'VerifyFailed (s4 == 207). "v2 step did not preserve v1 counter or apply v2 delta"
+
+                                unloaded = reloader.unloadAll @shell
+                                /ctrl/assert 'VerifyFailed (unloaded == 1). "expected unloadAll to unload 1 module"
+                                /io/stdout.println "NATIVE_SO_RELOAD_OK"

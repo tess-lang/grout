@@ -1,0 +1,468 @@
+;;; Freestanding deterministic `MemoryFs` + `StepClock` unit tests for `/kit/reload` `GuestReloader`:
+;;; - Poll interval gating, debounce window, and source + dependency mtime detection
+;;; - Compile failure rollback and `PermissionPolicy` denial rollback leaving live guest intact
+;;; - Exact reload pipeline order: recompile -> policy check -> stage -> export_state -> on_unload
+;;;   -> `/refl` schema migration -> atomic swap -> declare -> wire -> import_state -> on_reload -> ready
+;;; - Inline shader `HotPipeline` swap from `tess.shaders` (`TSSH` v1) with `spv_hash` diffing & rollback
+;;; - `DualModeExtension` dev-mode Wasm hot reload vs release-mode static trusted native registration
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+ecs = ~/ecs
+asset = ~/asset
+mod = ~/mod
+reload = ~/reload
+
+private test_heap = shared (array 524288 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'Ecs
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'Ecs, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 524288]
+    fl.run body
+
+private appendUleb32 = fun buf: ptr $Rb (/mem/ArrayList $R U8), v_in: U32 -> ()
+    with [/mem/ReadWrite Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        loop do
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            if v != 0.
+                buf.append (b bor 0x80)
+            else
+                buf.append b
+        until v == 0
+
+private appendU32Le = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+        out.append (/instr/castWrap U8 (v bshr 16))
+        out.append (/instr/castWrap U8 (v bshr 24))
+
+private appendU64Le = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        appendU32Le out (/instr/castWrap U32 v)
+        appendU32Le out (/instr/castWrap U32 (v bshr 32))
+
+private appendCustomSec = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    sec_name: ptr 'Constant slice U8
+    payload: ptr $Rp slice U8
+-> () with [/mem/Read Rp, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    body = local (/mem/ArrayList R U8).empty
+    defer body.deinit ()
+    appendUleb32 @body (/instr/castWrap U32 sec_name.len)
+    body.appendSlice sec_name
+    body.appendSlice payload
+    out.append 0
+    appendUleb32 out (/instr/castWrap U32 (body.len ()))
+    out.appendSlice (body.slice ())
+
+private buildShadersPayload = fun
+    R: Region
+    sh_name: ptr 'Constant slice U8
+    spv_hash: U64
+-> /mem/ArrayList R U8 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.appendSlice "TSSH"
+    appendU32Le @out 1
+    appendU32Le @out 1
+    appendU32Le @out (/instr/castWrap U32 sh_name.len)
+    out.appendSlice sh_name
+    appendU32Le @out 0
+    appendU64Le @out spv_hash
+    man_json = "{}"
+    appendU32Le @out (/instr/castWrap U32 man_json.len)
+    out.appendSlice man_json
+    appendU32Le @out 4
+    appendU32Le @out 0x07230203
+    out
+
+private buildSyntheticGuestWasm = fun
+    R: Region
+    abi_json: ptr 'Constant slice U8
+    shader_hash: opt U64
+-> /mem/ArrayList R U8 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    magic = local (array 8 U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    out.appendSlice magic[0 ..< 8]
+    appendCustomSec @out "tess.abi" abi_json
+    when shader_hash is val sh.
+        sp = local buildShadersPayload R "wave_shader" sh
+        defer sp.deinit ()
+        appendCustomSec @out "tess.shaders" (sp.slice ())
+    out
+
+private guest_abi_ok : ptr 'Constant slice U8 =
+    \\{
+    \\  "schema_version": 2,
+    \\  "module": "gameplay",
+    \\  "target": "wasm32",
+    \\  "pointer_bits": 32,
+    \\  "abi_hash": "0x0000000000000101",
+    \\  "memories": { "imported": [], "defined": [{ "name": "memory", "export_name": "memory", "wasm_index": 0, "initial_pages": 2, "is_default": true }] },
+    \\  "types": [],
+    \\  "functions": {
+    \\    "exported": [
+    \\      { "name": "mod_declare", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "mod_wire", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "mod_ready", "is_entry": false, "is_test": false, "is_lifecycle": false, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "on_unload", "is_entry": false, "is_test": false, "is_lifecycle": true, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "on_reload", "is_entry": false, "is_test": false, "is_lifecycle": true, "has_sret": false, "wasm_params": [], "wasm_results": [] },
+    \\      { "name": "export_state", "is_entry": false, "is_test": false, "is_lifecycle": true, "has_sret": false, "wasm_params": [], "wasm_results": ["i32", "i32"] },
+    \\      { "name": "import_state", "is_entry": false, "is_test": false, "is_lifecycle": true, "has_sret": false, "wasm_params": ["i32", "i32"], "wasm_results": [] }
+    \\    ],
+    \\    "imported": []
+    \\  },
+    \\  "capabilities": [
+    \\    { "abi_name": "kit.ecs", "display_name": "KitEcs", "ops": [] }
+    \\  ],
+    \\  "lifecycle": { "on_load": false, "on_unload": true, "on_reload": true, "export_state": true, "import_state": true, "on_init": false }
+    \\}
+
+private guest_abi_denied_net : ptr 'Constant slice U8 =
+    \\{
+    \\  "schema_version": 2,
+    \\  "module": "gameplay",
+    \\  "target": "wasm32",
+    \\  "pointer_bits": 32,
+    \\  "abi_hash": "0x0000000000000101",
+    \\  "memories": { "imported": [], "defined": [{ "name": "memory", "export_name": "memory", "wasm_index": 0, "initial_pages": 2, "is_default": true }] },
+    \\  "types": [],
+    \\  "functions": { "exported": [], "imported": [] },
+    \\  "capabilities": [
+    \\    { "abi_name": "net.http", "display_name": "NetHttp", "ops": [] }
+    \\  ],
+    \\  "lifecycle": { "on_load": false, "on_unload": true, "on_reload": true, "export_state": true, "import_state": true, "on_init": false }
+    \\}
+
+private appendTrace = fun buf: ptr $Rb (/mem/ArrayList 'Shared U8), tag: ptr 'Constant slice U8 -> ()
+    with [/mem/ReadWrite Rb, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        when buf.len () > 0. buf.append (U8 '>')
+        buf.appendSlice tag
+
+private clearEvents = fun list: ptr $Rl (/mem/ArrayList 'Shared (reload/GuestReloadEvent 'Shared)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared].
+        i = local USize 0
+        while i < list.len ().
+            (list.getPtr i catch unreachable).deinit ()
+            i <- i + 1
+        list.clear ()
+
+private MockGuestEnv = struct {
+    .vfs: /fs/MemoryFs 'Shared = (/fs/MemoryFs 'Shared).empty
+    .clk: /time/StepClock = /time/StepClock.init 0 50_000_000
+    .next_gid: U32 = 10
+    .trace: /mem/ArrayList 'Shared U8 = (/mem/ArrayList 'Shared U8).empty
+    .imported_state: /mem/ArrayList 'Shared U8 = (/mem/ArrayList 'Shared U8).empty
+    .fail_shader_swap: Bool = false
+    .last_swapped_hash: U64 = 0
+}
+
+private runGuestPoll = fun
+    env: ptr 'Shared MockGuestEnv
+    reloader: ptr $Rr (reload/GuestReloader 'Shared)
+    host: mod/HostRefs 'Shared
+    orch: ptr $Ro (mod/ModOrchestrator 'Shared)
+    events: ptr $Re (/mem/ArrayList 'Shared (reload/GuestReloadEvent 'Shared))
+-> U32 with [
+    /mem/ReadWrite Rr
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Re
+    /mem/ReadWrite 'Shared
+    /mem/Alloc 'Shared
+    /ctrl/Err
+].
+    (@env.clk).run. fun ().
+        (@env.vfs).runRead. fun ().
+            do
+                reloader.poll host orch events
+            where
+                (reload/GuestCompiler 'Shared).compileWasmSource _p src _mid => do
+                    out = local (reload/CompiledWasm 'Shared){}
+                    if /str/contains src "BROKEN".
+                        out.ok <- false
+                        out.error_count <- 1
+                        out.diagnostics.appendSlice "syntax error in gameplay.tess"
+                    else if /str/contains src "DENY_NET".
+                        out.ok <- true
+                        out.wasm_bytes <- buildSyntheticGuestWasm 'Shared guest_abi_denied_net (U64 0xAAA1)
+                    else if /str/contains src "SHADER_V2".
+                        out.ok <- true
+                        out.wasm_bytes <- buildSyntheticGuestWasm 'Shared guest_abi_ok (U64 0xBBB2)
+                    else if /str/contains src "SHADER_V3".
+                        out.ok <- true
+                        out.wasm_bytes <- buildSyntheticGuestWasm 'Shared guest_abi_ok (U64 0xCCC3)
+                    else
+                        out.ok <- true
+                        out.wasm_bytes <- buildSyntheticGuestWasm 'Shared guest_abi_ok (U64 0xAAA1)
+                    out
+                (reload/GuestSwapBackend 'Shared).stageWasm _mid _wb _abi _pol _oid _dr => do
+                    appendTrace @env.trace "stage"
+                    g = env.next_gid
+                    env.next_gid <- env.next_gid + 1
+                    g
+                (reload/GuestSwapBackend 'Shared).discardStaged _sid => do
+                    appendTrace @env.trace "discard"
+                (reload/GuestSwapBackend 'Shared).exportState _gid out_s => do
+                    appendTrace @env.trace "export"
+                    out_s.appendSlice "live-state-42"
+                    true
+                (reload/GuestSwapBackend 'Shared).callLifecycle _gid name => do
+                    appendTrace @env.trace name
+                (reload/GuestSwapBackend 'Shared).commitSwap _mid _old _new => do
+                    appendTrace @env.trace "swap"
+                (reload/GuestSwapBackend 'Shared).importState _gid st => do
+                    appendTrace @env.trace "import"
+                    env.imported_state.clear ()
+                    env.imported_state.appendSlice st
+                (reload/ReloadMigrationHook 'Shared).migrateBeforeSwap _mid _abi _st => do
+                    appendTrace @env.trace "migrate"
+                    1
+                (reload/ShaderPipelineSwapper 'Shared).swapShader _mid sh => do
+                    appendTrace @env.trace "shader_swap"
+                    when env.fail_shader_swap.
+                        /ctrl/fail 'ShaderCompileFailed "pipeline swap rejected"
+                    env.last_swapped_hash <- sh.spv_hash
+
+test guest_reloader_deterministic_pipeline_debounce_rollback_and_shaders = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /ctrl/Err
+].
+    withHeap. fun ().
+        mw = /mem/create 'Shared (ecs/MetaWorld 'Shared)
+        mw.* <- (ecs/MetaWorld 'Shared).init ()
+        defer do
+            mw.deinit () catch ()
+            /mem/destroy mw
+        hooks = /mem/create 'Shared (/ext/HookRegistry 'Shared)
+        hooks.* <- (/ext/HookRegistry 'Shared).init ()
+        defer do
+            hooks.deinit ()
+            /mem/destroy hooks
+        assets = /mem/create 'Shared (asset/AssetServer 'Shared)
+        assets.* <- (asset/AssetServer 'Shared).init ()
+        defer do
+            assets.deinit ()
+            /mem/destroy assets
+        host = (mod/HostRefs 'Shared){ .meta = mw, .hooks = hooks, .assets = assets }
+
+        orch = local (mod/ModOrchestrator 'Shared).init ()
+        defer orch.deinit ()
+
+        w0 = local buildSyntheticGuestWasm 'Shared guest_abi_ok (U64 0xAAA1)
+        m_gp = local (mod/ModManifest 'Shared).init "demo.gameplay" (mod/SemVer.make 1 0 0)
+        _ = orch.registerWasm (mod/WasmModDesc 'Shared){
+            .manifest = m_gp
+            .policy = ecs/PermissionPolicy{
+                .default_policy = .deny
+                .allow_ecs_write = true
+                .allow_net = false
+                .allow_gpu = true
+            }
+            .wasm_bytes = w0
+        }
+
+        env = /mem/create 'Shared MockGuestEnv
+        env.* <- MockGuestEnv{}
+        defer do
+            env.vfs.deinit ()
+            env.trace.deinit ()
+            env.imported_state.deinit ()
+            /mem/destroy env
+
+        rep = local (do
+            orch.bootstrap host
+        where
+            (mod/ModWasmBackend 'Shared).instantiateMod _ _ _ _ _ _ _ => do
+                g = env.next_gid
+                env.next_gid <- env.next_gid + 1
+                g
+            (mod/ModWasmBackend 'Shared).callModPhase _ _ => ()
+            (mod/ModWasmBackend 'Shared).callModServiceI32 _ _ _ _ => 0
+            (mod/ModWasmBackend 'Shared).dropMod _ => ())
+        defer rep.deinit ()
+        /testing/expect. rep.isOk ()
+        /testing/expectEqual (U32 10) (orch.modGuestId "demo.gameplay" orelse 0)
+
+        env.vfs.putFile "/mods/gameplay.tess" "v1-ok" 1000
+        env.vfs.putFile "/mods/shared_types.tess" "types-v1" 1000
+
+        reloader = local ((@env.clk).run. fun ().
+            (@env.vfs).runRead. fun ().
+                (reload/GuestReloader 'Shared).init reload/GuestReloaderConfig{
+                    .poll_interval = /time/Duration.fromMs 100
+                    .debounce_window = /time/Duration.fromMs 100
+                    .dev_mode = true
+                })
+        defer reloader.deinit ()
+
+        deps = local (array 1 (ptr 'Constant slice U8)) ["/mods/shared_types.tess"]
+        (@env.vfs).runRead. fun ().
+            reloader.watchMod "demo.gameplay" "/mods/gameplay.tess" deps[0 ..< 1]
+
+        w0_seed = local buildSyntheticGuestWasm 'Shared guest_abi_ok (U64 0xAAA1)
+        defer w0_seed.deinit ()
+        /testing/expectEqual (U32 1) (reloader.seedShadersFromWasm "demo.gameplay" (w0_seed.slice ()))
+
+        events = local (/mem/ArrayList 'Shared (reload/GuestReloadEvent 'Shared)).empty
+        defer do
+            clearEvents @events
+            events.deinit ()
+
+        ;; Poll before `poll_interval` (50ms < 100ms) is gated.
+        env.vfs.putFile "/mods/gameplay.tess" "v2-SHADER_V2" 2000
+        /testing/expectEqual (U32 0) (runGuestPoll env @reloader host @orch @events)
+        /testing/expectEqual (USize 0) (events.len ())
+
+        ;; Poll at 100ms detects mtime change and enters `.debouncing` (quiet 0ms < 100ms).
+        /testing/expectEqual (U32 0) (runGuestPoll env @reloader host @orch @events)
+        /testing/expectEqual (USize 1) (events.len ())
+        /testing/expect. (events.getPtr 0 catch unreachable).outcome == .debouncing
+        clearEvents @events
+
+        ;; Advance past `debounce_window` + `poll_interval` and poll -> full reload fires!
+        env.clk.advance 150_000_000
+        /testing/expectEqual (U32 1) (runGuestPoll env @reloader host @orch @events)
+        /testing/expectEqual (USize 1) (events.len ())
+        ev1 = events.getPtr 0 catch unreachable
+        /testing/expect. ev1.outcome == .reloaded
+        /testing/expectEqual (U64 2) ev1.generation
+        /testing/expectEqual (U32 1) ev1.shaders_swapped
+        /testing/expectEqual (U32 0) ev1.shaders_skipped
+        /testing/expectEqual (U32 1) ev1.schemas_migrated
+        /testing/expectEqual (U64 0xBBB2) env.last_swapped_hash
+        /testing/expect. /str/eql (env.imported_state.slice ()) "live-state-42"
+        /testing/expect. /str/eql
+            (env.trace.slice ())
+            "stage>export>on_unload>migrate>swap>mod_declare>mod_wire>import>on_reload>mod_ready>shader_swap"
+        /testing/expectEqual (U32 11) (orch.modGuestId "demo.gameplay" orelse 0)
+        clearEvents @events
+
+        ;; Dependency file edit with unchanged shader hash (`0xBBB2`) skips shader swap.
+        env.trace.clear ()
+        env.vfs.putFile "/mods/shared_types.tess" "types-v2" 3000
+        env.clk.advance 200_000_000
+        _ = runGuestPoll env @reloader host @orch @events
+        clearEvents @events
+        env.clk.advance 200_000_000
+        /testing/expectEqual (U32 1) (runGuestPoll env @reloader host @orch @events)
+        ev_dep = events.getPtr 0 catch unreachable
+        /testing/expect. ev_dep.outcome == .reloaded
+        /testing/expectEqual (U32 0) ev_dep.shaders_swapped
+        /testing/expectEqual (U32 1) ev_dep.shaders_skipped
+        /testing/expectEqual (U64 3) ev_dep.generation
+        clearEvents @events
+
+        ;; Compile error rollback leaves live guest (`gid=12`, `gen=3`) intact.
+        env.vfs.putFile "/mods/gameplay.tess" "BROKEN syntax" 4000
+        env.clk.advance 200_000_000
+        _ = runGuestPoll env @reloader host @orch @events
+        clearEvents @events
+        env.clk.advance 200_000_000
+        /testing/expectEqual (U32 0) (runGuestPoll env @reloader host @orch @events)
+        ev_err = events.getPtr 0 catch unreachable
+        /testing/expect. ev_err.outcome == .compile_failed
+        /testing/expect. /str/contains (ev_err.detail.slice ()) "syntax error"
+        /testing/expectEqual (U32 12) (orch.modGuestId "demo.gameplay" orelse 0)
+        clearEvents @events
+
+        ;; PermissionPolicy denial (`net.http` denied) rolls back cleanly before staging.
+        env.vfs.putFile "/mods/gameplay.tess" "DENY_NET" 5000
+        env.clk.advance 200_000_000
+        _ = runGuestPoll env @reloader host @orch @events
+        clearEvents @events
+        env.clk.advance 200_000_000
+        /testing/expectEqual (U32 0) (runGuestPoll env @reloader host @orch @events)
+        ev_pol = events.getPtr 0 catch unreachable
+        /testing/expect. ev_pol.outcome == .policy_denied
+        /testing/expect. /str/contains (ev_pol.detail.slice ()) "net.http"
+        /testing/expectEqual (U32 12) (orch.modGuestId "demo.gameplay" orelse 0)
+        clearEvents @events
+
+        ;; Failed inline shader `HotPipeline` swap rolls back shader hash while keeping guest reload alive.
+        env.fail_shader_swap <- true
+        env.vfs.putFile "/mods/gameplay.tess" "v4-SHADER_V3" 6000
+        env.clk.advance 200_000_000
+        _ = runGuestPoll env @reloader host @orch @events
+        clearEvents @events
+        env.clk.advance 200_000_000
+        /testing/expectEqual (U32 1) (runGuestPoll env @reloader host @orch @events)
+        ev_sh = events.getPtr 0 catch unreachable
+        /testing/expect. ev_sh.outcome == .shader_swap_failed
+        /testing/expectEqual (U64 0xBBB2) env.last_swapped_hash
+        clearEvents @events
+
+        st_stats = reloader.watchStats "demo.gameplay" orelse unreachable
+        /testing/expectEqual (U64 4) st_stats.generation
+        /testing/expectEqual (U32 3) st_stats.rebuild_count
+        /testing/expectEqual (U32 3) st_stats.fail_count
+
+test dual_mode_extension_dev_wasm_vs_release_native = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /ctrl/Err
+].
+    withHeap. fun ().
+        vfs = local (/fs/MemoryFs 'Shared).empty
+        defer vfs.deinit ()
+        vfs.putFile "/mods/combat.tess" "combat-v1" 1000
+        clk = local /time/StepClock.init 0 1_000_000
+
+        ;; Dev mode (`dev_mode = true`) compiles to Wasm and installs a hot-reload watch entry.
+        orch_dev = local (mod/ModOrchestrator 'Shared).init ()
+        defer orch_dev.deinit ()
+        rel_dev = local (clk.run. fun ().
+            (reload/GuestReloader 'Shared).init reload/GuestReloaderConfig{ .dev_mode = true })
+        defer rel_dev.deinit ()
+
+        src_p = local (/mem/ArrayList 'Shared U8).empty
+        src_p.appendSlice "/mods/combat.tess"
+        m_dev = local (mod/ModManifest 'Shared).init "firstparty.combat" (mod/SemVer.make 1 0 0)
+        _ = vfs.runRead. fun ().
+            do
+                rel_dev.registerDualMode @orch_dev (reload/DualModeExtension 'Shared){
+                    .native_desc = (mod/NativeExtensionDesc 'Shared){ .manifest = m_dev }
+                    .wasm_source_path = src_p
+                }
+            where
+                (reload/GuestCompiler 'Shared).compileWasmSource _p _s _m => do
+                    out = local (reload/CompiledWasm 'Shared){ .ok = true }
+                    out.wasm_bytes <- buildSyntheticGuestWasm 'Shared guest_abi_ok null
+                    out
+        /testing/expect. orch_dev.isModActive "firstparty.combat"
+        /testing/expect. orch_dev.modAbiManifest "firstparty.combat" != null
+        /testing/expect. rel_dev.watchStats "firstparty.combat" != null
+
+        ;; Release mode (`dev_mode = false`) registers statically linked trusted native plugin (no Wasm, no watcher).
+        orch_rel = local (mod/ModOrchestrator 'Shared).init ()
+        defer orch_rel.deinit ()
+        rel_prod = local (clk.run. fun ().
+            (reload/GuestReloader 'Shared).init reload/GuestReloaderConfig{ .dev_mode = false })
+        defer rel_prod.deinit ()
+
+        src_p2 = local (/mem/ArrayList 'Shared U8).empty
+        src_p2.appendSlice "/mods/combat.tess"
+        m_rel = local (mod/ModManifest 'Shared).init "firstparty.combat" (mod/SemVer.make 1 0 0)
+        _ = vfs.runRead. fun ().
+            do
+                rel_prod.registerDualMode @orch_rel (reload/DualModeExtension 'Shared){
+                    .native_desc = (mod/NativeExtensionDesc 'Shared){ .manifest = m_rel }
+                    .wasm_source_path = src_p2
+                }
+            where
+                (reload/GuestCompiler 'Shared).compileWasmSource _p _s _m =>
+                    /ctrl/fail 'UnexpectedCompile "release mode must not invoke Wasm GuestCompiler"
+        /testing/expect. orch_rel.isModActive "firstparty.combat"
+        /testing/expect. orch_rel.modAbiManifest "firstparty.combat" == null
+        /testing/expect. rel_prod.watchStats "firstparty.combat" == null

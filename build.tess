@@ -30,6 +30,48 @@ private testWasm = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
     ctx.log "Running kit unit tests (wasm32)"
     runTestTarget ctx "wasm32"
 
+private testNativeSo = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running real native --emit=sharedlib .so hot-reload integration test"
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    drv_src = local ctx.path "test/fixtures/native_so_reload_driver.tess"
+    defer drv_src.deinit ()
+    is_win = /host/os () == .windows
+    drv_bin = local ctx.outPath (if is_win. "bin/native_so_reload_driver.exe" else "bin/native_so_reload_driver")
+    defer drv_bin.deinit ()
+    work_dir = local ctx.outPath "tmp/native_so_reload"
+    defer work_dir.deinit ()
+
+    bin_dir = local ctx.outPath "bin"
+    defer bin_dir.deinit ()
+    /fs/mkdir R (bin_dir.slice ())
+    /fs/mkdir R (work_dir.slice ())
+
+    cb = local ctx.tessCmd ()
+    defer cb.deinit ()
+    cb.arg "build"
+    cb.arg "--target=native"
+    cb.arg "--manifest"
+    cb.arg (man_p.slice ())
+    ctx.addStdlibFlag @cb
+    cb.arg "-o"
+    cb.arg (drv_bin.slice ())
+    cb.arg (drv_src.slice ())
+    cb.setCwd (ctx.rootDir ())
+    ctx.runChecked @cb "failed to compile native_so_reload_driver"
+
+    std_root = ctx.stdlibRoot ()
+    cr = local (/process/Command R).init (drv_bin.slice ())
+    defer cr.deinit ()
+    cr.arg (ctx.compiler_path.slice ())
+    if std_root.len > 0.
+        cr.arg std_root
+    else
+        cr.arg "../tess/std"
+    cr.arg (work_dir.slice ())
+    cr.setCwd (ctx.rootDir ())
+    ctx.runChecked @cr "native .so hot-reload integration test failed"
+
 private checkTarget = fun
     ctx: ptr $R (/build/BuildCtx R)
     target: ptr $Rt slice U8
@@ -71,11 +113,13 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
 public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
     s_native = b.addNamedTask "test-native" "Run kit freestanding test suite on native target" testNative
     s_wasm = b.addNamedTask "test-wasm" "Run kit freestanding test suite on wasm32 target" testWasm
+    s_so = b.addNamedTask "test-native-so" "Run real native --emit=sharedlib .so hot-reload integration test" testNativeSo
     s_check = b.addNamedTask "check" "Typecheck and lower kit/src/lib.tess for native and wasm32" runCheck
     s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across kit sources and tests" runFmtCheck
 
-    s_test = b.step "test" "Run kit tests on both native and wasm32 targets"
+    s_test = b.step "test" "Run kit tests on both native and wasm32 targets (including native .so hot reload)"
     b.dependOn s_test s_native
     b.dependOn s_test s_wasm
+    b.dependOn s_test s_so
 
-    _ = b.aliasStep "default" "Default step (runs kit native and wasm32 tests)" s_test
+    _ = b.aliasStep "default" "Default step (runs kit native, wasm32, and .so hot-reload tests)" s_test

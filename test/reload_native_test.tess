@@ -1,0 +1,247 @@
+;;; Freestanding deterministic `MemoryFs` + `StepClock` unit tests for `/kit/reload` `NativeReloader`:
+;;; - Versioned `.so`/`.dylib`/`.dll` path generation (`<cache>/<name>_v<gen>.so`)
+;;; - `PersistentShell` survival and state handoff (`export_state` -> `on_unload` -> `dlOpen(v2)` -> `on_reload` -> `dlClose(v1)`)
+;;; - Compile-error rollback, `dlOpen` failure rollback, and ABI version mismatch rollback leaving v1 loaded
+;;; - Clean `unloadAll` invoking `on_unload`, closing handles, and deleting versioned files
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+reload = ~/reload
+
+private test_heap = shared (array 262144 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 262144]
+    fl.run body
+
+private dupStr = fun s: ptr $Rs slice U8 -> /mem/ArrayList 'Shared U8
+    with [/mem/Read Rs, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        out = local (/mem/ArrayList 'Shared U8).empty
+        unwind defer out.deinit ()
+        out.appendSlice s
+        out
+
+private appendTrace = fun buf: ptr $Rb (/mem/ArrayList 'Shared U8), tag: ptr 'Constant slice U8 -> ()
+    with [/mem/ReadWrite Rb, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        when buf.len () > 0. buf.append (U8 '>')
+        buf.appendSlice tag
+
+private clearNativeEvents = fun list: ptr $Rl (/mem/ArrayList 'Shared (reload/NativeReloadEvent 'Shared)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared].
+        i = local USize 0
+        while i < list.len ().
+            (list.getPtr i catch unreachable).deinit ()
+            i <- i + 1
+        list.clear ()
+
+private MockNativeEnv = struct {
+    .vfs: /fs/MemoryFs 'Shared = (/fs/MemoryFs 'Shared).empty
+    .clk: /time/StepClock = /time/StepClock.init 0 50_000_000
+    .trace: /mem/ArrayList 'Shared U8 = (/mem/ArrayList 'Shared U8).empty
+    .next_handle: U64 = 1
+    .active_ver_tag: I32 = 10
+    .saved_counter: I32 = 0
+    .abi_for_handle: array 16 U32 = [U32 1] ** 16
+    .ver_for_handle: array 16 I32 = [I32 10] ** 16
+    .closed_handles: U32 = 0
+}
+
+private runMockHost = fun
+    env: ptr 'Shared MockNativeEnv
+    body: fun () -> $Out with [
+        /fs/FsRead 'Shared
+        /fs/FsWrite 'Shared
+        /time/Clock
+        reload/DynLibLoader 'Shared
+        reload/SharedLibCompiler 'Shared
+        /ctrl/Err
+        ...$Rest
+    ]
+-> Out with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...Rest].
+    (@env.clk).run. fun ().
+        (@env.vfs).runRead. fun ().
+            (@env.vfs).runWrite. fun ().
+                do
+                    body ()
+                where
+                    (reload/SharedLibCompiler 'Shared).compileSharedLib src_p out_p diag => do
+                        src_raw = /fs/readFile 'Shared src_p
+                        defer when src_raw.len > 0. /mem/free src_raw
+                        if /str/contains src_raw "BROKEN".
+                            diag.appendSlice "native compile error"
+                            false
+                        else
+                            /fs/writeBytes 'Shared out_p src_raw
+                            true
+                    (reload/DynLibLoader 'Shared).dlOpen path => do
+                        raw = (/fs/readFile 'Shared path) catch return null
+                        defer when raw.len > 0. /mem/free raw
+                        h = env.next_handle
+                        env.next_handle <- env.next_handle + 1
+                        idx = /instr/castWrap USize (h band 15)
+                        env.abi_for_handle[idx] <- if /str/contains raw "BAD_ABI". U32 99 else reload/native_module_abi_version
+                        env.ver_for_handle[idx] <- if /str/contains raw "RENDER_V2". I32 20 else I32 10
+                        appendTrace @env.trace "dlopen"
+                        h
+                    (reload/DynLibLoader 'Shared).dlSym h sym => do
+                        kind : U64 = if /str/eql sym "tess_host_mod_abi_version". 1
+                            else if /str/eql sym "tess_host_mod_on_load". 2
+                            else if /str/eql sym "tess_host_mod_on_unload". 3
+                            else if /str/eql sym "tess_host_mod_on_reload". 4
+                            else if /str/eql sym "tess_host_mod_export_state". 5
+                            else if /str/eql sym "tess_host_mod_step". 6
+                            else 0
+                        if kind == 0. null else (h bshl 8) bor kind
+                    (reload/DynLibLoader 'Shared).dlClose _h => do
+                        env.closed_handles <- env.closed_handles + 1
+                        appendTrace @env.trace "dlclose"
+                        true
+                    (reload/DynLibLoader 'Shared).dlLastError out => do
+                        out.appendSlice "mock dl error"
+                    (reload/DynLibLoader 'Shared).callAbiVersion tok => do
+                        h = tok bshr 8
+                        env.abi_for_handle[/instr/castWrap USize (h band 15)]
+                    (reload/DynLibLoader 'Shared).callLifecycle tok _sh => do
+                        kind = tok band 0xFF
+                        if kind == 2.
+                            appendTrace @env.trace "on_load"
+                            env.saved_counter <- 100
+                        else when kind == 3.
+                            appendTrace @env.trace "on_unload"
+                        0
+                    (reload/DynLibLoader 'Shared).callExportState _tok _sh out_s _cap => do
+                        appendTrace @env.trace "export"
+                        out_s.clear ()
+                        out_s.append (/instr/castWrap U8 env.saved_counter)
+                        0
+                    (reload/DynLibLoader 'Shared).callOnReload tok _sh st => do
+                        h = tok bshr 8
+                        env.active_ver_tag <- env.ver_for_handle[/instr/castWrap USize (h band 15)]
+                        when st.len == 1.
+                            env.saved_counter <- I32 st[0]
+                        appendTrace @env.trace "on_reload"
+                        0
+                    (reload/DynLibLoader 'Shared).callStep tok _sh _dt => do
+                        h = tok bshr 8
+                        v = env.ver_for_handle[/instr/castWrap USize (h band 15)]
+                        env.saved_counter <- env.saved_counter + v
+                        env.saved_counter
+
+test native_reloader_versioning_state_handoff_rollback_and_unload = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        /testing/expect. /str/eql (reload/sharedLibExtension .linux) ".so"
+        /testing/expect. /str/eql (reload/sharedLibExtension .macos) ".dylib"
+        /testing/expect. /str/eql (reload/sharedLibExtension .windows) ".dll"
+        vp = local reload/buildVersionedLibPath 'Shared "/tmp/cache" "renderer" 3 ".so"
+        defer vp.deinit ()
+        /testing/expect. /str/eql (vp.slice ()) "/tmp/cache/renderer_v3.so"
+
+        env = /mem/create 'Shared MockNativeEnv
+        env.* <- MockNativeEnv{}
+        defer do
+            env.vfs.deinit ()
+            env.trace.deinit ()
+            /mem/destroy env
+
+        env.vfs.putFile "/host/renderer.tess" "RENDER_V1" 1000
+
+        shell = local (reload/PersistentShell 'Shared).init null
+        defer shell.deinit ()
+
+        reloader = local ((@env.clk).run. fun ().
+            (reload/NativeReloader 'Shared).init reload/NativeReloaderConfig{
+                .poll_interval = /time/Duration.fromMs 100
+                .debounce_window = /time/Duration.zero
+                .expected_abi_version = reload/native_module_abi_version
+                .lib_ext = ".so"
+                .cleanup_old_files = true
+            })
+        defer reloader.deinit ()
+
+        ;; Initial load -> compiles `renderer_v1.so`, calls `on_load`, steps (`100 + 10 = 110`).
+        _ = runMockHost env. fun ().
+            reloader.loadModule @shell (reload/NativeModuleDesc 'Shared){
+                .name = dupStr "renderer"
+                .source_path = dupStr "/host/renderer.tess"
+                .cache_dir = dupStr "/cache"
+            }
+        /testing/expect. /str/eql (reloader.currentLibPath "renderer") "/cache/renderer_v1.so"
+        /testing/expect. /str/eql (env.trace.slice ()) "dlopen>on_load"
+
+        step1 = runMockHost env. fun ().
+            reloader.callStep "renderer" @shell 0.016
+        /testing/expectEqual (I32 110) step1
+
+        ;; Edit source to V2 -> poll triggers versioned `renderer_v2.so` reload with state handoff (`110 -> 110 + 20 = 130`).
+        env.trace.clear ()
+        env.vfs.putFile "/host/renderer.tess" "RENDER_V2" 2000
+        events = local (/mem/ArrayList 'Shared (reload/NativeReloadEvent 'Shared)).empty
+        defer do
+            clearNativeEvents @events
+            events.deinit ()
+
+        env.clk.advance 200_000_000
+        n_rel = runMockHost env. fun ().
+            reloader.poll @shell @events
+        /testing/expectEqual (U32 1) n_rel
+        /testing/expectEqual (USize 1) (events.len ())
+        ev1 = events.getPtr 0 catch unreachable
+        /testing/expect. ev1.outcome == .reloaded
+        /testing/expectEqual (U64 2) ev1.generation
+        /testing/expect. /str/eql (reloader.currentLibPath "renderer") "/cache/renderer_v2.so"
+        /testing/expect. /str/eql (env.trace.slice ()) "dlopen>export>on_unload>on_reload>dlclose"
+        /testing/expectEqual (U64 2) shell.generation
+        /testing/expectEqual (U32 1) env.closed_handles
+        /testing/expect. env.vfs.findEntry "/cache/renderer_v1.so" == null
+        /testing/expect. env.vfs.findEntry "/cache/renderer_v2.so" != null
+        clearNativeEvents @events
+
+        step2 = runMockHost env. fun ().
+            reloader.callStep "renderer" @shell 0.016
+        /testing/expectEqual (I32 130) step2
+
+        ;; Compile error rollback keeps V2 loaded and steppable (`130 + 20 = 150`).
+        env.vfs.putFile "/host/renderer.tess" "BROKEN" 3000
+        env.clk.advance 200_000_000
+        n_fail = runMockHost env. fun ().
+            reloader.poll @shell @events
+        /testing/expectEqual (U32 0) n_fail
+        /testing/expect. (events.getPtr 0 catch unreachable).outcome == .compile_failed
+        /testing/expect. /str/eql (reloader.currentLibPath "renderer") "/cache/renderer_v2.so"
+        clearNativeEvents @events
+
+        ;; ABI version mismatch rollback closes candidate handle and keeps V2 loaded.
+        env.vfs.putFile "/host/renderer.tess" "BAD_ABI" 4000
+        env.clk.advance 200_000_000
+        n_abi = runMockHost env. fun ().
+            reloader.poll @shell @events
+        /testing/expectEqual (U32 0) n_abi
+        /testing/expect. (events.getPtr 0 catch unreachable).outcome == .abi_mismatch
+        /testing/expect. /str/eql (reloader.currentLibPath "renderer") "/cache/renderer_v2.so"
+        clearNativeEvents @events
+
+        step3 = runMockHost env. fun ().
+            reloader.callStep "renderer" @shell 0.016
+        /testing/expectEqual (I32 150) step3
+
+        st = reloader.moduleStats "renderer" orelse unreachable
+        /testing/expectEqual (U64 2) st.generation
+        /testing/expectEqual (U32 1) st.rebuild_count
+        /testing/expectEqual (U32 2) st.fail_count
+        /testing/expect st.loaded
+
+        ;; Clean unload invokes `on_unload`, closes handle, and deletes `renderer_v2.so`.
+        unloaded = runMockHost env. fun ().
+            reloader.unloadAll @shell
+        /testing/expectEqual (USize 1) unloaded
+        /testing/expect. env.vfs.findEntry "/cache/renderer_v2.so" == null

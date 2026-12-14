@@ -1,0 +1,307 @@
+;;; Freestanding unit tests for `/kit/reload` `/refl` `FieldSchema` migration:
+;;; - Added fields populated via `/refl/defaults` (`fromTypeWithDefault`)
+;;; - Removed fields dropped cleanly (and policy rejection when disallowed)
+;;; - Reordered fields copied accurately to new byte offsets
+;;; - Lossless numeric widening (`U8->U32`, `I16->I64`, `U16->I32`, `F32->F64`, `I16->F32`, `U32->F64`)
+;;; - Rejection of lossy narrowing, sign flips, incompatible hashes, and bitpacked structs with zero world mutation
+;;; - Live multi-archetype SoA column migration, portable `Resource` migration, and `"KITWORLD"` snapshot migration
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+ecs = ~/ecs
+reload = ~/reload
+
+private StatsV1 = struct {
+    .hp: I16 = 100
+    .armor: U8 = 5
+    .mana: U16 = 50
+    .speed: F32 = 3.5
+    .legacy_flag: U32 = 999
+}
+
+private StatsV2 = struct {
+    ;; Reordered + widened + added defaults + dropped `legacy_flag`.
+    .speed: F64 = 1.0
+    .crit_chance: F32 = 0.25
+    .hp: I64 = 100
+    .mana: I32 = 50
+    .armor: U32 = 5
+    .level: U16 = 7
+}
+
+private StatsLossyNarrow = struct {
+    .hp: I8 = 10
+    .armor: U8 = 5
+    .mana: U16 = 50
+    .speed: F32 = 3.5
+}
+
+private StatsSignFlip = struct {
+    .hp: U32 = 100
+    .armor: U8 = 5
+    .mana: U16 = 50
+    .speed: F32 = 3.5
+}
+
+private IntToFloatV1 = struct {
+    .a: I16 = -42
+    .b: U32 = 123456
+}
+
+private IntToFloatV2 = struct {
+    .b: F64 = 0.0
+    .a: F32 = 0.0
+}
+
+private PackedV1 = struct [/attr/bitpacked] {
+    .a: U8 = 1
+    .b: U8 = 2
+}
+
+private PackedV2 = struct [/attr/bitpacked] {
+    .a: U8 = 1
+    .b: U8 = 2
+    .c: U8 = 3
+}
+
+private TagMarker = struct {}
+
+private ConfigV1 = struct {
+    .max_players: U16 = 4
+    .gravity: F32 = 9.5
+    .obsolete: U32 = 77
+}
+
+private ConfigV2 = struct {
+    .gravity: F64 = 9.81
+    .max_players: U64 = 16
+    .difficulty: I32 = 3
+}
+
+private test_heap = shared (array 524288 U8) undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'Ecs
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'Ecs, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 524288]
+    fl.run body
+
+test migrate_component_add_remove_reorder_widen_multi_archetype = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /ctrl/Err
+].
+    withHeap. fun ().
+        w = local (ecs/World 'Shared 'Ecs).init ()
+        defer (w.deinit () catch ())
+
+        c_v1 = w.registerComponentWithDefault StatsV1 "demo.Stats" StatsV1{}
+        c_tag = w.registerComponent TagMarker "demo.TagMarker"
+
+        ;; Populate entities across TWO distinct archetypes (`[Stats]` and `[Stats, TagMarker]`).
+        e0 = w.spawn ()
+        e1 = w.spawn ()
+        e2 = w.spawn ()
+        w.add e0 c_v1 StatsV1{ .hp = -125, .armor = 200, .mana = 40000, .speed = 6.25, .legacy_flag = 11 }
+        w.add e1 c_v1 StatsV1{ .hp = 32000, .armor = 12, .mana = 15, .speed = -1.5, .legacy_flag = 22 }
+        w.addTag e1 c_tag
+        w.add e2 c_v1 StatsV1{ .hp = 0, .armor = 255, .mana = 65535, .speed = 0.5, .legacy_flag = 33 }
+        w.addTag e2 c_tag
+        w.flush ()
+
+        res = reload/migrateComponent @w StatsV2 "demo.Stats" StatsV2{} reload/MigrationPolicy{}
+        /testing/expect. res.report.status == .migrated
+        /testing/expectEqual (U32 2) res.report.archetypes_migrated
+        /testing/expectEqual (U32 3) res.report.rows_migrated
+        /testing/expectEqual (U32 2) res.report.added_fields
+        /testing/expectEqual (U32 1) res.report.removed_fields
+        /testing/expectEqual (U32 4) res.report.widened_fields
+        /testing/expect. res.report.reordered_fields >= 2
+
+        c_v2 = res.component
+        s0 = w.get e0 c_v2 orelse unreachable
+        /testing/expectEqual (I64 -125) s0.hp
+        /testing/expectEqual (U32 200) s0.armor
+        /testing/expectEqual (I32 40000) s0.mana
+        /testing/expectEqual (U64 0x4019000000000000) (/refl/bitCast U64 s0.speed)
+        /testing/expectEqual (F32 0.25) s0.crit_chance
+        /testing/expectEqual (U16 7) s0.level
+
+        s1 = w.get e1 c_v2 orelse unreachable
+        /testing/expectEqual (I64 32000) s1.hp
+        /testing/expectEqual (U32 12) s1.armor
+        /testing/expectEqual (I32 15) s1.mana
+        /testing/expectEqual (F64 (F32 -1.5)) s1.speed
+        /testing/expectEqual (F32 0.25) s1.crit_chance
+        /testing/expectEqual (U16 7) s1.level
+
+        s2 = w.get e2 c_v2 orelse unreachable
+        /testing/expectEqual (I64 0) s2.hp
+        /testing/expectEqual (U32 255) s2.armor
+        /testing/expectEqual (I32 65535) s2.mana
+        /testing/expectEqual (F64 (F32 0.5)) s2.speed
+
+        ;; Re-migrating to the identical V2 schema is a zero-cost no-op.
+        res_same = reload/migrateComponent @w StatsV2 "demo.Stats" StatsV2{} reload/MigrationPolicy{}
+        /testing/expect. res_same.report.status == .unchanged
+        /testing/expectEqual (U32 0) res_same.report.rows_migrated
+
+test migrate_exact_int_to_float_and_resource_singleton = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /ctrl/Err
+].
+    withHeap. fun ().
+        w = local (ecs/World 'Shared 'Ecs).init ()
+        defer (w.deinit () catch ())
+
+        c_if1 = w.registerComponentWithDefault IntToFloatV1 "demo.IntToFloat" IntToFloatV1{}
+        e = w.spawn ()
+        w.add e c_if1 IntToFloatV1{ .a = -300, .b = 1048576 }
+        w.flush ()
+
+        mig_if = reload/migrateComponent @w IntToFloatV2 "demo.IntToFloat" IntToFloatV2{} reload/MigrationPolicy{}
+        /testing/expect. mig_if.report.status == .migrated
+        /testing/expectEqual (U32 2) mig_if.report.widened_fields
+        v_if = w.get e mig_if.component orelse unreachable
+        /testing/expectEqual (F32 -300.0) v_if.a
+        /testing/expectEqual (F64 (F32 1048576.0)) v_if.b
+
+        ;; Migrate a live portable singleton `Resource` in place.
+        r_cfg1 = w.registerResourceWithDefault ConfigV1 "demo.Config" ConfigV1{}
+        w.insertResource r_cfg1 ConfigV1{ .max_players = 32, .gravity = 12.25, .obsolete = 55 }
+
+        mig_r = reload/migrateResource @w ConfigV2 "demo.Config" ConfigV2{} reload/MigrationPolicy{}
+        /testing/expect. mig_r.report.status == .migrated
+        /testing/expectEqual (U32 1) mig_r.report.rows_migrated
+        /testing/expectEqual (U32 1) mig_r.report.added_fields
+        /testing/expectEqual (U32 1) mig_r.report.removed_fields
+        /testing/expectEqual (U32 2) mig_r.report.widened_fields
+
+        cfg2 = w.getResource mig_r.resource orelse unreachable
+        /testing/expectEqual (U64 32) cfg2.max_players
+        /testing/expectEqual (F64 (F32 12.25)) cfg2.gravity
+        /testing/expectEqual (I32 3) cfg2.difficulty
+
+test migrate_rejects_lossy_narrowing_sign_flip_policy_and_bitpacked = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /ctrl/Err
+].
+    withHeap. fun ().
+        w = local (ecs/World 'Shared 'Ecs).init ()
+        defer (w.deinit () catch ())
+
+        c_v1 = w.registerComponentWithDefault StatsV1 "demo.Stats" StatsV1{}
+        e = w.spawn ()
+        w.add e c_v1 StatsV1{ .hp = 444, .armor = 9, .mana = 88, .speed = 2.0, .legacy_flag = 1 }
+        w.flush ()
+
+        ;; Lossy narrowing (`I16 -> I8`) rejected with zero mutation to live entity data.
+        narrow_ok = do
+            _ = reload/migrateComponent @w StatsLossyNarrow "demo.Stats" StatsLossyNarrow{} reload/MigrationPolicy{}
+            true
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+        /testing/expect. not narrow_ok
+
+        ;; Signed-to-unsigned flip (`I16 -> U32`) rejected cleanly.
+        sign_ok = do
+            _ = reload/migrateComponent @w StatsSignFlip "demo.Stats" StatsSignFlip{} reload/MigrationPolicy{}
+            true
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+        /testing/expect. not sign_ok
+
+        ;; Disallowing field removal via `MigrationPolicy` rejects V1 -> V2 (`legacy_flag` dropped).
+        strict_pol = reload/MigrationPolicy{ .allow_field_removal = false }
+        rem_ok = do
+            _ = reload/migrateComponent @w StatsV2 "demo.Stats" StatsV2{} strict_pol
+            true
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+        /testing/expect. not rem_ok
+
+        ;; Verify original V1 entity data remained 100% intact after all rejected migrations.
+        still_v1 = w.get e c_v1 orelse unreachable
+        /testing/expectEqual (I16 444) still_v1.hp
+        /testing/expectEqual (U8 9) still_v1.armor
+        /testing/expectEqual (U16 88) still_v1.mana
+
+        ;; Bitpacked struct schema drift rejected cleanly.
+        _ = w.registerComponentWithDefault PackedV1 "demo.Packed" PackedV1{}
+        bp_ok = do
+            _ = reload/migrateComponent @w PackedV2 "demo.Packed" PackedV2{} reload/MigrationPolicy{}
+            true
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+        /testing/expect. not bp_ok
+
+test deserialize_world_migrating_v1_snapshot_into_v2_world = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Build and serialize a V1 Simulation World.
+        w1 = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 1) 4096
+        defer (w1.deinit () catch ())
+
+        c_s1 = w1.registerComponentWithDefault StatsV1 "demo.Stats" StatsV1{}
+        r_c1 = w1.registerResourceWithDefault ConfigV1 "demo.Config" ConfigV1{}
+        rel_parent = w1.registerRelation "ChildOf" .exclusive
+
+        parent = w1.spawn ()
+        child = w1.spawn ()
+        w1.add parent c_s1 StatsV1{ .hp = 500, .armor = 40, .mana = 120, .speed = 4.5, .legacy_flag = 7 }
+        w1.add child c_s1 StatsV1{ .hp = -50, .armor = 3, .mana = 10, .speed = 2.0, .legacy_flag = 8 }
+        w1.link child rel_parent parent
+        w1.flush ()
+        w1.insertResource r_c1 ConfigV1{ .max_players = 64, .gravity = 8.25, .obsolete = 1 }
+
+        snap = local (/mem/ArrayList 'Shared U8).empty
+        defer snap.deinit ()
+        ecs/serializeWorld @w1 @snap
+
+        ;; Create a V2 world with upgraded schemas registered beforehand and deserialize the V1 snapshot into it.
+        w2 = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 2) 4096
+        defer (w2.deinit () catch ())
+        c_s2 = w2.registerComponentWithDefault StatsV2 "demo.Stats" StatsV2{}
+        r_c2 = w2.registerResourceWithDefault ConfigV2 "demo.Config" ConfigV2{}
+        rel_p2 = w2.registerRelation "ChildOf" .exclusive
+
+        remap = local (/mem/HashMap 'Shared ecs/EntityId ecs/EntityId).empty
+        defer remap.deinit ()
+        rep = local reload/MigrationReport{}
+        hdr = reload/deserializeWorldMigrating @w2 (snap.slice ()) @remap reload/MigrationPolicy{} @rep
+
+        /testing/expectEqual (U32 2) hdr.entity_count
+        /testing/expect. rep.status == .migrated
+        /testing/expectEqual (U32 3) rep.rows_migrated
+
+        new_parent = remap.get parent orelse unreachable
+        new_child = remap.get child orelse unreachable
+        /testing/expect. w2.hasEdge new_child rel_p2 new_parent
+
+        ps2 = w2.get new_parent c_s2 orelse unreachable
+        /testing/expectEqual (I64 500) ps2.hp
+        /testing/expectEqual (U32 40) ps2.armor
+        /testing/expectEqual (I32 120) ps2.mana
+        /testing/expectEqual (F64 (F32 4.5)) ps2.speed
+        /testing/expectEqual (F32 0.25) ps2.crit_chance
+        /testing/expectEqual (U16 7) ps2.level
+
+        cs2 = w2.get new_child c_s2 orelse unreachable
+        /testing/expectEqual (I64 -50) cs2.hp
+        /testing/expectEqual (U32 3) cs2.armor
+
+        cfg2 = w2.getResource r_c2 orelse unreachable
+        /testing/expectEqual (U64 64) cfg2.max_players
+        /testing/expectEqual (F64 (F32 8.25)) cfg2.gravity
+        /testing/expectEqual (I32 3) cfg2.difficulty

@@ -24,7 +24,7 @@ Import `kit` from another package via `package.tess`:
 | `/kit/asset` | Implemented (M5) | Layer 2 `AssetServer RM` resource mounting `.tesspack` bundles & embedded blobs, resolving `res://` handles with priority shadowing, and atomic hot-reload invalidation. |
 | `/kit/mod` | Implemented (M6) | Pure-Tess `ModManifest` (`mod.data.tess` / `tess.mod`), SemVer constraints, two-tier `ModOrchestrator` (Tier-1 DAG + cross-mod ABI wiring, Tier-2 `declare` -> `wire` -> `ready`), and relational `OwnedBy`/`DependsOn` unload. |
 | `/kit/app` | Implemented (M6) | Concrete realtime `App RM RSlab` with six Hook Chain schedules (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`) and unified `addNativeExtension` / `addWasmMod`. |
-| `/kit/reload` | Scaffolded (M7) | Unified guest/host hot reload and `/refl` `FieldSchema` migration. |
+| `/kit/reload` | Implemented (M7) | `/refl` `FieldSchema` migration (add/remove/reorder/lossless widening across archetypes, resources, and snapshots), `GuestReloader` (`libtess`/CLI + `MemoryFs`/`StepClock` + inline shader `HotPipeline` swap + `DualModeExtension`), and versioned `--emit=sharedlib` `NativeReloader` (`dlopen`/`LoadLibraryA`) with `PersistentShell`. |
 | `/kit/gfx` | Scaffolded (M8) | Portable shader/resource loader contract across Vulkan and WebGPU. |
 | `/kit/window` | Scaffolded (M8) | Zero-external-dep desktop windowing (vendored GLFW 3.4) and browser canvas shim. |
 

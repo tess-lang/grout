@@ -1440,6 +1440,113 @@ public ModOrchestrator = fun RM: Region -> Type.
                 mp = self.mods.getPtr idx catch unreachable
                 if mp.has_wire_plan. @mp.wire_plan else null
 
+        ;;; Return the `PermissionPolicy` attached to active mod `id`, or `null`.
+        modPolicy = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt ecs/PermissionPolicy
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                idx = self.findModSlot id orelse return null
+                (self.mods.getPtr idx catch unreachable).policy
+
+        ;;; Borrow the parsed Schema v2 `AbiManifest` for active Wasm mod `id`, or `null`.
+        modAbiManifest = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt ptr RM (/ext/AbiManifest RM)
+            with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+                idx = self.findModSlot id orelse return null
+                mp = self.mods.getPtr idx catch unreachable
+                if mp.has_abi_manifest. @mp.abi_manifest else null
+
+        ;;; Toggle the Tier-2 registry-sealed flag (used by `/kit/reload` around single-mod `declare`/`wire`).
+        setRegistriesSealed = fun self: ptr $Rs Self, sealed: Bool -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite RM].
+                when self.shared is val sh.
+                    sh.sealed <- sealed
+
+        ;;; Detach an active mod's Layer 1 hooks, Meta-World `RegisteredHook` entities, and Tier-2 services
+        ;;; in preparation for hot reload while preserving its Meta-World mod entity, `DependsOn` edges,
+        ;;; and mounted packs.
+        detachOwnerForReload = fun
+            self: ptr $Rs Self
+            host: HostRefs RM
+            mod_id: ptr $Ri slice U8
+        -> () with [
+            /mem/Read Ri
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            slot = self.findModSlot mod_id orelse /ctrl/fail 'ModNotFound "cannot prepare reload for unknown mod"
+            mp = self.mods.getPtr slot catch unreachable
+            oid = mp.owner_id
+            mod_e = mp.entity
+
+            _ = host.hooks.removeOwner oid
+            when not mod_e.isNull ().
+                wp = host.meta.worldPtr ()
+                hook_ents = local (/mem/ArrayList RM ecs/EntityId).empty
+                defer hook_ents.deinit ()
+                raw_owned = host.meta.ownedBy mod_e
+                oi = local USize 0
+                while oi < raw_owned.len.
+                    oe = raw_owned[oi]
+                    when wp.has oe host.meta.handles.registered_hook.
+                        hook_ents.append oe
+                    oi <- oi + 1
+                hi = local USize 0
+                while hi < hook_ents.len ().
+                    he = hook_ents[hi]
+                    self.clearStaleHookAnchors he
+                    wp.despawn he
+                    hi <- hi + 1
+                when hook_ents.len () > 0.
+                    wp.flush ()
+            self.removeServicesByOwner oid
+
+        ;;; Commit a hot-reloaded Wasm instance, binary, and parsed `AbiManifest` into an active mod record.
+        commitWasmReload = fun
+            self: ptr $Rs Self
+            host: HostRefs RM
+            mod_id: ptr $Ri slice U8
+            new_guest_id: U32
+            new_wasm_bytes: ptr $Rw slice U8
+            new_abi_in: /ext/AbiManifest RM
+        -> () with [
+            /mem/Read Ri
+            /mem/Read Rw
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /ctrl/Err
+        ].
+            new_abi = local new_abi_in
+            slot = self.findModSlot mod_id orelse do
+                new_abi.deinit ()
+                /ctrl/fail 'ModNotFound "cannot commit reload for unknown mod"
+            mp = self.mods.getPtr slot catch unreachable
+            when mp.kind != .wasm.
+                new_abi.deinit ()
+                /ctrl/fail 'InvalidArgument "commitWasmReload requires a Wasm mod"
+            mp.guest_id <- new_guest_id
+            mp.wasm_bytes.clear ()
+            when new_wasm_bytes.len > 0.
+                mp.wasm_bytes.appendSlice new_wasm_bytes
+            when mp.has_abi_manifest.
+                mp.abi_manifest.deinit ()
+            mp.abi_manifest <- new_abi
+            mp.has_abi_manifest <- true
+            updateMetaState host mp .ready
+            self.syncSummaries ()
+
+        ;;; Find a phase export name (`primary` or `fallback`) on an active Wasm mod's `AbiManifest`.
+        findModPhaseExport = fun
+            self: ptr $Rs Self
+            mod_id: ptr $Ri slice U8
+            primary: ptr 'Constant slice U8
+            fallback: ptr 'Constant slice U8
+        -> opt ptr 'Constant slice U8 with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+            idx = self.findModSlot mod_id orelse return null
+            mp = self.mods.getPtr idx catch unreachable
+            unless mp.has_abi_manifest. return null
+            findPhaseExport @mp.abi_manifest primary fallback
+
         ;;; Return the current orchestration `ModPhase`.
         currentPhase = fun self: ptr $Rs Self -> ModPhase with [/mem/Read Rs].
             self.phase
