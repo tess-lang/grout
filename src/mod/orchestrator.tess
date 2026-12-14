@@ -14,11 +14,7 @@ private dupBytes = fun
     R: Region
     src: ptr $Rs slice U8
 -> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    out = local (/mem/ArrayList R U8).empty
-    unwind defer out.deinit ()
-    when src.len > 0.
-        out.appendSlice src
-    out
+    (/mem/ArrayList R U8).fromSlice src
 
 private valTypeSlicesMatch = fun a: ptr $Ra slice /ext/ValType, b: ptr $Rb slice /ext/ValType -> Bool
     with [/mem/Read Ra, /mem/Read Rb].

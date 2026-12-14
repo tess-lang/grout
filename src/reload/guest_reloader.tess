@@ -14,11 +14,7 @@ private dupBytes = fun
     R: Region
     src: ptr $Rs slice U8
 -> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    out = local (/mem/ArrayList R U8).empty
-    unwind defer out.deinit ()
-    when src.len > 0.
-        out.appendSlice src
-    out
+    (/mem/ArrayList R U8).fromSlice src
 
 private statMtimeOrZero = fun R: Region, path: ptr $Rs slice U8 -> I128
     with [/mem/Read Rs, /fs/FsRead R].
@@ -270,7 +266,7 @@ private isCapabilityAllowedByPolicy = fun
     cap_name: ptr $Rc slice U8
     policy: ecs/PermissionPolicy
 -> Bool with [/mem/Read Rc].
-    when /str/eql cap_name "tess.hook" or /str/eql cap_name "kit.mod".
+    when /str/eql cap_name "tess.hook" or /str/eql cap_name "kit.mod" or /str/eql cap_name "kit.time".
         return true
     when /str/eql cap_name "fs.read" or /str/eql cap_name "tess.fs.read".
         return policy.allow_fs_read
@@ -278,7 +274,7 @@ private isCapabilityAllowedByPolicy = fun
         return policy.allow_fs_write
     when /str/eql cap_name "net" or /str/startsWith cap_name "net.".
         return policy.allow_net
-    when /str/eql cap_name "kit.ecs" or /str/startsWith cap_name "ecs.".
+    when /str/eql cap_name "kit.ecs" or /str/eql cap_name "kit.ecs.slab" or /str/eql cap_name "kit.events" or /str/startsWith cap_name "ecs.".
         return policy.allow_ecs_write
     when /str/eql cap_name "kit.gfx" or /str/startsWith cap_name "gpu." or /str/startsWith cap_name "gfx.".
         return policy.allow_gpu

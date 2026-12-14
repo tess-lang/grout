@@ -1,0 +1,29 @@
+;;; Opt-in Layer 2 native Wasmtime and `/tess/embed` host module (`/kit/host`).
+;;;
+;;; Intentionally excluded from freestanding `/kit` (`src/lib.tess`) so `--target=wasm32`
+;;; mods and browser hosts incur zero Wasmtime/compiler dependency overhead.
+
+;;; Version tag of the `/kit/host` module contract.
+public module_version : U32 = 1
+
+public EmbedCompiler = ~/host/embed_compiler/EmbedCompiler
+
+public default_ecs_initial_pages = ~/host/wasmtime_host/default_ecs_initial_pages
+public default_ecs_max_pages = ~/host/wasmtime_host/default_ecs_max_pages
+public ExtraEnvConfigFn = ~/host/wasmtime_host/ExtraEnvConfigFn
+public isCapPermitted = ~/host/wasmtime_host/isCapPermitted
+public baseModPolicy = ~/host/wasmtime_host/baseModPolicy
+public inputModPolicy = ~/host/wasmtime_host/inputModPolicy
+public fullHostPolicy = ~/host/wasmtime_host/fullHostPolicy
+public summarizePolicy = ~/host/wasmtime_host/summarizePolicy
+public WasmHandlerBox = ~/host/wasmtime_host/WasmHandlerBox
+public GuestSlot = ~/host/wasmtime_host/GuestSlot
+public ModPolicyEntry = ~/host/wasmtime_host/ModPolicyEntry
+public WasmHostContext = ~/host/wasmtime_host/WasmHostContext
+public readCallerMem0 = ~/host/wasmtime_host/readCallerMem0
+public configureKitEnv = ~/host/wasmtime_host/configureKitEnv
+public runModWasmBackend = ~/host/wasmtime_host/runModWasmBackend
+public runGuestSwapBackend = ~/host/wasmtime_host/runGuestSwapBackend
+public NativeHostRunner = ~/host/wasmtime_host/NativeHostRunner
+public WasmHostState = ~/host/wasmtime_host/WasmHostState
+public WasmHost = ~/host/wasmtime_host/WasmHost

@@ -67,6 +67,19 @@ public isMouseDown = fun btn: wt/MouseButton -> Bool with [KitInput].
 public scrollY = fun () -> F32 with [KitInput].
     KitInput.scrollY ()
 
+;;; Discharge `KitInput` directly against a freestanding `InputState`.
+public runWithInputState = fun
+    input: ptr $Ri wt/InputState
+    body: fun () -> $Out with [KitInput, ...$Rest]
+-> Out with [/mem/Read Ri, ...Rest].
+    do body () where
+        KitInput.isKeyDown key => input.isKeyDown key
+        KitInput.isKeyPressed key => input.isKeyPressed key
+        KitInput.mouseX () => input.mouse_x
+        KitInput.mouseY () => input.mouse_y
+        KitInput.isMouseDown btn => input.isMouseDown btn
+        KitInput.scrollY () => input.scroll_y
+
 ;;; Discharge both `KitWindow` and `KitInput` against a freestanding `WindowState`.
 public runWithWindowState = fun
     state: ptr $Rw wt/WindowState

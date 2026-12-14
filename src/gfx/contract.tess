@@ -398,16 +398,9 @@ public KitGfx = effect [/attr/abi "kit.gfx"].
     ;;; Close the active compute pass.
     endComputePass : fun () -> ()
 
-private rawBytesOf = fun p: ptr $R $T -> ptr R slice U8 with [/unsafe/Transmute].
-    sz = /refl/sizeOf T
-    buf: ptr R buffer U8 = /refl/bitCast p
-    buf[0 ..< sz]
-
 private spirvWordsAsBytes = fun words: ptr $R slice U32 -> ptr R slice U8.
     when words.len == 0. return /mem/emptySlice R U8
-    /unsafe/eraseAction do
-        b: ptr R buffer U8 = /refl/bitCast words.ptr
-        b[0 ..< words.len * 4]
+    /unsafe/eraseAction (/mem/sliceAsBytes words)
 
 ;;; Register an inline `shader.` or `/gpu/ShaderBlob` through `KitGfx` (zero-copy over SPIR-V words).
 public registerShaderBlob = fun blob: /gpu/ShaderBlob -> ShaderHandle with [KitGfx].
@@ -425,12 +418,12 @@ public registerEmbeddedShader = fun entry: /ext/EmbeddedShaderEntry $Rw -> Shade
 ;;; Upload a typed value `value` into GPU buffer `handle` at byte `offset`.
 public writeUniform = fun handle: BufferHandle, offset: U32, value: $T -> () with [KitGfx].
     loc = local value
-    KitGfx.writeBuffer handle offset (/unsafe/eraseAction (rawBytesOf @loc))
+    KitGfx.writeBuffer handle offset (/unsafe/eraseAction (/mem/asBytes @loc))
 
 ;;; Upload a typed push-constant value `value` at byte `offset`.
 public pushConstants = fun offset: U32, value: $T -> () with [KitGfx].
     loc = local value
-    KitGfx.setPushConstants offset (/unsafe/eraseAction (rawBytesOf @loc))
+    KitGfx.setPushConstants offset (/unsafe/eraseAction (/mem/asBytes @loc))
 
 ;;; Execute `body` inside a scoped render pass, always closing the pass via `defer`.
 public withRenderPass = fun
@@ -663,7 +656,7 @@ public runWithGfxRecorder = fun
         KitGfx.registerShader name target spv_hash spv_bytes manifest_json => do
             ;; Reject malformed SPIR-V payloads (must be 4-byte aligned with SPIR-V magic 0x07230203).
             when spv_bytes.len < 20 or spv_bytes.len % 4 != 0. return ShaderHandle.invalid
-            magic: U32 = U32 spv_bytes[0] bor (U32 spv_bytes[1] bshl 8) bor (U32 spv_bytes[2] bshl 16) bor (U32 spv_bytes[3] bshl 24)
+            magic = /bits/readLeU32 spv_bytes 0
             when magic != 0x07230203. return ShaderHandle.invalid
             h = ShaderHandle rec.next_shader_id
             rec.next_shader_id <- rec.next_shader_id + 1
@@ -680,7 +673,7 @@ public runWithGfxRecorder = fun
             h
         KitGfx.replaceShader handle spv_hash spv_bytes manifest_json => do
             when spv_bytes.len < 20 or spv_bytes.len % 4 != 0. return false
-            magic: U32 = U32 spv_bytes[0] bor (U32 spv_bytes[1] bshl 8) bor (U32 spv_bytes[2] bshl 16) bor (U32 spv_bytes[3] bshl 24)
+            magic = /bits/readLeU32 spv_bytes 0
             when magic != 0x07230203. return false
             match rec.findShaderPtr handle.
                 val sp => do

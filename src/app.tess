@@ -22,3 +22,11 @@ public AppSchedules = ~/app/app/AppSchedules
 public AppState = ~/app/app/AppState
 public App = ~/app/app/App
 public HostApp = ~/app/app/HostApp
+
+public FrameTime = ~/app/time/FrameTime
+public KitTime = ~/app/time/KitTime
+public deltaSeconds = ~/app/time/deltaSeconds
+public elapsedSeconds = ~/app/time/elapsedSeconds
+public frameNumber = ~/app/time/frameNumber
+public nowNs = ~/app/time/nowNs
+public runWithFrameTime = ~/app/time/runWithFrameTime

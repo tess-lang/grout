@@ -51,3 +51,13 @@ public NativeReloaderConfig = ~/reload/native_reloader/NativeReloaderConfig
 public NativeModuleStats = ~/reload/native_reloader/NativeModuleStats
 public NativeModuleDesc = ~/reload/native_reloader/NativeModuleDesc
 public NativeReloader = ~/reload/native_reloader/NativeReloader
+
+public AssetWatchInput = ~/reload/asset_reloader/AssetWatchInput
+public AssetSourcePair = ~/reload/asset_reloader/AssetSourcePair
+public CompiledAssetPack = ~/reload/asset_reloader/CompiledAssetPack
+public AssetCompiler = ~/reload/asset_reloader/AssetCompiler
+public AssetReloadOutcome = ~/reload/asset_reloader/AssetReloadOutcome
+public AssetReloadEvent = ~/reload/asset_reloader/AssetReloadEvent
+public AssetReloaderConfig = ~/reload/asset_reloader/AssetReloaderConfig
+public AssetWatchStats = ~/reload/asset_reloader/AssetWatchStats
+public AssetReloader = ~/reload/asset_reloader/AssetReloader

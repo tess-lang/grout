@@ -1,0 +1,330 @@
+;;; Dual-target compiler-lowered `KitEvents` boundary effect (`effect [/attr/abi "kit.events"]`)
+;;; for synchronous hierarchical ECS event handlers across both `--target=native` and `--target=wasm32`.
+;;;
+;;; Handlers take `(entity, comp: ptr 'Shared CompT, ev: ptr 'Shared EvT)` and directly invoke
+;;; `[KitEcs, KitEvents]` with zero manual wrapper boilerplate.
+
+EntityId = ~/ecs/types/EntityId
+WorldId = ~/ecs/types/WorldId
+ComponentId = ~/ecs/types/ComponentId
+EventId = ~/ecs/types/EventId
+RelationId = ~/ecs/types/RelationId
+Component = ~/ecs/types/Component
+Event = ~/ecs/types/Event
+EventResult = ~/ecs/types/EventResult
+Priority = ~/ecs/types/Priority
+Propagation = ~/ecs/types/Propagation
+PropagationKind = ~/ecs/types/PropagationKind
+KitEcs = ~/ecs/sdk/KitEcs
+World = ~/ecs/world/World
+
+;;; Fixed-width 48-byte portable propagation wire descriptor passed across `kit.events`.
+public WirePropagation = struct {
+    ;;; Encoded `PropagationKind` discriminant (`0`..`3`).
+    .kind: U32 = 0
+    ;;; Non-zero when the target entity itself is included in propagation.
+    .include_self: U32 = 1
+    ;;; Maximum relation traversal depth.
+    .max_depth: U32 = 64
+    ;;; Number of valid relation IDs in `rels`.
+    .n_rels: U32 = 0
+    ;;; Fixed array of up to 8 relation IDs traversed during propagation.
+    .rels: array 8 U32 = [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+;;; Encode an `EventResult` into its stable wire `U32` representation.
+public eventResultToU32 = fun r: EventResult -> U32.
+    match r.
+        .continue => 0
+        .stop => 1
+        .veto => 2
+
+;;; Decode a wire `U32` back into an `EventResult`.
+public eventResultFromU32 = fun v: U32 -> EventResult.
+    if v == 1. .stop
+    else if v == 2. .veto
+    else .continue
+
+;;; Encode a `PropagationKind` into its stable wire `U32` representation.
+public propKindToU32 = fun k: PropagationKind -> U32.
+    match k.
+        .self_only => 0
+        .cascade_down => 1
+        .bubble_up => 2
+        .both => 3
+
+;;; Decode a wire `U32` back into a `PropagationKind`.
+public propKindFromU32 = fun v: U32 -> PropagationKind.
+    if v == 1. .cascade_down
+    else if v == 2. .bubble_up
+    else if v == 3. .both
+    else .self_only
+
+;;; Pack a `Propagation` descriptor into its fixed-width `WirePropagation` representation.
+public packPropagation = fun prop: Propagation -> WirePropagation.
+    p = local prop
+    out = local WirePropagation{
+        .kind = propKindToU32 p.kind
+        .include_self = if p.include_self. 1 else 0
+        .max_depth = p.max_depth
+        .n_rels = /instr/castWrap U32 p.rels.count
+    }
+    i = local USize 0
+    while i < /instr/castWrap USize p.rels.count, i < 8.
+        out.rels[i] <- (p.rels.buffer[i]).raw ()
+        i <- i + 1
+    out
+
+;;; Unpack a `WirePropagation` back into a `Propagation` descriptor.
+public unpackPropagation = fun wp: WirePropagation -> Propagation with [/ctrl/Err].
+    out = local Propagation{
+        .kind = propKindFromU32 wp.kind
+        .include_self = wp.include_self != 0
+        .max_depth = wp.max_depth
+        .rels = (/mem/BoundedArray RelationId 8).empty
+    }
+    i = local USize 0
+    n = /instr/castWrap USize wp.n_rels
+    while i < n, i < 8.
+        out.rels.append (RelationId wp.rels[i]) catch ()
+        i <- i + 1
+    out
+
+;;; Compiler-lowered boundary effect (`"kit.events"`) for synchronous hierarchical ECS events.
+public KitEvents = effect [/attr/abi "kit.events"].
+    ;;; Bind handler table `slot` on `(comp_id, ev_id, prio)` with component size `comp_size` and event size `ev_size`.
+    onEvent : fun comp_id: ComponentId, ev_id: EventId, prio: Priority, slot: U32, comp_size: U32, ev_size: U32 -> ()
+    ;;; Synchronously fire event `ev_id` on `target`, mutating `payload` bytes in place.
+    fireRaw : fun ev_id: EventId, target: EntityId, payload: ptr $Rp slice U8, prop: ptr $Rq slice U8 -> U32
+        with [/mem/ReadWrite Rp, /mem/Read Rq]
+
+;;; Typed callback signature for dual-target non-tag component event handlers.
+public SdkHandlerFn = fun CompT: Type, EvT: Type -> Type.
+    ptr 'Constant (fun (
+        entity: EntityId
+        comp_ptr: ptr 'Shared CompT
+        ev_ptr: ptr 'Shared EvT
+    ) -> EventResult with [
+        KitEcs
+        KitEvents
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ])
+
+;;; Typed callback signature for dual-target zero-sized tag component event handlers.
+public SdkTagHandlerFn = fun EvT: Type -> Type.
+    ptr 'Constant (fun (
+        entity: EntityId
+        ev_ptr: ptr 'Shared EvT
+    ) -> EventResult with [
+        KitEcs
+        KitEvents
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ])
+
+;;; Type-erased handler thunk stored in the per-module dispatch table.
+public SdkErasedHandlerFn = ptr 'Constant (fun (
+    entity: EntityId
+    comp_raw: opt ptr 'Shared Opaque
+    ev_raw: ptr 'Shared Opaque
+    user_data: U64
+) -> EventResult with [
+    KitEcs
+    KitEvents
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+])
+
+private HandlerSlot = struct {
+    .active: Bool = false
+    .thunk: opt SdkErasedHandlerFn = null
+    .user_data: U64 = 0
+}
+
+private max_handler_slots : USize = 128
+private g_handlers = shared (array 128 HandlerSlot) undefined
+private g_handler_count = shared U32 0
+
+;;; Clear all local event dispatch slots (used on Wasm reload or fresh native test setup).
+public resetSdkHandlers = fun () -> () with [/mem/ReadWrite 'Shared].
+    g_handler_count <- 0
+
+private allocSlot = fun thunk: SdkErasedHandlerFn, user_data: U64 -> U32
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        idx = /instr/castWrap USize g_handler_count
+        /ctrl/assert 'OutOfMemory (idx < max_handler_slots). "KitEvents handler table exceeded 128 slots"
+        g_handlers[idx] <- HandlerSlot{ .active = true, .thunk = thunk, .user_data = user_data }
+        g_handler_count <- g_handler_count + 1
+        /instr/castWrap U32 idx
+
+private typedThunk = fun CompT: Type, EvT: Type -> SdkErasedHandlerFn.
+    fun entity, comp_raw, ev_raw, user_data.
+        fn_ptr: SdkHandlerFn CompT EvT = /unsafe/eraseAction. /refl/bitCast (/instr/castWrap USize user_data)
+        cp: ptr 'Shared CompT = /unsafe/eraseAction. /refl/bitCast (comp_raw orelse unreachable)
+        ep: ptr 'Shared EvT = /unsafe/eraseAction. /refl/bitCast ev_raw
+        fn_ptr entity cp ep
+
+private tagThunk = fun EvT: Type -> SdkErasedHandlerFn.
+    fun entity, _comp_raw, ev_raw, user_data.
+        fn_ptr: SdkTagHandlerFn EvT = /unsafe/eraseAction. /refl/bitCast (/instr/castWrap USize user_data)
+        ep: ptr 'Shared EvT = /unsafe/eraseAction. /refl/bitCast ev_raw
+        fn_ptr entity ep
+
+;;; Register a typed non-tag component event handler through `KitEvents`.
+public sdkOnEvent = fun
+    comp: Component $CompT
+    ev: Event $EvT
+    prio: Priority
+    handler: SdkHandlerFn CompT EvT
+-> () with [KitEvents, /mem/ReadWrite 'Shared, /ctrl/Err].
+    ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize handler)
+    slot = allocSlot (typedThunk CompT EvT) ud
+    comp_sz = /instr/castWrap U32 (/refl/sizeOf CompT)
+    ev_sz = /instr/castWrap U32 (/refl/sizeOf EvT)
+    KitEvents.onEvent comp.id ev.id prio slot comp_sz ev_sz
+
+;;; Register a typed zero-sized tag component event handler through `KitEvents`.
+public sdkOnTagEvent = fun
+    comp: Component $CompT
+    ev: Event $EvT
+    prio: Priority
+    handler: SdkTagHandlerFn EvT
+-> () with [KitEvents, /mem/ReadWrite 'Shared, /ctrl/Err].
+    ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize handler)
+    slot = allocSlot (tagThunk EvT) ud
+    ev_sz = /instr/castWrap U32 (/refl/sizeOf EvT)
+    KitEvents.onEvent comp.id ev.id prio slot 0 ev_sz
+
+;;; Synchronously fire a typed event `ev` on `target` with in-place payload mutation.
+public sdkFire = fun
+    ev: Event $E
+    target: EntityId
+    payload: ptr $RP E
+    prop: Propagation
+-> EventResult with [KitEvents, /mem/ReadWrite RP].
+    wp = local packPropagation prop
+    prop_sl = /unsafe/eraseAction (/mem/asBytes @wp)
+    pay_sl = /unsafe/eraseAction (/mem/asBytes payload)
+    eventResultFromU32 (KitEvents.fireRaw ev.id target pay_sl prop_sl)
+
+;;; Direct pointer dispatch helper used by zero-copy native `where` runners.
+public dispatchEventRaw = fun
+    slot: U32
+    entity_raw: U64
+    comp_raw: opt ptr 'Shared Opaque
+    ev_raw: ptr 'Shared Opaque
+-> U32 with [
+    KitEcs
+    KitEvents
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when slot >= g_handler_count. return 0
+    idx = /instr/castWrap USize slot
+    when idx >= max_handler_slots. return 0
+    entry = g_handlers[idx]
+    unless entry.active. return 0
+    thunk = entry.thunk orelse return 0
+    res = thunk (EntityId entity_raw) comp_raw ev_raw entry.user_data
+    eventResultToU32 res
+
+;;; Standard single-line export trampoline (`public kit_dispatch_event = /kit/ecs/dispatchEvent`)
+;;; invoked by Wasm hosts when firing a guest-registered ECS component event handler.
+public dispatchEvent = fun
+    slot: U32
+    entity_raw: U64
+    comp_addr: U32
+    ev_addr: U32
+-> U32 with [
+    KitEcs
+    KitEvents
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    comp_raw : opt ptr 'Shared Opaque = if comp_addr == 0.
+        null
+    else
+        /unsafe/eraseAction. /refl/bitCast (ptr 'Shared Opaque) (/instr/castWrap USize comp_addr)
+    ev_raw : ptr 'Shared Opaque = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared Opaque) (/instr/castWrap USize ev_addr)
+    dispatchEventRaw slot entity_raw comp_raw ev_raw
+
+private nativeEventTrampoline = fun RM: Region, RSlab: Region -> (World RM RSlab).ErasedHandlerFn.
+    fun ctx, entity, comp_raw, event_raw, user_data.
+        slot = /instr/castWrap U32 user_data
+        comp_sh : opt ptr 'Shared Opaque = /unsafe/eraseAction. /refl/bitCast (opt ptr 'Shared Opaque) comp_raw
+        ev_sh : ptr 'Shared Opaque = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared Opaque) event_raw
+        res_u32 = do
+            dispatchEventRaw slot (entity.raw ()) comp_sh ev_sh
+        where
+            KitEcs.activeWorld () => WorldId.sim_first
+            KitEcs.registerComponent _n _lh _sz _al => /ctrl/fail 'InvalidState "cannot registerComponent inside event handler"
+            KitEcs.registerResource _n _lh _sz _al => /ctrl/fail 'InvalidState "cannot registerResource inside event handler"
+            KitEcs.registerEvent _n _lh _sz _al => /ctrl/fail 'InvalidState "cannot registerEvent inside event handler"
+            KitEcs.registerRelation _n _k => /ctrl/fail 'InvalidState "cannot registerRelation inside event handler"
+            KitEcs.spawn () => ctx.spawn ()
+            KitEcs.despawn e => ctx.despawn e
+            KitEcs.addRaw e cid data => ctx.addRaw e cid data
+            KitEcs.removeRaw e cid => ctx.removeRaw e cid
+            KitEcs.readRaw e cid out_buf => do
+                off = ctx.getCompOffset e cid
+                when off == 0 or out_buf.len == 0. return 0
+                src = ctx.slab.rawSlice off (/instr/castWrap U32 out_buf.len)
+                /mem/move out_buf src
+                /instr/castWrap U32 out_buf.len
+            KitEcs.writeRaw e cid data => do
+                off = ctx.getCompOffset e cid
+                when off == 0 or data.len == 0. return false
+                dst = ctx.slab.rawSlice off (/instr/castWrap U32 data.len)
+                /mem/move dst data
+                true
+            KitEcs.hasComp e cid => ctx.hasCompId e cid
+            KitEcs.getCompOffset e cid => ctx.getCompOffset e cid
+            KitEcs.insertResourceRaw _rid _data => /ctrl/fail 'InvalidState "cannot insertResource inside event handler"
+            KitEcs.readResourceRaw _rid _out => 0
+            KitEcs.removeResourceRaw _rid => false
+            KitEcs.hasResource _rid => false
+            KitEcs.getResourceOffset _rid => 0
+            KitEcs.link src rel dst => ctx.link src rel dst
+            KitEcs.unlink src rel dst => ctx.unlink src rel dst
+            KitEcs.unlinkAll src rel => ctx.unlinkAll src rel
+            KitEcs.targetOf src rel => ctx.targetOf src rel
+            KitEcs.hasEdge src rel dst => ctx.hasEdge src rel dst
+            KitEcs.flush () => ()
+            KitEcs.isAlive e => ctx.isAlive e
+            KitEcs.entityCount () => 0
+            KitEcs.queryBegin _spec => 0
+            KitEcs.queryNext _qh => null
+            KitEcs.queryEnd _qh => ()
+            KitEvents.onEvent _c _e _p _s _cs _es => /ctrl/fail 'InvalidState "cannot register handler inside event callback"
+            KitEvents.fireRaw ev_id target payload prop_bytes => do
+                wp = local WirePropagation{}
+                /unsafe/eraseAction. /mem/copyFromBytes @wp prop_bytes
+                prop = unpackPropagation wp
+                eventResultToU32 (ctx.fireRaw ev_id target payload prop)
+        eventResultFromU32 res_u32
+
+;;; Discharge `KitEvents` natively against `world` with handler ownership tagged by `owner_id`.
+public runEventsWithWorld = fun
+    world: ptr $Rw (World $RM $RSlab)
+    owner_id: U32
+    body: fun () -> $Out with [KitEvents, ...$Rest]
+-> Out with [
+    /mem/Read Rw
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /host/Interop
+    /ctrl/Err
+    ...Rest
+].
+    tramp = nativeEventTrampoline RM RSlab
+    do body () where
+        KitEvents.onEvent comp_id ev_id prio slot _comp_sz _ev_sz => do
+            world.onEventRawOwned comp_id ev_id prio tramp (U64 slot) owner_id
+        KitEvents.fireRaw ev_id target payload prop_bytes => do
+            wp = local WirePropagation{}
+            /unsafe/eraseAction. /mem/copyFromBytes @wp prop_bytes
+            prop = unpackPropagation wp
+            eventResultToU32 (world.fireRaw ev_id target payload prop)

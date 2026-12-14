@@ -1,0 +1,409 @@
+;;; Live declarative asset pack hot reloader (`AssetReloader RM`) built on `/fs/FsRead`,
+;;; `/time/Clock`, and `/kit/asset/AssetServer`.
+;;;
+;;; Freestanding Layer 2 module compiling identically for `native` and `wasm32` (testable
+;;; deterministically with `/fs/MemoryFs` and `/time/StepClock`). Desktop hosts discharge
+;;; `AssetCompiler 'C` in-process via `/kit/host/EmbedCompiler`.
+
+asset = ~/asset
+
+private statMtimeOrZero = fun R: Region, path: ptr $Rs slice U8 -> I128
+    with [/mem/Read Rs, /fs/FsRead R].
+        when path.len == 0. return 0
+        do
+            /fs/mtimeNs R path
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> I128. 0
+
+;;; One watched declarative asset source entry mapping a virtual `res://` path to a filesystem path.
+public AssetWatchInput = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        ;;; Virtual path inside the compiled `.tesspack` bundle (e.g. `"config.asset.tess"`).
+        .virtual_path: ByteBuf = ByteBuf.empty
+        ;;; Source file path watched via `/fs/FsRead RM`.
+        .source_path: ByteBuf = ByteBuf.empty
+        ;;; Last observed modification timestamp in nanoseconds.
+        .last_mtime_ns: I128 = 0
+    } with
+        ;;; Release owned string buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.virtual_path.deinit ()
+            self.source_path.deinit ()
+
+;;; Borrowed virtual-to-source path pair passed to `AssetReloader.watchPack`.
+public AssetSourcePair = fun Rv: Region, Rs: Region -> Type.
+    struct {
+        ;;; Virtual path inside the `.tesspack` bundle.
+        .virtual_path: ptr Rv slice U8
+        ;;; Source file path on disk or in `MemoryFs`.
+        .source_path: ptr Rs slice U8
+    }
+
+;;; Compilation artifact returned by `AssetCompiler.compilePack`.
+public CompiledAssetPack = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        ;;; `true` when `.tesspack` compilation succeeded.
+        .ok: Bool = false
+        ;;; Compiled binary `.tesspack` payload bytes.
+        .pack_bytes: ByteBuf = ByteBuf.empty
+        ;;; Human-readable compiler diagnostics.
+        .diagnostics: ByteBuf = ByteBuf.empty
+    } with
+        ;;; Release owned byte buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.pack_bytes.deinit ()
+            self.diagnostics.deinit ()
+
+;;; Algebraic effect abstracting in-process (`/tess/embed`), CLI, or mock `.tesspack` compilation.
+public AssetCompiler = effect RM: Region.
+    ;;; Compile `inputs` into a fresh `.tesspack` binary bundle.
+    compilePack : fun inputs: ptr RM slice (AssetWatchInput RM) -> CompiledAssetPack RM
+        with [/mem/ReadWrite RM, /mem/Alloc RM, /fs/FsRead RM, /ctrl/Err]
+
+;;; High-level outcome of attempting to poll or reload one watched `.tesspack` mount.
+public AssetReloadOutcome = enum [/attr/backing U8] {
+    ;;; No watched asset source file changed.
+    .unchanged = 0
+    ;;; File change observed, waiting for `debounce_window` to settle.
+    .debouncing = 1
+    ;;; Pack recompiled and atomically swapped in `AssetServer`.
+    .reloaded = 2
+    ;;; Compilation failed; prior mounted pack remains active.
+    .compile_failed = 3
+    ;;; `AssetServer.reloadPackBytes` rejected the compiled bundle; prior pack remains active.
+    .reload_failed = 4
+}
+
+;;; Structured event record emitted for each asset reload attempt by `AssetReloader`.
+public AssetReloadEvent = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        ;;; Mounted pack identifier affected by this event.
+        .mount_id: asset/MountId = asset/MountId.invalid
+        ;;; Reload outcome classification.
+        .outcome: AssetReloadOutcome = .unchanged
+        ;;; Active mount generation counter after the attempt.
+        .generation: U32 = 1
+        ;;; Human-readable diagnostic or summary message.
+        .detail: ByteBuf = ByteBuf.empty
+    } with
+        ;;; Release owned diagnostic buffer.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.detail.deinit ()
+
+;;; Configuration parameters for `AssetReloader RM`.
+public AssetReloaderConfig = struct {
+    ;;; Minimum monotonic interval between filesystem mtime polls.
+    .poll_interval: /time/Duration = /time/Duration.fromMs 400
+    ;;; Quiet period after an observed mtime change before recompiling (`Duration.zero` = immediate).
+    .debounce_window: /time/Duration = /time/Duration.zero
+}
+
+;;; Read-only reload statistics for one watched `.tesspack` mount.
+public AssetWatchStats = struct {
+    ;;; Active mount generation counter.
+    .generation: U32 = 1
+    ;;; Total successful pack reloads completed.
+    .rebuild_count: U32 = 0
+    ;;; Total failed reload attempts.
+    .fail_count: U32 = 0
+}
+
+private AssetWatchEntry = fun RM: Region -> Type.
+    InputList = /mem/ArrayList RM (AssetWatchInput RM)
+    ByteBuf = /mem/ArrayList RM U8
+    newtype struct {
+        .mount_id: asset/MountId = asset/MountId.invalid
+        .inputs: InputList = InputList.empty
+        .pending_rebuild: Bool = false
+        .last_change_ns: I128 = 0
+        .generation: U32 = 1
+        .rebuild_count: U32 = 0
+        .fail_count: U32 = 0
+        .last_error: ByteBuf = ByteBuf.empty
+        .active: Bool = true
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            i = local USize 0
+            while i < self.inputs.len ().
+                (self.inputs.getPtr i catch unreachable).deinit ()
+                i <- i + 1
+            self.inputs.deinit ()
+            self.last_error.deinit ()
+
+;;; Live mtime-polled hot reloader for declarative `.asset.tess` / `.tesspack` bundles.
+public AssetReloader = fun RM: Region -> Type.
+    WatchList = /mem/ArrayList RM (AssetWatchEntry RM)
+    ByteBuf = /mem/ArrayList RM U8
+
+    newtype struct {
+        ;;; Poller cadence and debounce settings.
+        .config: AssetReloaderConfig = AssetReloaderConfig{}
+        ;;; Registered watched pack entries.
+        .entries: WatchList = WatchList.empty
+        ;;; Monotonic timestamp of the most recent poll sweep.
+        .last_poll: /time/Instant = /time/Instant.fromNs 0
+        ;;; Whether `last_poll` has been initialized against `/time/Clock`.
+        .poll_initialized: Bool = false
+    } with
+        ;;; Initialize an `AssetReloader` with `config`, recording the initial clock reading.
+        init = fun config: AssetReloaderConfig -> Self with [/time/Clock].
+            Self{
+                .config = config
+                .entries = WatchList.empty
+                .last_poll = /time/now ()
+                .poll_initialized = true
+            }
+
+        ;;; Release all watch entries and owned path buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            i = local USize 0
+            while i < self.entries.len ().
+                (self.entries.getPtr i catch unreachable).deinit ()
+                i <- i + 1
+            self.entries.deinit ()
+
+        private findSlot = fun self: ptr $Rs Self, mount_id: asset/MountId -> opt USize
+            with [/mem/Read Rs, /mem/Read RM].
+                i = local USize 0
+                while i < self.entries.len ().
+                    ep = self.entries.getPtr i catch unreachable
+                    when ep.active, ep.mount_id == mount_id. return i
+                    i <- i + 1
+                null
+
+        ;;; Register `sources` to watch and recompile into mounted pack `mount_id` on change.
+        watchPack = fun
+            self: ptr $Rs Self
+            mount_id: asset/MountId
+            sources: ptr $Rsl slice (AssetSourcePair $Rv $Rp)
+        -> () with [
+            /mem/Read Rsl
+            /mem/Read Rv
+            /mem/Read Rp
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            /ctrl/Err
+        ].
+            ins = local (/mem/ArrayList RM (AssetWatchInput RM)).empty
+            unwind defer do
+                di = local USize 0
+                while di < ins.len ().
+                    (ins.getPtr di catch unreachable).deinit ()
+                    di <- di + 1
+                ins.deinit ()
+
+            i = local USize 0
+            while i < sources.len.
+                sp = sources[i]
+                vp = local ByteBuf.fromSlice sp.virtual_path
+                unwind defer vp.deinit ()
+                src_p = local ByteBuf.fromSlice sp.source_path
+                unwind defer src_p.deinit ()
+                mt = statMtimeOrZero RM sp.source_path
+                ins.append (AssetWatchInput RM){
+                    .virtual_path = vp
+                    .source_path = src_p
+                    .last_mtime_ns = mt
+                }
+                i <- i + 1
+
+            when self.findSlot mount_id is val idx.
+                ep = self.entries.getPtr idx catch unreachable
+                j = local USize 0
+                while j < ep.inputs.len ().
+                    (ep.inputs.getPtr j catch unreachable).deinit ()
+                    j <- j + 1
+                ep.inputs.deinit ()
+                ep.inputs <- ins
+                ep.pending_rebuild <- false
+                return
+
+            self.entries.append (AssetWatchEntry RM){
+                .mount_id = mount_id
+                .inputs = ins
+                .generation = 1
+                .active = true
+            }
+
+        ;;; Stop watching pack `mount_id`, returning `true` if it was actively watched.
+        unwatchPack = fun self: ptr $Rs Self, mount_id: asset/MountId -> Bool
+            with [/mem/ReadWrite Rs, /mem/ReadWrite RM].
+                idx = self.findSlot mount_id orelse return false
+                (self.entries.getPtr idx catch unreachable).active <- false
+                true
+
+        ;;; Return reload statistics for watched pack `mount_id`, or `null` if not watched.
+        watchStats = fun self: ptr $Rs Self, mount_id: asset/MountId -> opt AssetWatchStats
+            with [/mem/Read Rs, /mem/Read RM].
+                idx = self.findSlot mount_id orelse return null
+                ep = self.entries.getPtr idx catch unreachable
+                AssetWatchStats{
+                    .generation = ep.generation
+                    .rebuild_count = ep.rebuild_count
+                    .fail_count = ep.fail_count
+                }
+
+        private executeReloadForSlot = fun
+            self: ptr $Rs Self
+            assets: ptr $Ra (asset/AssetServer RM)
+            slot: USize
+        -> AssetReloadEvent RM with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite Ra
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            AssetCompiler RM
+            /ctrl/Err
+        ].
+            ep = self.entries.getPtr slot catch unreachable
+            ev = local (AssetReloadEvent RM){
+                .mount_id = ep.mount_id
+                .outcome = .unchanged
+                .generation = ep.generation
+            }
+            unwind defer ev.deinit ()
+
+            art = local (AssetCompiler RM).compilePack (ep.inputs.slice ())
+            defer art.deinit ()
+
+            unless art.ok.
+                ep.fail_count <- ep.fail_count + 1
+                ep.last_error.clear ()
+                if art.diagnostics.len () > 0.
+                    ep.last_error.appendSlice (art.diagnostics.slice ())
+                else
+                    ep.last_error.appendSlice "asset pack compilation failed"
+                ev.outcome <- .compile_failed
+                ev.detail.appendSlice (ep.last_error.slice ())
+                return ev
+
+            rel_err = local ByteBuf.empty
+            defer rel_err.deinit ()
+            new_gen_opt : opt U32 = do
+                assets.reloadPackBytes ep.mount_id (art.pack_bytes.slice ())
+            where
+                /ctrl/Err => fun e: /ctrl/Error -> opt U32.
+                    rel_err.appendSlice e.msg catch ()
+                    null
+
+            match new_gen_opt.
+                val new_gen => do
+                    ep.generation <- new_gen
+                    ep.rebuild_count <- ep.rebuild_count + 1
+                    ep.last_error.clear ()
+                    ev.generation <- new_gen
+                    ev.outcome <- .reloaded
+                null => do
+                    ep.fail_count <- ep.fail_count + 1
+                    ep.last_error.clear ()
+                    if rel_err.len () > 0.
+                        ep.last_error.appendSlice (rel_err.slice ())
+                    else
+                        ep.last_error.appendSlice "AssetServer rejected reloaded pack"
+                    ev.outcome <- .reload_failed
+                    ev.detail.appendSlice (ep.last_error.slice ())
+            ev
+
+        ;;; Trigger an immediate recompile and reload of watched pack `mount_id`.
+        reloadPackNow = fun
+            self: ptr $Rs Self
+            assets: ptr $Ra (asset/AssetServer RM)
+            mount_id: asset/MountId
+        -> AssetReloadEvent RM with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite Ra
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            AssetCompiler RM
+            /ctrl/Err
+        ].
+            slot = self.findSlot mount_id orelse /ctrl/fail 'NotFound "cannot reload unwatched asset mount"
+            self.executeReloadForSlot assets slot
+
+        ;;; Poll all watched packs via `/fs/FsRead` + `/time/Clock`, reloading settled changes into `assets`.
+        poll = fun
+            self: ptr $Rs Self
+            assets: ptr $Ra (asset/AssetServer RM)
+            events_out: ptr $Re (/mem/ArrayList RM (AssetReloadEvent RM))
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite Ra
+            /mem/ReadWrite Re
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            /time/Clock
+            AssetCompiler RM
+            /ctrl/Err
+        ].
+            now = /time/now ()
+            when self.poll_initialized.
+                elapsed = now.since self.last_poll
+                when elapsed.asNs () < self.config.poll_interval.asNs ().
+                    return 0
+            self.last_poll <- now
+            self.poll_initialized <- true
+
+            reloaded = local U32 0
+            n = self.entries.len ()
+            i = local USize 0
+            while i < n.
+                ep = self.entries.getPtr i catch unreachable
+                when ep.active.
+                    changed = local false
+                    j = local USize 0
+                    while j < ep.inputs.len ().
+                        inp = ep.inputs.getPtr j catch unreachable
+                        cur_mt = statMtimeOrZero RM (inp.source_path.slice ())
+                        when cur_mt != inp.last_mtime_ns.
+                            inp.last_mtime_ns <- cur_mt
+                            changed <- true
+                        j <- j + 1
+
+                    when changed.
+                        ep.pending_rebuild <- true
+                        ep.last_change_ns <- now.asNs ()
+
+                    when ep.pending_rebuild.
+                        quiet_ns = now.asNs () - ep.last_change_ns
+                        if quiet_ns < self.config.debounce_window.asNs ().
+                            events_out.append (AssetReloadEvent RM){
+                                .mount_id = ep.mount_id
+                                .outcome = .debouncing
+                                .generation = ep.generation
+                            }
+                        else
+                            ep.pending_rebuild <- false
+                            ev = self.executeReloadForSlot assets i
+                            when ev.outcome == .reloaded.
+                                reloaded <- reloaded + 1
+                            events_out.append ev
+                i <- i + 1
+            reloaded

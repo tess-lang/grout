@@ -1,0 +1,300 @@
+;;; Freestanding unit tests for the completed Layer 2 SDKs and `AssetReloader`:
+;;; - Zero-copy `KitEcsSlab` (`sdkGet`, `sdkQuery1`..`sdkQuery2Filtered`)
+;;; - Hierarchical synchronous `KitEvents` (`sdkOnEvent`, `sdkOnTagEvent`, `sdkFire`, `.veto`, nested fire)
+;;; - Portable `KitTime` (`FrameTime.advance`, `runWithFrameTime`)
+;;; - Deterministic `AssetReloader` (`MemoryFs` + `StepClock`, debounce, rollback on compile/reload errors)
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+ecs = ~/ecs
+app = ~/app
+asset = ~/asset
+reload = ~/reload
+
+private Pos = struct {
+    .x: F32 = 0.0
+    .y: F32 = 0.0
+}
+
+private Vel = struct {
+    .vx: F32 = 0.0
+    .vy: F32 = 0.0
+}
+
+private FrozenTag = struct {}
+
+private Armor = struct {
+    .defense: I32 = 0
+}
+
+private PhaseTag = struct {}
+
+private DamageEv = struct {
+    .amount: I32 = 0
+    .trace: I32 = 0
+}
+
+private ItemCfg = struct {
+    .id: U32 = 0
+    .power: U32 = 0
+}
+
+private test_heap = shared (array 524288 U8) undefined
+private mock_power = shared U32 25
+private mock_fail = shared false
+private mock_corrupt = shared false
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /host/Interop
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /host/Interop, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 524288]
+    fl.run body
+
+private armorReduce : ecs/SdkHandlerFn Armor DamageEv = fun _entity, armor, ev.
+    ev.trace <- ev.trace * 10 + 2
+    ev.amount <- if ev.amount > armor.defense. ev.amount - armor.defense else 0
+    .continue
+
+private phaseVeto : ecs/SdkTagHandlerFn DamageEv = fun _entity, ev.
+    ev.trace <- ev.trace * 10 + 1
+    ev.amount <- 0
+    .veto
+
+private buildSingleItemPack = fun
+    path: ptr $Rp slice U8
+    item: ItemCfg
+    out: ptr $Ro (/mem/ArrayList 'Shared U8)
+-> () with [/mem/Read Rp, /mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+    path_off : USize = 72
+    after_path = path_off + path.len + 1
+    data_off = /mem/alignForwardT after_path (USize 16)
+    item_sz = /refl/sizeOf ItemCfg
+    total_sz = /mem/alignForwardT (data_off + item_sz) (USize 16)
+
+    out.clear ()
+    i = local USize 0
+    while i < total_sz.
+        out.append 0
+        i <- i + 1
+
+    s = out.slice ()
+    s[0] <- 'T'
+    s[1] <- 'E'
+    s[2] <- 'S'
+    s[3] <- 'S'
+    s[4] <- 'P'
+    s[5] <- 'A'
+    s[6] <- 'C'
+    s[7] <- 'K'
+    /bits/writeLeU32 s 8 /asset/pack_version
+    /bits/writeLeU32 s 12 0
+    /bits/writeLeU32 s 16 1
+    /bits/writeLeU32 s 20 32
+    /bits/writeLeU32 s 24 (/instr/castWrap U32 total_sz)
+    /bits/writeLeU32 s 28 16
+
+    aid = /asset/AssetId.fromPath path
+    /bits/writeLeU64 s 32 (aid.raw ())
+    /bits/writeLeU64 s 40 (/refl/layoutHash ItemCfg)
+    /bits/writeLeU32 s 48 (/instr/castWrap U32 path_off)
+    /bits/writeLeU32 s 52 (/instr/castWrap U32 path.len)
+    /bits/writeLeU32 s 56 (/instr/castWrap U32 data_off)
+    /bits/writeLeU32 s 60 (/instr/castWrap U32 item_sz)
+    /bits/writeLeU32 s 64 (/instr/castWrap U32 item_sz)
+    /bits/writeLeU16 s 68 (/instr/castWrap U16 (USize (/refl/alignOf ItemCfg)))
+    s[70] <- 1
+    s[71] <- 0
+
+    /mem/move s[path_off ..< path_off + path.len] path
+    s[path_off + path.len] <- 0
+    item_loc = local item
+    /mem/move s[data_off ..< data_off + item_sz] (/unsafe/eraseAction (/mem/asBytes @item_loc))
+
+test sdk_slab_queries_events_and_time = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withHeap. fun ().
+        w = local (ecs/World 'Shared 'Shared).initWithCapacity ecs/WorldId.sim_first 4096
+        defer (w.deinit () catch ())
+
+        ft = local app/FrameTime{}
+        ft.advance 0.25 1_000_000
+        ft.advance 0.50 2_000_000
+
+        ecs/resetSdkHandlers ()
+        ecs/runWithWorldAndSlab @w. fun ().
+            ecs/runEventsWithWorld @w 1. fun ().
+                app/runWithFrameTime @ft. fun ().
+                    /testing/expect. app/deltaSeconds () > 0.49 and app/deltaSeconds () < 0.51
+                    /testing/expect. app/elapsedSeconds () > 0.74 and app/elapsedSeconds () < 0.76
+                    /testing/expectEqual (U64 2) (app/frameNumber ())
+                    /testing/expectEqual (I64 2_000_000) (app/nowNs ())
+
+                    c_pos = ecs/sdkRegisterComponent Pos "kit_test.Pos"
+                    c_vel = ecs/sdkRegisterComponent Vel "kit_test.Vel"
+                    c_frz = ecs/sdkRegisterComponent FrozenTag "kit_test.Frozen"
+                    c_arm = ecs/sdkRegisterComponent Armor "kit_test.Armor"
+                    c_phs = ecs/sdkRegisterComponent PhaseTag "kit_test.Phase"
+                    ev_dmg = ecs/sdkRegisterEvent DamageEv "kit_test.Damage"
+                    rel_eq = ecs/sdkRegisterRelation "EquippedBy" .multi
+
+                    ecs/sdkOnEvent c_arm ev_dmg ecs/priority_normal armorReduce
+                    ecs/sdkOnTagEvent c_phs ev_dmg ecs/priority_early phaseVeto
+
+                    hero = ecs/sdkSpawn ()
+                    ecs/sdkAdd hero c_pos Pos{ .x = 1.0, .y = 2.0 }
+                    ecs/sdkAdd hero c_vel Vel{ .vx = 4.0, .vy = -2.0 }
+
+                    statue = ecs/sdkSpawn ()
+                    ecs/sdkAdd statue c_pos Pos{ .x = 9.0, .y = 9.0 }
+                    ecs/sdkAdd statue c_vel Vel{ .vx = 10.0, .vy = 10.0 }
+                    ecs/sdkAddTag statue c_frz
+
+                    shield = ecs/sdkSpawn ()
+                    ecs/sdkAdd shield c_arm Armor{ .defense = 4 }
+                    ecs/sdkLink shield rel_eq hero
+                    ecs/sdkFlush ()
+
+                    ;; Zero-copy filtered SoA query advances only non-frozen entities using KitTime.
+                    dt = app/deltaSeconds ()
+                    flt = ecs/QueryFilter.none.withoutComp c_frz
+                    ecs/sdkQuery2FilteredIn 'Shared c_pos c_vel flt. fun ents, ps, vs.
+                        i = local USize 0
+                        while i < ents.len.
+                            ps[i].x <- ps[i].x + vs[i].vx * dt
+                            ps[i].y <- ps[i].y + vs[i].vy * dt
+                            i <- i + 1
+
+                    hp = ecs/sdkGetIn 'Shared hero c_pos orelse unreachable
+                    sp = ecs/sdkGetIn 'Shared statue c_pos orelse unreachable
+                    /ctrl/assert 'TestFailed (hp.x == 3.0 and hp.y == 1.0). "hero pos mismatch"
+                    /ctrl/assert 'TestFailed (sp.x == 9.0 and sp.y == 9.0). "statue pos mismatch"
+
+                    ;; Hierarchical event cascade reduces damage through equipped shield.
+                    dmg1 = local DamageEv{ .amount = 10, .trace = 0 }
+                    r1 = ecs/sdkFire ev_dmg hero @dmg1 (ecs/Propagation.cascadeDown1 rel_eq)
+                    /ctrl/assert 'TestFailed (r1 == .continue). "r1 != .continue"
+                    /ctrl/assert 'TestFailed (dmg1.amount == 6). "dmg1.amount != 6"
+                    /ctrl/assert 'TestFailed (dmg1.trace == 2). "dmg1.trace != 2"
+
+                    ;; Attaching PhaseTag on shield vetoes at priority_early before armorReduce.
+                    ecs/sdkAddTag shield c_phs
+                    ecs/sdkFlush ()
+                    dmg2 = local DamageEv{ .amount = 10, .trace = 0 }
+                    r2 = ecs/sdkFire ev_dmg hero @dmg2 (ecs/Propagation.cascadeDown1 rel_eq)
+                    /testing/expect. r2 == .veto
+                    /testing/expectEqual (I32 0) dmg2.amount
+                    /testing/expectEqual (I32 1) dmg2.trace
+
+test asset_reloader_debounce_reload_and_rollback = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withHeap. fun ().
+        mfs = local (/fs/MemoryFs 'Shared).empty
+        defer mfs.deinit ()
+        clk = local /time/StepClock.init 1_000_000_000 0
+
+        mfs.putFile "assets/cfg.asset.tess" "v1" 100
+
+        srv = local (asset/AssetServer 'Shared).init ()
+        defer srv.deinit ()
+        p1 = local (/mem/ArrayList 'Shared U8).empty
+        defer p1.deinit ()
+        buildSingleItemPack "cfg.asset.tess" ItemCfg{ .id = 1, .power = 10 } @p1
+        mid = srv.mountPackBytes "test.tesspack" (p1.slice ()) 0
+
+        clk.run. fun ().
+            mfs.runRead. fun ().
+                ar = local (reload/AssetReloader 'Shared).init reload/AssetReloaderConfig{
+                    .poll_interval = /time/Duration.fromMs 100
+                    .debounce_window = /time/Duration.fromMs 50
+                }
+                defer ar.deinit ()
+
+                pair = (reload/AssetSourcePair 'Constant 'Constant){
+                    .virtual_path = "cfg.asset.tess"
+                    .source_path = "assets/cfg.asset.tess"
+                }
+                pairs = local [pair]
+                ar.watchPack mid pairs[0 ..< 1]
+
+                evs = local (/mem/ArrayList 'Shared (reload/AssetReloadEvent 'Shared)).empty
+                defer do
+                    ei = local USize 0
+                    while ei < evs.len ().
+                        (evs.getPtr ei catch unreachable).deinit ()
+                        ei <- ei + 1
+                    evs.deinit ()
+
+                mock_power <- 25
+                mock_fail <- false
+                mock_corrupt <- false
+                runMockCompiler = fun body: fun () -> $Out with [
+                    reload/AssetCompiler 'Shared
+                    ...$Rest
+                ] -> Out
+                    with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...Rest].
+                        do body () where
+                            (reload/AssetCompiler 'Shared).compilePack _inputs => do
+                                if mock_fail.
+                                    (reload/CompiledAssetPack 'Shared){
+                                        .ok = false
+                                        .diagnostics = (/mem/ArrayList 'Shared U8).fromSlice "syntax error in asset"
+                                    }
+                                else if mock_corrupt.
+                                    (reload/CompiledAssetPack 'Shared){
+                                        .ok = true
+                                        .pack_bytes = (/mem/ArrayList 'Shared U8).fromSlice "BADPACK"
+                                    }
+                                else
+                                    pb = local (/mem/ArrayList 'Shared U8).empty
+                                    unwind defer pb.deinit ()
+                                    buildSingleItemPack "cfg.asset.tess" ItemCfg{ .id = 1, .power = mock_power } @pb
+                                    (reload/CompiledAssetPack 'Shared){
+                                        .ok = true
+                                        .pack_bytes = pb
+                                    }
+
+                ;; Modify file -> first poll records debouncing
+                mfs.putFile "assets/cfg.asset.tess" "v2" 200
+                clk.advance 120_000_000
+                c1 = runMockCompiler. fun (). ar.poll @srv @evs
+                /testing/expectEqual (U32 0) c1
+                /testing/expectEqual (USize 1) (evs.len ())
+                /testing/expect. (evs.getPtr 0 catch unreachable).outcome == .debouncing
+                (evs.getPtr 0 catch unreachable).deinit ()
+                evs.clear ()
+
+                ;; After debounce window -> compiles and atomically reloads AssetServer
+                clk.advance 120_000_000
+                c2 = runMockCompiler. fun (). ar.poll @srv @evs
+                /testing/expectEqual (U32 1) c2
+                /testing/expect. (evs.getPtr 0 catch unreachable).outcome == .reloaded
+                /testing/expectEqual (U32 25) ((srv.getTyped ItemCfg "res://cfg.asset.tess").read ()).power
+                (evs.getPtr 0 catch unreachable).deinit ()
+                evs.clear ()
+
+                ;; Compile failure keeps prior pack intact
+                mock_fail <- true
+                ev_fail = local runMockCompiler. fun (). ar.reloadPackNow @srv mid
+                defer ev_fail.deinit ()
+                /testing/expect. ev_fail.outcome == .compile_failed
+                /testing/expectEqual (U32 25) ((srv.getTyped ItemCfg "res://cfg.asset.tess").read ()).power
+
+                ;; Corrupt pack rejected by AssetServer keeps prior pack intact
+                mock_fail <- false
+                mock_corrupt <- true
+                ev_bad = local runMockCompiler. fun (). ar.reloadPackNow @srv mid
+                defer ev_bad.deinit ()
+                /testing/expect. ev_bad.outcome == .reload_failed
+                /testing/expectEqual (U32 25) ((srv.getTyped ItemCfg "res://cfg.asset.tess").read ()).power

@@ -121,10 +121,33 @@ public KitEcs = effect [/attr/abi "kit.ecs"].
     ;;; Release query cursor `qh`.
     queryEnd : fun qh: U32 -> ()
 
-private rawBytesOf = fun p: ptr $R $T -> ptr R slice U8 with [/unsafe/Transmute].
-    sz = /refl/sizeOf T
-    buf : ptr R buffer U8 = /refl/bitCast p
-    buf[0 ..< sz]
+;;; Shared persistent ECS linear-memory region:
+;;; - On `--target=wasm32`, imports host linear memory `("kit", "ecs")`.
+;;; - On `--target=native`, aliases the host's ECS slab backing buffer via `KitEcsSlab.slabBaseAddr`.
+public EcsMem = external "kit"/"ecs" [/attr/minPages 1, /attr/maxPages 1024] Region
+
+;;; Boundary effect exposing the base address of the shared `EcsMem` slab.
+;;; Returns `0` inside Wasm32 guests (offset 0 of imported `"kit"/"ecs"` memory) and the
+;;; native host slab base pointer inside native builds.
+public KitEcsSlab = effect [/attr/abi "kit.ecs.slab"].
+    ;;; Return the raw byte-0 address of the active ECS slab (`0` in Wasm32 guests).
+    slabBaseAddr : fun () -> U64
+
+;;; Return a raw buffer pointer to byte 0 of the active ECS slab in region `RSlab`.
+public slabBaseIn = fun RSlab: Region -> ptr RSlab buffer U8 with [KitEcsSlab].
+    /unsafe/eraseAction. /refl/bitCast (ptr RSlab buffer U8) (/instr/castWrap USize (KitEcsSlab.slabBaseAddr ()))
+
+;;; Return a raw buffer pointer to byte 0 of the shared `EcsMem` slab.
+public slabBase = fun () -> ptr EcsMem buffer U8 with [KitEcsSlab].
+    slabBaseIn EcsMem
+
+;;; Convert a 32-bit slab offset relative to `base` into a typed zero-copy pointer.
+public ptrFromSlabBase = fun
+    erase T: Type
+    base: ptr $RSlab buffer U8
+    off: U32
+-> ptr RSlab T.
+    /unsafe/eraseAction. /refl/bitCast (ptr RSlab T) (@base[/instr/castWrap USize off])
 
 ;;; Convert a 32-bit slab offset and element count relative to `base` into a zero-copy typed slice.
 public sliceFromSlabBase = fun
@@ -183,16 +206,16 @@ public sdkAdd = fun e: EntityId, comp: Component $T, value: T -> () with [KitEcs
     sz = /refl/sizeOf T
     if sz == 0.
         dummy = local U8 0
-        KitEcs.addRaw e comp.id (/unsafe/eraseAction (rawBytesOf @dummy)[0 ..< 0])
+        KitEcs.addRaw e comp.id (/unsafe/eraseAction (/mem/asBytes @dummy)[0 ..< 0])
     else
         loc = local value
-        KitEcs.addRaw e comp.id (/unsafe/eraseAction (rawBytesOf @loc))
+        KitEcs.addRaw e comp.id (/unsafe/eraseAction (/mem/asBytes @loc))
 
 ;;; Stage attaching a zero-sized tag component `comp` on entity `e` through `KitEcs`.
 public sdkAddTag = fun e: EntityId, comp: Component $T -> () with [KitEcs, /ctrl/Err].
     /ctrl/assert 'InvalidArgument (/refl/sizeOf T == 0). "sdkAddTag requires a zero-sized component type"
     dummy = local U8 0
-    KitEcs.addRaw e comp.id (/unsafe/eraseAction (rawBytesOf @dummy)[0 ..< 0])
+    KitEcs.addRaw e comp.id (/unsafe/eraseAction (/mem/asBytes @dummy)[0 ..< 0])
 
 ;;; Read a typed copy of component `comp` from entity `e` through `KitEcs` (`null` if absent).
 public sdkRead = fun e: EntityId, comp: Component $T -> opt T with [KitEcs].
@@ -203,7 +226,7 @@ public sdkRead = fun e: EntityId, comp: Component $T -> opt T with [KitEcs].
         else
             return null
     out = local T undefined
-    got = KitEcs.readRaw e comp.id (/unsafe/eraseAction (rawBytesOf @out))
+    got = KitEcs.readRaw e comp.id (/unsafe/eraseAction (/mem/asBytes @out))
     when USize got != sz. return null
     out
 
@@ -213,17 +236,17 @@ public sdkWrite = fun e: EntityId, comp: Component $T, value: T -> Bool with [Ki
     when sz == 0.
         return KitEcs.hasComp e comp.id
     loc = local value
-    KitEcs.writeRaw e comp.id (/unsafe/eraseAction (rawBytesOf @loc))
+    KitEcs.writeRaw e comp.id (/unsafe/eraseAction (/mem/asBytes @loc))
 
 ;;; Insert or overwrite a typed portable singleton resource `res` through `KitEcs`.
 public sdkInsertResource = fun res: Resource $T, value: T -> () with [KitEcs].
     sz = /refl/sizeOf T
     if sz == 0.
         dummy = local U8 0
-        KitEcs.insertResourceRaw res.id (/unsafe/eraseAction (rawBytesOf @dummy)[0 ..< 0])
+        KitEcs.insertResourceRaw res.id (/unsafe/eraseAction (/mem/asBytes @dummy)[0 ..< 0])
     else
         loc = local value
-        KitEcs.insertResourceRaw res.id (/unsafe/eraseAction (rawBytesOf @loc))
+        KitEcs.insertResourceRaw res.id (/unsafe/eraseAction (/mem/asBytes @loc))
 
 ;;; Read a typed copy of portable singleton resource `res` through `KitEcs` (`null` if absent).
 public sdkReadResource = fun res: Resource $T -> opt T with [KitEcs].
@@ -234,7 +257,7 @@ public sdkReadResource = fun res: Resource $T -> opt T with [KitEcs].
         else
             return null
     out = local T undefined
-    got = KitEcs.readResourceRaw res.id (/unsafe/eraseAction (rawBytesOf @out))
+    got = KitEcs.readResourceRaw res.id (/unsafe/eraseAction (/mem/asBytes @out))
     when USize got != sz. return null
     out
 
@@ -242,9 +265,273 @@ public sdkReadResource = fun res: Resource $T -> opt T with [KitEcs].
 public sdkRemoveResource = fun res: Resource $T -> Bool with [KitEcs].
     KitEcs.removeResourceRaw res.id
 
-private QueryCursor = struct {
+;;; Reserve and stage spawning a fresh `EntityId` through `KitEcs`.
+public sdkSpawn = fun () -> EntityId with [KitEcs].
+    KitEcs.spawn ()
+
+;;; Stage despawning entity `e` through `KitEcs`.
+public sdkDespawn = fun e: EntityId -> () with [KitEcs].
+    KitEcs.despawn e
+
+;;; Stage removing component `comp` from entity `e` through `KitEcs`.
+public sdkRemove = fun e: EntityId, comp: Component $T -> () with [KitEcs].
+    KitEcs.removeRaw e comp.id
+
+;;; Zero-copy direct pointer lookup into the ECS slab in region `RSlab` (`null` if absent or ZST tag).
+public sdkGetIn = fun RSlab: Region, e: EntityId, comp: Component $T -> opt ptr RSlab T
+    with [KitEcs, KitEcsSlab].
+        off = KitEcs.getCompOffset e comp.id
+        when off == 0 or /refl/sizeOf T == 0. return null
+        ptrFromSlabBase T (slabBaseIn RSlab) off
+
+;;; Zero-copy direct pointer lookup into the shared `EcsMem` slab (`null` if absent or ZST tag).
+public sdkGet = fun e: EntityId, comp: Component $T -> opt ptr EcsMem T
+    with [KitEcs, KitEcsSlab].
+        sdkGetIn EcsMem e comp
+
+;;; Return `true` when alive entity `e` has component `comp`.
+public sdkHas = fun e: EntityId, comp: Component $T -> Bool with [KitEcs].
+    KitEcs.hasComp e comp.id
+
+;;; Stage linking `src --rel--> dst` through `KitEcs`.
+public sdkLink = fun src: EntityId, rel: Relation, dst: EntityId -> () with [KitEcs].
+    KitEcs.link src rel dst
+
+;;; Stage unlinking `src --rel--> dst` through `KitEcs`.
+public sdkUnlink = fun src: EntityId, rel: Relation, dst: EntityId -> () with [KitEcs].
+    KitEcs.unlink src rel dst
+
+;;; Stage removing all outgoing edges `(src, rel, *)` through `KitEcs`.
+public sdkUnlinkAll = fun src: EntityId, rel: Relation -> () with [KitEcs].
+    KitEcs.unlinkAll src rel
+
+;;; Flush all staged commands atomically through `KitEcs`.
+public sdkFlush = fun () -> () with [KitEcs].
+    KitEcs.flush ()
+
+;;; Return `true` when entity `e` is alive through `KitEcs`.
+public sdkIsAlive = fun e: EntityId -> Bool with [KitEcs].
+    KitEcs.isAlive e
+
+;;; Return the number of alive entities in the active world through `KitEcs`.
+public sdkEntityCount = fun () -> U32 with [KitEcs].
+    KitEcs.entityCount ()
+
+;;; Return the exclusive or first target of `(src, rel)` through `KitEcs`.
+public sdkTargetOf = fun src: EntityId, rel: Relation -> opt EntityId with [KitEcs].
+    KitEcs.targetOf src rel
+
+;;; Return `true` when edge `src --rel--> dst` exists through `KitEcs`.
+public sdkHasEdge = fun src: EntityId, rel: Relation, dst: EntityId -> Bool with [KitEcs].
+    KitEcs.hasEdge src rel dst
+
+;;; Batch 1-component SoA query yielding zero-copy slices in `RSlab`.
+public sdkQuery1FilteredIn = fun
+    RSlab: Region
+    c0: Component $T0
+    filter: QueryFilter
+    body: fun ptr RSlab slice EntityId, ptr RSlab slice T0 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    spec = QuerySpec{ .n_comps = 1, .c0 = c0.id, .filter = filter }
+    qh = KitEcs.queryBegin spec
+    defer KitEcs.queryEnd qh
+    while true.
+        ch = KitEcs.queryNext qh orelse break
+        base = slabBaseIn RSlab
+        ents = sliceFromSlabBase EntityId base ch.entities_off ch.count
+        s0 = sliceFromSlabBase T0 base ch.col0_off ch.count
+        body ents s0
+
+;;; Batch 1-component SoA query yielding zero-copy `EcsMem` slices.
+public sdkQuery1Filtered = fun
+    c0: Component $T0
+    filter: QueryFilter
+    body: fun ptr EcsMem slice EntityId, ptr EcsMem slice T0 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    sdkQuery1FilteredIn EcsMem c0 filter body
+
+;;; Unfiltered batch 1-component SoA query yielding zero-copy `EcsMem` slices.
+public sdkQuery1 = fun
+    c0: Component $T0
+    body: fun ptr EcsMem slice EntityId, ptr EcsMem slice T0 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    sdkQuery1Filtered c0 QueryFilter.none body
+
+;;; Batch 2-component SoA query yielding zero-copy slices in `RSlab`.
+public sdkQuery2FilteredIn = fun
+    RSlab: Region
+    c0: Component $T0
+    c1: Component $T1
+    filter: QueryFilter
+    body: fun ptr RSlab slice EntityId, ptr RSlab slice T0, ptr RSlab slice T1 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    spec = QuerySpec{ .n_comps = 2, .c0 = c0.id, .c1 = c1.id, .filter = filter }
+    qh = KitEcs.queryBegin spec
+    defer KitEcs.queryEnd qh
+    while true.
+        ch = KitEcs.queryNext qh orelse break
+        base = slabBaseIn RSlab
+        ents = sliceFromSlabBase EntityId base ch.entities_off ch.count
+        s0 = sliceFromSlabBase T0 base ch.col0_off ch.count
+        s1 = sliceFromSlabBase T1 base ch.col1_off ch.count
+        body ents s0 s1
+
+;;; Batch 2-component SoA query yielding zero-copy `EcsMem` slices.
+public sdkQuery2Filtered = fun
+    c0: Component $T0
+    c1: Component $T1
+    filter: QueryFilter
+    body: fun ptr EcsMem slice EntityId, ptr EcsMem slice T0, ptr EcsMem slice T1 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    sdkQuery2FilteredIn EcsMem c0 c1 filter body
+
+;;; Unfiltered batch 2-component SoA query yielding zero-copy `EcsMem` slices.
+public sdkQuery2 = fun
+    c0: Component $T0
+    c1: Component $T1
+    body: fun ptr EcsMem slice EntityId, ptr EcsMem slice T0, ptr EcsMem slice T1 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    sdkQuery2Filtered c0 c1 QueryFilter.none body
+
+;;; Batch 3-component SoA query yielding zero-copy slices in `RSlab`.
+public sdkQuery3FilteredIn = fun
+    RSlab: Region
+    c0: Component $T0
+    c1: Component $T1
+    c2: Component $T2
+    filter: QueryFilter
+    body: fun ptr RSlab slice EntityId, ptr RSlab slice T0, ptr RSlab slice T1, ptr RSlab slice T2 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    spec = QuerySpec{ .n_comps = 3, .c0 = c0.id, .c1 = c1.id, .c2 = c2.id, .filter = filter }
+    qh = KitEcs.queryBegin spec
+    defer KitEcs.queryEnd qh
+    while true.
+        ch = KitEcs.queryNext qh orelse break
+        base = slabBaseIn RSlab
+        ents = sliceFromSlabBase EntityId base ch.entities_off ch.count
+        s0 = sliceFromSlabBase T0 base ch.col0_off ch.count
+        s1 = sliceFromSlabBase T1 base ch.col1_off ch.count
+        s2 = sliceFromSlabBase T2 base ch.col2_off ch.count
+        body ents s0 s1 s2
+
+;;; Batch 3-component SoA query yielding zero-copy `EcsMem` slices.
+public sdkQuery3Filtered = fun
+    c0: Component $T0
+    c1: Component $T1
+    c2: Component $T2
+    filter: QueryFilter
+    body: fun ptr EcsMem slice EntityId, ptr EcsMem slice T0, ptr EcsMem slice T1, ptr EcsMem slice T2 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    sdkQuery3FilteredIn EcsMem c0 c1 c2 filter body
+
+;;; Unfiltered batch 3-component SoA query yielding zero-copy `EcsMem` slices.
+public sdkQuery3 = fun
+    c0: Component $T0
+    c1: Component $T1
+    c2: Component $T2
+    body: fun ptr EcsMem slice EntityId, ptr EcsMem slice T0, ptr EcsMem slice T1, ptr EcsMem slice T2 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    sdkQuery3Filtered c0 c1 c2 QueryFilter.none body
+
+;;; Batch 4-component SoA query yielding zero-copy slices in `RSlab`.
+public sdkQuery4FilteredIn = fun
+    RSlab: Region
+    c0: Component $T0
+    c1: Component $T1
+    c2: Component $T2
+    c3: Component $T3
+    filter: QueryFilter
+    body: fun ptr RSlab slice EntityId, ptr RSlab slice T0, ptr RSlab slice T1, ptr RSlab slice T2, ptr RSlab slice T3 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    spec = QuerySpec{ .n_comps = 4, .c0 = c0.id, .c1 = c1.id, .c2 = c2.id, .c3 = c3.id, .filter = filter }
+    qh = KitEcs.queryBegin spec
+    defer KitEcs.queryEnd qh
+    while true.
+        ch = KitEcs.queryNext qh orelse break
+        base = slabBaseIn RSlab
+        ents = sliceFromSlabBase EntityId base ch.entities_off ch.count
+        s0 = sliceFromSlabBase T0 base ch.col0_off ch.count
+        s1 = sliceFromSlabBase T1 base ch.col1_off ch.count
+        s2 = sliceFromSlabBase T2 base ch.col2_off ch.count
+        s3 = sliceFromSlabBase T3 base ch.col3_off ch.count
+        body ents s0 s1 s2 s3
+
+;;; Batch 4-component SoA query yielding zero-copy `EcsMem` slices.
+public sdkQuery4Filtered = fun
+    c0: Component $T0
+    c1: Component $T1
+    c2: Component $T2
+    c3: Component $T3
+    filter: QueryFilter
+    body: fun ptr EcsMem slice EntityId, ptr EcsMem slice T0, ptr EcsMem slice T1, ptr EcsMem slice T2, ptr EcsMem slice T3 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    sdkQuery4FilteredIn EcsMem c0 c1 c2 c3 filter body
+
+;;; Unfiltered batch 4-component SoA query yielding zero-copy `EcsMem` slices.
+public sdkQuery4 = fun
+    c0: Component $T0
+    c1: Component $T1
+    c2: Component $T2
+    c3: Component $T3
+    body: fun ptr EcsMem slice EntityId, ptr EcsMem slice T0, ptr EcsMem slice T1, ptr EcsMem slice T2, ptr EcsMem slice T3 -> () with [
+        KitEcs
+        KitEcsSlab
+        ...$Rest
+    ]
+-> () with [KitEcs, KitEcsSlab, ...Rest].
+    sdkQuery4Filtered c0 c1 c2 c3 QueryFilter.none body
+
+;;; Active archetype iteration cursor backing `KitEcs.queryBegin`/`queryNext`/`queryEnd`.
+public QueryCursor = struct {
+    ;;; `true` while this cursor slot is currently checked out.
     .active: Bool = false
+    ;;; Requested component columns and archetype filter.
     .spec: QuerySpec = QuerySpec{}
+    ;;; Next archetype index to inspect on `queryNext`.
     .next_arch: U32 = 0
 }
 
@@ -295,6 +582,55 @@ private findMatchingChunk = fun
             }
     null
 
+;;; Reusable query cursor table shared by native `runWithWorld` and Wasm host bridges.
+public QueryCursorTable = fun RM: Region -> Type.
+    CursorList = /mem/ArrayList RM QueryCursor
+    newtype struct {
+        ;;; Backing array of active and recycled query cursors.
+        .cursors: CursorList = CursorList.empty
+    } with
+        ;;; Construct an empty `QueryCursorTable`.
+        empty = Self{}
+
+        ;;; Release all backing cursor storage.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc RM].
+            self.cursors.deinit ()
+
+        ;;; Allocate or reuse a cursor for `spec`, returning its 1-based opaque handle.
+        begin = fun self: ptr $Rs Self, spec: QuerySpec -> U32
+            with [/mem/ReadWrite Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                i = local USize 0
+                while i < self.cursors.len ().
+                    cp = self.cursors.getPtr i catch unreachable
+                    when not cp.active.
+                        cp.* <- QueryCursor{ .active = true, .spec = spec, .next_arch = 0 }
+                        return /instr/castWrap U32 (i + 1)
+                    i <- i + 1
+                idx = /instr/castWrap U32 (self.cursors.len ())
+                self.cursors.append QueryCursor{ .active = true, .spec = spec, .next_arch = 0 }
+                idx + 1
+
+        ;;; Advance cursor `qh` against `world`, returning the next matching chunk or `null`.
+        next = fun
+            self: ptr $Rs Self
+            world: ptr $Rw (World RM $RSlab)
+            qh: U32
+        -> opt ChunkDesc with [/mem/Read Rs, /mem/Read Rw, /mem/ReadWrite RM, /ctrl/Err].
+            when qh == 0. return null
+            idx = /instr/castWrap USize (qh - 1)
+            when idx >= self.cursors.len (). return null
+            cp = self.cursors.getPtr idx catch unreachable
+            when not cp.active. return null
+            findMatchingChunk world cp
+
+        ;;; Release cursor handle `qh` for reuse.
+        end = fun self: ptr $Rs Self, qh: U32 -> () with [/mem/Read Rs, /mem/ReadWrite RM].
+            when qh == 0. return
+            idx = /instr/castWrap USize (qh - 1)
+            when idx < self.cursors.len ().
+                cp = self.cursors.getPtr idx catch unreachable
+                cp.active <- false
+
 ;;; Discharge `KitEcs` natively against `world` via a zero-overhead `where` handler.
 public runWithWorld = fun
     world: ptr $Rw (World $RM $RSlab)
@@ -307,7 +643,7 @@ public runWithWorld = fun
     /ctrl/Err
     ...Rest
 ].
-    cursors = local (/mem/ArrayList RM QueryCursor).empty
+    cursors = local (QueryCursorTable RM).empty
     defer cursors.deinit ()
 
     do body () where
@@ -344,27 +680,31 @@ public runWithWorld = fun
         KitEcs.flush () => world.flush ()
         KitEcs.isAlive e => world.isAlive e
         KitEcs.entityCount () => world.entityCount ()
-        KitEcs.queryBegin spec => do
-            i = local USize 0
-            while i < cursors.len ().
-                cp = cursors.getPtr i catch unreachable
-                when not cp.active.
-                    cp.* <- QueryCursor{ .active = true, .spec = spec, .next_arch = 0 }
-                    return /instr/castWrap U32 (i + 1)
-                i <- i + 1
-            idx = /instr/castWrap U32 (cursors.len ())
-            cursors.append QueryCursor{ .active = true, .spec = spec, .next_arch = 0 }
-            idx + 1
-        KitEcs.queryNext qh => do
-            when qh == 0. return null
-            idx = /instr/castWrap USize (qh - 1)
-            when idx >= cursors.len (). return null
-            cp = cursors.getPtr idx catch unreachable
-            when not cp.active. return null
-            findMatchingChunk world cp
-        KitEcs.queryEnd qh => do
-            when qh == 0. return
-            idx = /instr/castWrap USize (qh - 1)
-            when idx < cursors.len ().
-                cp = cursors.getPtr idx catch unreachable
-                cp.active <- false
+        KitEcs.queryBegin spec => cursors.begin spec
+        KitEcs.queryNext qh => cursors.next world qh
+        KitEcs.queryEnd qh => cursors.end qh
+
+;;; Discharge `KitEcsSlab` natively against `world`'s backing `SlabAllocator`.
+public runSlabWithWorld = fun
+    world: ptr $Rw (World $RM $RSlab)
+    body: fun () -> $Out with [KitEcsSlab, ...$Rest]
+-> Out with [/mem/Read Rw, /mem/Read RM, /ctrl/Err, ...Rest].
+    do body () where
+        KitEcsSlab.slabBaseAddr () => do
+            bp = world.slabBase () orelse /ctrl/fail 'InvalidState "SlabAllocator base is null"
+            /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize bp)
+
+;;; Discharge both `KitEcs` and `KitEcsSlab` natively against `world`.
+public runWithWorldAndSlab = fun
+    world: ptr $Rw (World $RM $RSlab)
+    body: fun () -> $Out with [KitEcs, KitEcsSlab, ...$Rest]
+-> Out with [
+    /mem/Read Rw
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /ctrl/Err
+    ...Rest
+].
+    runWithWorld world. fun ().
+        runSlabWithWorld world body

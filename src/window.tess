@@ -70,6 +70,7 @@ public isKeyDown = ~/window/contract/isKeyDown
 public isKeyPressed = ~/window/contract/isKeyPressed
 public isMouseDown = ~/window/contract/isMouseDown
 public scrollY = ~/window/contract/scrollY
+public runWithInputState = ~/window/contract/runWithInputState
 public runWithWindowState = ~/window/contract/runWithWindowState
 public runWindowOnMainThread = ~/window/contract/runWindowOnMainThread
 

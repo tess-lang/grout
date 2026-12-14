@@ -1,0 +1,201 @@
+;;; In-process Tess compiler adapter discharging both `/kit/reload/GuestCompiler 'C`
+;;; and `/kit/reload/AssetCompiler 'C` directly via Layer 1 `/tess/embed/Compiler`
+;;; (zero subprocesses, sub-second live hot reload).
+
+Emb = /tess/embed
+Reload = ~/reload
+
+private ModManifestEntry = struct {
+    .mod_id: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .manifest_path: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+}
+
+;;; In-process `/tess/embed` compiler wrapper supporting per-mod `package.tess` manifests
+;;; and both Wasm32 guest and `.tesspack` asset hot reload.
+public EmbedCompiler = newtype struct {
+    ;;; Underlying Layer 1 in-process compiler instance.
+    .compiler: Emb/Compiler 'C
+    ;;; Default `package.tess` manifest path used when no per-mod override is registered.
+    .default_manifest: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    ;;; Per-mod manifest overrides keyed by `mod_id`.
+    .mod_manifests: /mem/ArrayList 'C ModManifestEntry = (/mem/ArrayList 'C ModManifestEntry).empty
+} with
+    ;;; Initialize an in-process Wasm32/asset compiler configured with `stdlib_root` and `manifest_path`.
+    init = fun
+        stdlib_root: ptr $Rs slice U8
+        manifest_path: ptr $Rm slice U8
+        mode: Emb/BuildMode
+    -> Self with [/mem/Read Rs, /mem/Read Rm, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        c = local (Emb/Compiler 'C).init ()
+        unwind defer c.deinit ()
+        when stdlib_root.len > 0. c.setStdlibRoot stdlib_root
+        when manifest_path.len > 0. c.setManifestPath manifest_path
+        c.setMode mode
+        c.setEmitManifest true
+        Self{
+            .compiler = c
+            .default_manifest = (/mem/ArrayList 'C U8).fromSlice manifest_path
+            .mod_manifests = (/mem/ArrayList 'C ModManifestEntry).empty
+        }
+
+    ;;; Release all owned manifest paths and the underlying compiler instance.
+    deinit = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/ReadWrite 'C, /mem/Alloc 'C].
+        i = local USize 0
+        while i < self.mod_manifests.len ().
+            ep = self.mod_manifests.getPtr i catch unreachable
+            ep.mod_id.deinit ()
+            ep.manifest_path.deinit ()
+            i <- i + 1
+        self.mod_manifests.deinit ()
+        self.default_manifest.deinit ()
+        self.compiler.deinit ()
+
+    ;;; Register a per-mod `package.tess` manifest path so in-process reloads embed that mod's `tess.mod` section.
+    registerModManifest = fun
+        self: ptr $R Self
+        mod_id: ptr $Ri slice U8
+        manifest_path: ptr $Rm slice U8
+    -> () with [
+        /mem/ReadWrite R
+        /mem/Read Ri
+        /mem/Read Rm
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /ctrl/Err
+    ].
+        i = local USize 0
+        while i < self.mod_manifests.len ().
+            ep = self.mod_manifests.getPtr i catch unreachable
+            when /str/eql (ep.mod_id.slice ()) mod_id.
+                ep.manifest_path.clear ()
+                ep.manifest_path.appendSlice manifest_path
+                return
+            i <- i + 1
+        self.mod_manifests.append ModManifestEntry{
+            .mod_id = (/mem/ArrayList 'C U8).fromSlice mod_id
+            .manifest_path = (/mem/ArrayList 'C U8).fromSlice manifest_path
+        }
+
+    private findModManifest = fun self: ptr $R Self, mod_id: ptr $Ri slice U8 -> opt ptr 'C slice U8
+        with [/mem/Read R, /mem/Read Ri, /mem/Read 'C].
+            i = local USize 0
+            while i < self.mod_manifests.len ().
+                ep = self.mod_manifests.getPtr i catch unreachable
+                when /str/eql (ep.mod_id.slice ()) mod_id.
+                    return ep.manifest_path.slice ()
+                i <- i + 1
+            null
+
+    ;;; Override the embedded `tess.mod` JSON payload for subsequent compilations.
+    setModManifestJson = fun self: ptr $R Self, json_bytes: ptr $Rj slice U8 -> ()
+        with [/mem/ReadWrite R, /mem/Read Rj, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+            self.compiler.setModManifestJson json_bytes
+
+    ;;; Clear any explicit `tess.mod` JSON override.
+    clearModManifest = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/ReadWrite 'C].
+        self.compiler.clearModManifest ()
+
+    ;;; Compile a `.tesspack` asset bundle in-process from declarative `.asset.tess` and raw asset files.
+    compileAssetPack = fun
+        self: ptr $R Self
+        entries: ptr $Re slice (Emb/AssetPackSource $Rp $Rf)
+    -> Emb/CompileArtifact 'C with [
+        /mem/ReadWrite R
+        /mem/Read Re
+        /mem/Read Rp
+        /mem/Read Rf
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /fs/FsRead 'C
+        /ctrl/Err
+    ].
+        self.compiler.setManifestPath (self.default_manifest.slice ())
+        self.compiler.compileAssetPack entries
+
+    ;;; Discharge `/kit/reload/GuestCompiler 'C` using in-process `/tess/embed/Compiler`.
+    runGuestCompiler = fun
+        self: ptr $R Self
+        body: fun () -> $Out with [Reload/GuestCompiler 'C, ...$Rest]
+    -> Out with [
+        /mem/ReadWrite R
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /fs/FsRead 'C
+        /ctrl/Err
+        ...Rest
+    ].
+        do body () where
+            (Reload/GuestCompiler 'C).compileWasmSource source_path source_bytes mod_id => do
+                match self.findModManifest mod_id.
+                    val mp => self.compiler.setManifestPath mp
+                    null => self.compiler.setManifestPath (self.default_manifest.slice ())
+                art = local if source_bytes.len > 0.
+                    self.compiler.compileWasmSource source_path source_bytes
+                else
+                    self.compiler.compileWasmFile source_path
+                defer art.deinit ()
+                if art.ok.
+                    (Reload/CompiledWasm 'C){
+                        .ok = true
+                        .wasm_bytes = (/mem/ArrayList 'C U8).fromSlice (art.binary.slice ())
+                        .diagnostics = (/mem/ArrayList 'C U8).fromSlice (art.diagnostics.slice ())
+                    }
+                else
+                    (Reload/CompiledWasm 'C){
+                        .ok = false
+                        .wasm_bytes = (/mem/ArrayList 'C U8).empty
+                        .diagnostics = (/mem/ArrayList 'C U8).fromSlice (art.diagnostics.slice ())
+                    }
+
+    ;;; Discharge `/kit/reload/AssetCompiler 'C` using in-process `/tess/embed/Compiler`.
+    runAssetCompiler = fun
+        self: ptr $R Self
+        body: fun () -> $Out with [Reload/AssetCompiler 'C, ...$Rest]
+    -> Out with [
+        /mem/ReadWrite R
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /fs/FsRead 'C
+        /ctrl/Err
+        ...Rest
+    ].
+        do body () where
+            (Reload/AssetCompiler 'C).compilePack inputs => do
+                src_list = local (/mem/ArrayList 'C (Emb/AssetPackSource 'C 'C)).empty
+                defer src_list.deinit ()
+                i = local USize 0
+                while i < inputs.len.
+                    inp = @inputs[i]
+                    src_list.append (Emb/AssetPackSource 'C 'C){
+                        .virtual_path = (@inp.virtual_path).slice ()
+                        .source_path = (@inp.source_path).slice ()
+                    }
+                    i <- i + 1
+                art = local self.compileAssetPack (src_list.slice ())
+                defer art.deinit ()
+                if art.ok.
+                    (Reload/CompiledAssetPack 'C){
+                        .ok = true
+                        .pack_bytes = (/mem/ArrayList 'C U8).fromSlice (art.binary.slice ())
+                        .diagnostics = (/mem/ArrayList 'C U8).fromSlice (art.diagnostics.slice ())
+                    }
+                else
+                    (Reload/CompiledAssetPack 'C){
+                        .ok = false
+                        .pack_bytes = (/mem/ArrayList 'C U8).empty
+                        .diagnostics = (/mem/ArrayList 'C U8).fromSlice (art.diagnostics.slice ())
+                    }
+
+    ;;; Convenience alias discharging `/kit/reload/GuestCompiler 'C`.
+    run = fun
+        self: ptr $R Self
+        body: fun () -> $Out with [Reload/GuestCompiler 'C, ...$Rest]
+    -> Out with [
+        /mem/ReadWrite R
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /fs/FsRead 'C
+        /ctrl/Err
+        ...Rest
+    ].
+        self.runGuestCompiler body

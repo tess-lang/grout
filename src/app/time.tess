@@ -1,0 +1,58 @@
+;;; Dual-target frame timing state and compiler-lowered `KitTime` boundary effect
+;;; (`effect [/attr/abi "kit.time"]`) shared across native hosts and Wasm32 mods.
+
+;;; Per-frame monotonic timing snapshot advanced once per rendered frame by the host.
+public FrameTime = newtype struct {
+    ;;; Elapsed seconds for the current frame.
+    .dt: F32 = 0.0
+    ;;; Total accumulated elapsed seconds since startup.
+    .elapsed: F64 = 0.0
+    ;;; Monotonic 1-based rendered frame counter.
+    .frame: U64 = 0
+    ;;; Host monotonic clock timestamp in nanoseconds for the current frame.
+    .now_ns: I128 = 0
+} with
+    ;;; Advance this frame clock by `dt` seconds at monotonic timestamp `now_ns`.
+    advance = fun self: ptr $R Self, dt: F32, now_ns: I128 -> () with [/mem/ReadWrite R].
+        self.dt <- dt
+        self.elapsed <- self.elapsed + F64 dt
+        self.frame <- self.frame + 1
+        self.now_ns <- now_ns
+
+;;; Compiler-lowered boundary effect (`"kit.time"`) exposing frame timing to mods and systems.
+public KitTime = effect [/attr/abi "kit.time"].
+    ;;; Return the current frame delta time in seconds.
+    deltaSeconds : fun () -> F32
+    ;;; Return total accumulated elapsed time in seconds since host startup.
+    elapsedSeconds : fun () -> F64
+    ;;; Return the current monotonic frame counter.
+    frameNumber : fun () -> U64
+    ;;; Return the current monotonic frame timestamp truncated to signed 64-bit nanoseconds.
+    nowNs : fun () -> I64
+
+;;; Return the current frame delta time in seconds via `KitTime`.
+public deltaSeconds = fun () -> F32 with [KitTime].
+    KitTime.deltaSeconds ()
+
+;;; Return total accumulated elapsed time in seconds via `KitTime`.
+public elapsedSeconds = fun () -> F64 with [KitTime].
+    KitTime.elapsedSeconds ()
+
+;;; Return the current monotonic frame counter via `KitTime`.
+public frameNumber = fun () -> U64 with [KitTime].
+    KitTime.frameNumber ()
+
+;;; Return the current monotonic frame timestamp in nanoseconds via `KitTime`.
+public nowNs = fun () -> I64 with [KitTime].
+    KitTime.nowNs ()
+
+;;; Discharge `KitTime` natively against a `FrameTime` struct via a zero-overhead `where` handler.
+public runWithFrameTime = fun
+    time: ptr $Rt FrameTime
+    body: fun () -> $Out with [KitTime, ...$Rest]
+-> Out with [/mem/Read Rt, ...Rest].
+    do body () where
+        KitTime.deltaSeconds () => time.dt
+        KitTime.elapsedSeconds () => time.elapsed
+        KitTime.frameNumber () => time.frame
+        KitTime.nowNs () => /instr/castWrap I64 time.now_ns

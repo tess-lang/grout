@@ -127,6 +127,18 @@ public GlfwRuntime = newtype struct {
         when not self.initialized. return false
         G/glfwVulkanSupported () == G/GLFW_TRUE
 
+    ;;; Return the Vulkan instance extension C-strings required by GLFW to create window surfaces.
+    requiredVulkanExtensions = fun self: ptr $R Self -> ptr 'C slice /c/CStr
+        with [/mem/Read R, /host/Interop, /ctrl/Err].
+            /ctrl/assert 'InvalidState self.initialized. "GlfwRuntime is not initialized"
+            ext_count = local U32 0
+            raw_exts = G/glfwGetRequiredInstanceExtensions (asCPtr @ext_count)
+            /ctrl/assert 'VulkanSurfaceUnsupported (raw_exts != null and ext_count > 0).
+                "glfwGetRequiredInstanceExtensions returned empty list"
+            /unsafe/eraseAction. do
+                exts_buf = /refl/bitCast (ptr 'C buffer /c/CStr) raw_exts
+                exts_buf[0 ..< /instr/castWrap USize ext_count]
+
     ;;; Process all pending OS window and input events on the main thread.
     pollEvents = fun self: ptr $R Self -> () with [
         /mem/Read R

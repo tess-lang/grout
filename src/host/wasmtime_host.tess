@@ -1,0 +1,1909 @@
+;;; Layer 2 native Wasmtime host adapter (`WasmHost`, `WasmHostContext`, `NativeHostRunner`)
+;;; bridging Layer 1 (`WasmRuntime`, `EnvBuilder`, `HookHostBridge`) to Layer 2
+;;; (`/kit/ecs`, `/kit/app`, `/kit/mod`, `/kit/asset`, `/kit/window`, `/kit/reload`).
+;;;
+;;; Bridges `"kit.ecs"`, `"kit.ecs.slab"`, `"kit.events"`, `"kit.time"`, `"kit.input"`,
+;;; `"kit.mod"`, `"tess.hook"`, and shared `("kit", "ecs")` linear memory directly onto
+;;; `World 'C 'C`, and exposes an `ExtraEnvConfigFn` hook so Layer 3 engines (such as Mosaic)
+;;; can attach custom capabilities (e.g. `"mosaic.render"`) without duplicating Wasm hosting.
+
+WT = /tess/driver/wasmtime_ffi
+WRT = /tess/driver/wasm_rt
+EvB = /tess/driver/env_builder
+
+Ecs = ~/ecs
+AppMod = ~/app
+Mod = ~/mod
+Reload = ~/reload
+Asset = ~/asset
+Win = ~/window
+
+EntityId = Ecs/EntityId
+WorldId = Ecs/WorldId
+ComponentId = Ecs/ComponentId
+ResourceId = Ecs/ResourceId
+EventId = Ecs/EventId
+RelationId = Ecs/RelationId
+Relation = Ecs/Relation
+RelationKind = Ecs/RelationKind
+EventResult = Ecs/EventResult
+QueryFilter = Ecs/QueryFilter
+QuerySpec = Ecs/QuerySpec
+World = Ecs/World 'C 'C
+EventContext = World.EventCtx
+ErasedHandlerFn = World.ErasedHandlerFn
+HostMetaWorld = Ecs/HostMetaWorld
+App = AppMod/App 'C 'C
+FrameTime = AppMod/FrameTime
+InputState = Win/InputState
+WirePropagation = Ecs/WirePropagation
+
+private k_i32 : U8 = 0
+private k_i64 : U8 = 1
+private k_f32 : U8 = 2
+private k_f64 : U8 = 3
+
+;;; Default initial Wasm 64 KiB page count for the shared `("kit", "ecs")` linear memory.
+public default_ecs_initial_pages : U32 = 16
+;;; Default maximum Wasm 64 KiB page count for the shared `("kit", "ecs")` linear memory.
+public default_ecs_max_pages : U32 = 1024
+
+;;; Optional Layer 3 callback invoked during `EnvBuilder` setup to register engine-specific capabilities.
+public ExtraEnvConfigFn = ptr 'Constant (fun (
+    env: ptr 'C (EvB/EnvBuilder 'C)
+    policy: ptr 'C (/ext/PolicySpec 'C)
+    user_data: opt ptr 'C Opaque
+) -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err])
+
+;;; Return `true` when `policy` permits capability namespace `cap` (not denied and present).
+public isCapPermitted = fun policy: ptr 'C (/ext/PolicySpec 'C), cap: ptr $Rc slice U8 -> Bool
+    with [/mem/Read Rc, /mem/Read 'C].
+        match policy.findCapRule cap.
+            val rule => rule.policy != .deny
+            null => false
+
+;;; Build a standard `/ext/PolicySpec 'C` granting core ECS, slab, events, time, mod, hooks,
+;;; and read-write `("kit", "ecs")` linear memory while denying input and GPU capabilities.
+public baseModPolicy = fun () -> /ext/PolicySpec 'C with [
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /ctrl/Err
+].
+    p = local (/ext/PolicySpec 'C).init ()
+    unwind defer p.deinit ()
+    p.allowCap "kit.ecs"
+    p.allowCap "kit.ecs.slab"
+    p.allowCap "kit.events"
+    p.allowCap "kit.time"
+    p.allowCap "kit.mod"
+    p.allow_tess_hook <- true
+    p.allowMemory "kit" "ecs" .read_write null
+    p.denyCap "kit.input" "mod lacks input capability"
+    p.denyCap "kit.gfx" "mod lacks gfx capability"
+    p
+
+;;; Build a `/ext/PolicySpec 'C` granting core ECS/events/time plus `"kit.input"` while denying GPU access.
+public inputModPolicy = fun () -> /ext/PolicySpec 'C with [
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /ctrl/Err
+].
+    p = local (/ext/PolicySpec 'C).init ()
+    unwind defer p.deinit ()
+    p.allowCap "kit.ecs"
+    p.allowCap "kit.ecs.slab"
+    p.allowCap "kit.events"
+    p.allowCap "kit.time"
+    p.allowCap "kit.input"
+    p.allowCap "kit.mod"
+    p.allow_tess_hook <- true
+    p.allowMemory "kit" "ecs" .read_write null
+    p.denyCap "kit.gfx" "mod lacks gfx capability"
+    p
+
+;;; Build a `/ext/PolicySpec 'C` granting all standard Layer 2 capabilities (ECS, events, time, input, window, gfx, mod).
+public fullHostPolicy = fun () -> /ext/PolicySpec 'C with [
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /ctrl/Err
+].
+    p = local (/ext/PolicySpec 'C).init ()
+    unwind defer p.deinit ()
+    p.allowCap "kit.ecs"
+    p.allowCap "kit.ecs.slab"
+    p.allowCap "kit.events"
+    p.allowCap "kit.time"
+    p.allowCap "kit.input"
+    p.allowCap "kit.gfx"
+    p.allowCap "kit.window"
+    p.allowCap "kit.mod"
+    p.allow_tess_hook <- true
+    p.allowMemory "kit" "ecs" .read_write null
+    p
+
+;;; Convert a `/ext/PolicySpec 'C` into a portable Meta-World `/kit/ecs/PermissionPolicy` summary.
+public summarizePolicy = fun spec: ptr $Rp (/ext/PolicySpec 'C) -> Ecs/PermissionPolicy
+    with [/mem/Read Rp, /mem/Read 'C].
+        allow_gpu = match spec.findCapRule "kit.gfx".
+            val r => r.policy != .deny
+            null => match spec.findCapRule "mosaic.render".
+                val r2 => r2.policy != .deny
+                null => false
+        allow_ecs_w = match spec.findMemRule "kit" "ecs".
+            val mr => mr.policy != .deny and mr.max_access == .read_write
+            null => false
+        Ecs/PermissionPolicy{
+            .default_policy = .allow
+            .allow_ecs_write = allow_ecs_w
+            .allow_gpu = allow_gpu
+        }
+
+;;; Heap-pinned descriptor binding one Wasm guest event handler slot to its `WasmHostContext`.
+public WasmHandlerBox = struct {
+    ;;; Opaque pointer to the owning `WasmHostContext`.
+    .host_ctx: ptr 'C Opaque
+    ;;; Active guest ID inside `WasmHostContext`.
+    .guest_id: U32
+    ;;; Owner extension ID for automatic handler cleanup on unload/reload.
+    .owner_id: U32
+    ;;; Guest-local handler slot index passed to `kit_dispatch_event`.
+    .guest_slot: U32
+    ;;; Component byte size staged into guest Memory 0 scratch (`0` for ZST tags).
+    .comp_size: U32
+    ;;; Event payload byte size staged into guest Memory 0 scratch.
+    .ev_size: U32
+}
+
+;;; Live instantiated Wasm32 guest entry tracked by `WasmHostContext`.
+public GuestSlot = struct {
+    ;;; `true` while this slot holds a live guest instance.
+    .active: Bool = false
+    ;;; Monotonic host-assigned guest identifier.
+    .guest_id: U32 = 0
+    ;;; Meta-World owner ID associated with this guest.
+    .owner_id: U32 = 0
+    ;;; Mod identifier string.
+    .mod_id: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    ;;; Live `WasmGuest 'C` instance pointer.
+    .guest: opt ptr 'C (EvB/WasmGuest 'C) = null
+    ;;; Backing `EnvBuilder 'C` kept alive for host callback trampolines.
+    .env: opt ptr 'C (EvB/EnvBuilder 'C) = null
+}
+
+;;; Per-mod `/ext/PolicySpec 'C` override stored on `WasmHostContext`.
+public ModPolicyEntry = struct {
+    ;;; Target mod identifier string.
+    .mod_id: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    ;;; Capability and memory policy enforced on instantiation and hot reload.
+    .policy: /ext/PolicySpec 'C = (/ext/PolicySpec 'C).init ()
+}
+
+WasmHandlerBoxList = /mem/ArrayList 'C (ptr 'C WasmHandlerBox)
+GuestSlotList = /mem/ArrayList 'C GuestSlot
+PolicyEntryList = /mem/ArrayList 'C ModPolicyEntry
+
+;;; Shared native host state referenced by Wasmtime callbacks, `ModWasmBackend`, and `GuestSwapBackend`.
+public WasmHostContext = newtype struct {
+    ;;; Backing Wasmtime runtime.
+    .rt: ptr 'C WRT/WasmRuntime
+    ;;; Shared Hook Chain guest bridge.
+    .hook_bridge: ptr 'C EvB/HookHostBridge
+    ;;; Active simulation ECS world backed by the `("kit", "ecs")` linear memory.
+    .world: ptr 'C World
+    ;;; Wasmtime memory ID for `("kit", "ecs")`.
+    .ecs_mem_id: U32
+    ;;; Active per-frame timing state.
+    .time: ptr 'C FrameTime
+    ;;; Active portable keyboard/mouse input state.
+    .input: ptr 'C InputState
+    ;;; Optional Layer 3 hook to attach custom capabilities during `EnvBuilder` setup.
+    .extra_env_fn: opt ExtraEnvConfigFn = null
+    ;;; Opaque user pointer forwarded to `extra_env_fn`.
+    .extra_env_user_data: opt ptr 'C Opaque = null
+    ;;; Currently executing guest ID (used by re-entrant callbacks).
+    .current_guest_id: U32 = 0
+    ;;; Currently executing owner ID (used by `KitEvents.onEvent`).
+    .current_owner_id: U32 = 0
+    ;;; Stack of active re-entrant ECS `EventContext` pointers.
+    .active_ev_ctxs: array 32 (opt ptr 'C EventContext) = [null] ** 32
+    ;;; Current depth of `active_ev_ctxs`.
+    .ev_depth: U32 = 0
+    ;;; Shared ECS batch query cursor table.
+    .cursors: Ecs/QueryCursorTable 'C = (Ecs/QueryCursorTable 'C).empty
+    ;;; Allocated `WasmHandlerBox` records owned by this host context.
+    .wasm_handlers: WasmHandlerBoxList = WasmHandlerBoxList.empty
+    ;;; Active and retired Wasm guest slots.
+    .guests: GuestSlotList = GuestSlotList.empty
+    ;;; Registered per-mod `PolicySpec` overrides.
+    .policies: PolicyEntryList = PolicyEntryList.empty
+    ;;; Next monotonic guest ID counter.
+    .next_guest_id: U32 = 1
+    ;;; `true` while a hot-reload candidate is staged awaiting `commitSwap`.
+    .staged_active: Bool = false
+    ;;; Staged candidate `WasmGuest 'C`.
+    .staged_guest: opt ptr 'C (EvB/WasmGuest 'C) = null
+    ;;; Staged candidate `EnvBuilder 'C`.
+    .staged_env: opt ptr 'C (EvB/EnvBuilder 'C) = null
+    ;;; Owner ID of the staged candidate.
+    .staged_owner_id: U32 = 0
+    ;;; Mod ID of the staged candidate.
+    .staged_mod_id: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+} with
+    ;;; Release all guests, policies, staged instances, cursors, and event handler boxes.
+    deinit = fun self: ptr $R Self -> () with [
+        /mem/ReadWrite R
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+    ].
+        self.clearStaged ()
+        pi = local USize 0
+        while pi < self.policies.len ().
+            pe = self.policies.getPtr pi catch unreachable
+            pe.mod_id.deinit ()
+            pe.policy.deinit ()
+            pi <- pi + 1
+        self.policies.deinit ()
+        gi = local USize 0
+        while gi < self.guests.len ().
+            gp = self.guests.getPtr gi catch unreachable
+            when gp.active.
+                self.hook_bridge.unregisterGuest gp.guest_id
+                when gp.guest is val gptr.
+                    gptr.deinit ()
+                    /mem/destroy gptr
+                    gp.guest <- null
+                when gp.env is val ep.
+                    ep.deinit ()
+                    /mem/destroy ep
+                    gp.env <- null
+                gp.active <- false
+            gp.mod_id.deinit ()
+            gi <- gi + 1
+        self.guests.deinit ()
+        self.staged_mod_id.deinit ()
+
+        hi = local USize 0
+        while hi < self.wasm_handlers.len ().
+            bp = self.wasm_handlers.get hi catch unreachable
+            /mem/destroy bp
+            hi <- hi + 1
+        self.wasm_handlers.deinit ()
+        self.cursors.deinit ()
+
+    ;;; Register or replace the extra Layer 3 capability hook invoked during `EnvBuilder` setup.
+    setExtraEnvHook = fun
+        self: ptr $R Self
+        hook_fn: opt ExtraEnvConfigFn
+        user_data: opt ptr 'C Opaque
+    -> () with [/mem/Write R].
+        self.extra_env_fn <- hook_fn
+        self.extra_env_user_data <- user_data
+
+    ;;; Store or replace the explicit `/ext/PolicySpec 'C` for `mod_id`.
+    setModPolicy = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, policy: /ext/PolicySpec 'C -> ()
+        with [/mem/ReadWrite R, /mem/Read Rm, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+            i = local USize 0
+            while i < self.policies.len ().
+                pe = self.policies.getPtr i catch unreachable
+                when /str/eql (pe.mod_id.slice ()) mod_id.
+                    pe.policy.deinit ()
+                    pe.policy <- policy
+                    return
+                i <- i + 1
+            id_copy = local (/mem/ArrayList 'C U8).fromSlice mod_id
+            unwind defer id_copy.deinit ()
+            self.policies.append ModPolicyEntry{ .mod_id = id_copy, .policy = policy }
+
+    ;;; Look up an explicit `/ext/PolicySpec 'C` registered for `mod_id`, or `null`.
+    findModPolicy = fun self: ptr $R Self, mod_id: ptr $Rm slice U8 -> opt ptr 'C (/ext/PolicySpec 'C)
+        with [/mem/Read R, /mem/Read Rm, /mem/Read 'C].
+            i = local USize 0
+            while i < self.policies.len ().
+                pe = self.policies.getPtr i catch unreachable
+                when /str/eql (pe.mod_id.slice ()) mod_id. return @pe.policy
+                i <- i + 1
+            null
+
+    ;;; Discard any staged hot-reload candidate instance.
+    clearStaged = fun self: ptr $R Self -> () with [
+        /mem/ReadWrite R
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+    ].
+        when self.staged_active.
+            when self.staged_guest is val sg.
+                sg.deinit ()
+                /mem/destroy sg
+                self.staged_guest <- null
+            when self.staged_env is val ep.
+                ep.deinit ()
+                /mem/destroy ep
+                self.staged_env <- null
+            self.staged_active <- false
+            self.staged_mod_id.clear ()
+
+    ;;; Look up an active `GuestSlot` by host-assigned `guest_id`.
+    findGuestSlotPtr = fun self: ptr $R Self, guest_id: U32 -> opt ptr 'C GuestSlot
+        with [/mem/Read R, /mem/Read 'C].
+            i = local USize 0
+            while i < self.guests.len ().
+                gp = self.guests.getPtr i catch unreachable
+                when gp.active, gp.guest_id == guest_id. return gp
+                i <- i + 1
+            null
+
+    ;;; Look up an active `GuestSlot` by `mod_id`.
+    findGuestSlotByModId = fun self: ptr $R Self, mod_id: ptr $Rm slice U8 -> opt ptr 'C GuestSlot
+        with [/mem/Read R, /mem/Read Rm, /mem/Read 'C].
+            i = local USize 0
+            while i < self.guests.len ().
+                gp = self.guests.getPtr i catch unreachable
+                when gp.active, /str/eql (gp.mod_id.slice ()) mod_id. return gp
+                i <- i + 1
+            null
+
+    ;;; Borrow the innermost active ECS `EventContext`, or `null` outside event dispatch.
+    activeEvCtx = fun self: ptr $R Self -> opt ptr 'C EventContext with [/mem/Read R].
+        when self.ev_depth == 0. return null
+        (@self.active_ev_ctxs)[/instr/castWrap USize (self.ev_depth - 1)]
+
+    ;;; Push a re-entrant ECS `EventContext` onto the active stack.
+    pushEvCtx = fun self: ptr $R Self, ctx: ptr 'C EventContext -> () with [/mem/ReadWrite R].
+        when self.ev_depth < 32.
+            (@self.active_ev_ctxs)[/instr/castWrap USize self.ev_depth] <- ctx
+            self.ev_depth <- self.ev_depth + 1
+
+    ;;; Pop the innermost ECS `EventContext` from the active stack.
+    popEvCtx = fun self: ptr $R Self -> () with [/mem/ReadWrite R].
+        when self.ev_depth > 0.
+            self.ev_depth <- self.ev_depth - 1
+            (@self.active_ev_ctxs)[/instr/castWrap USize self.ev_depth] <- null
+
+    ;;; Ensure the Wasmtime `("kit", "ecs")` linear memory has at least `min_free_bytes` available.
+    ensureEcsHeadroom = fun self: ptr $R Self, min_free_bytes: U32 -> ()
+        with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+            slab = self.world.slabPtr ()
+            free_b = slab.bytesFree ()
+            when free_b >= min_free_bytes. return
+            need = min_free_bytes - free_b
+            cur_cap = slab.bytesCapacity ()
+            delta_bytes = if need > cur_cap. need else cur_cap
+            pages = (/instr/castWrap U64 delta_bytes + 65535) / 65536
+            err_b = local (/mem/ArrayList 'C U8).empty
+            defer err_b.deinit ()
+            _ = self.rt.growMemory self.ecs_mem_id pages @err_b orelse /ctrl/fail 'OutOfMemory "failed to grow Wasmtime ECS memory"
+            ms = self.rt.memoryData self.ecs_mem_id orelse /ctrl/fail 'WasmMemoryError "failed to read grown ECS memory"
+            mp = ms.ptr orelse /ctrl/fail 'WasmMemoryError "grown ECS memory pointer is null"
+            fresh_sl : ptr 'C slice U8 = /unsafe/eraseAction mp[0 ..< ms.len]
+            self.world.syncExternalBuffer fresh_sl
+
+;; Low-level Wasmtime callback marshaling helpers
+
+private ctxFromEnv = fun env: opt ptr 'C Opaque -> ptr 'C WasmHostContext.
+    /unsafe/eraseAction. /refl/bitCast (ptr 'C WasmHostContext) (env orelse unreachable)
+
+private argU32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> U32 with [/mem/Read 'C].
+    a = args orelse unreachable
+    WRT/asU32 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
+
+private argI32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> I32 with [/mem/Read 'C].
+    a = args orelse unreachable
+    WRT/asI32 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
+
+private argU64 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> U64 with [/mem/Read 'C].
+    a = args orelse unreachable
+    WRT/asU64 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
+
+private setResAt = fun results: opt ptr 'C buffer WT/TessVal, idx: USize, v: WRT/WasmVal -> () with [/mem/Write 'C].
+    when results is val r.
+        /unsafe/eraseAction. do
+            r[idx] <- WRT/toRawVal v
+
+;;; Borrow a bounds-checked slice from the active Wasm caller's default Memory 0.
+public readCallerMem0 = fun caller: opt ptr 'C Opaque, ptr_off: U32, len: U32 -> ptr 'C slice U8
+    with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+        when len == 0. return /mem/emptySlice 'C U8
+        ms = WRT/callerMemory caller "memory" orelse /ctrl/fail 'WasmMemoryError "guest missing default 'memory' export"
+        off_u = /instr/castWrap USize ptr_off
+        len_u = /instr/castWrap USize len
+        /ctrl/assert 'OutOfBounds (off_u <= ms.len and len_u <= ms.len - off_u). "guest Memory 0 slice out of bounds"
+        mp = ms.ptr orelse /ctrl/fail 'WasmMemoryError "guest Memory 0 pointer is null"
+        /unsafe/eraseAction mp[off_u ..< off_u + len_u]
+
+private runCb = fun
+    env: opt ptr 'C Opaque
+    caller: opt ptr 'C Opaque
+    err_buf: opt ptr 'C buffer U8
+    err_cap: USize
+    err_len: opt ptr 'C USize
+    body: fun ptr 'C WasmHostContext -> () with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ]
+-> Bool with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'C, /host/Interop].
+    hctx = ctxFromEnv env
+    hctx.rt.pushCaller caller
+    defer hctx.rt.popCaller ()
+    do
+        /c/c_allocator.run. fun ().
+            body hctx
+            true
+    where
+        /ctrl/Err => fun e: /ctrl/Error -> Bool. WRT/writeCallbackErr e.msg err_buf err_cap err_len
+
+;; Re-entrant Wasm32 ECS event trampoline staging (comp, ev) in guest Memory 0 scratch
+
+private wasmEventTrampoline : ErasedHandlerFn = fun
+    ctx: ptr 'C EventContext
+    entity: EntityId
+    comp_raw: opt ptr 'C Opaque
+    event_raw: ptr 'C Opaque
+    user_data: U64
+-> EventResult with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    box_p : ptr 'C WasmHandlerBox = /unsafe/eraseAction. /refl/bitCast (ptr 'C WasmHandlerBox) (/instr/castWrap USize user_data)
+    hctx : ptr 'C WasmHostContext = /unsafe/eraseAction. /refl/bitCast (ptr 'C WasmHostContext) box_p.host_ctx
+    slot_p = hctx.findGuestSlotPtr box_p.guest_id orelse /ctrl/fail 'InvalidState "Wasm event handler references inactive guest"
+    gptr = slot_p.guest orelse /ctrl/fail 'InvalidState "Wasm event handler guest pointer is null"
+
+    hctx.pushEvCtx ctx
+    defer hctx.popEvCtx ()
+
+    prev_gid = hctx.current_guest_id
+    prev_oid = hctx.current_owner_id
+    hctx.current_guest_id <- box_p.guest_id
+    hctx.current_owner_id <- box_p.owner_id
+    defer do
+        hctx.current_guest_id <- prev_gid
+        hctx.current_owner_id <- prev_oid
+
+    saved_scratch = gptr.saveScratch ()
+    defer gptr.resetScratch saved_scratch
+
+    comp_addr = local U32 0
+    when comp_raw is val cp, box_p.comp_size > 0.
+        ca = gptr.allocScratch box_p.comp_size 8
+        comp_addr <- ca
+        src_sl : ptr 'C slice U8 = /unsafe/eraseAction. do
+            sb : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) cp
+            sb[0 ..< /instr/castWrap USize box_p.comp_size]
+        gptr.writeMem0 ca src_sl
+
+    ev_addr = local U32 0
+    when box_p.ev_size > 0.
+        ea = gptr.allocScratch box_p.ev_size 8
+        ev_addr <- ea
+        src_ev : ptr 'C slice U8 = /unsafe/eraseAction. do
+            sb : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) event_raw
+            sb[0 ..< /instr/castWrap USize box_p.ev_size]
+        gptr.writeMem0 ea src_ev
+
+    args_arr = local [
+        WRT/valU32 box_p.guest_slot
+        WRT/valU64 (entity.raw ())
+        WRT/valU32 comp_addr
+        WRT/valU32 ev_addr
+    ]
+    res_arr = local [WRT/valU32 0]
+    disp_name : ptr 'Constant slice U8 = if gptr.hasExport "kit_dispatch_event".
+        "kit_dispatch_event"
+    else
+        "mosaic_dispatch_event"
+    /c/c_allocator.run. fun ().
+        gptr.call disp_name args_arr[0 ..< 4] res_arr[0 ..< 1]
+
+    when comp_raw is val cp, box_p.comp_size > 0.
+        dst_sl : ptr 'C slice U8 = /unsafe/eraseAction. do
+            db : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) cp
+            db[0 ..< /instr/castWrap USize box_p.comp_size]
+        gptr.readMem0 comp_addr dst_sl
+
+    when box_p.ev_size > 0.
+        dst_ev : ptr 'C slice U8 = /unsafe/eraseAction. do
+            db : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) event_raw
+            db[0 ..< /instr/castWrap USize box_p.ev_size]
+        gptr.readMem0 ev_addr dst_ev
+
+    Ecs/eventResultFromU32 (WRT/asU32 res_arr[0])
+
+;; "kit.ecs" host callbacks
+
+private cbEcsActiveWorld : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valU32 ((hctx.world.worldId ()).raw ()))
+
+private cbEcsRegisterComponent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+        cid = hctx.world.registerComponentRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbEcsRegisterResource : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+        rid = hctx.world.registerResourceRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
+        setResAt res 0 (WRT/valU32 (rid.raw ()))
+
+private cbEcsRegisterEvent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+        eid = hctx.world.registerEventRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
+        setResAt res 0 (WRT/valU32 (eid.raw ()))
+
+private cbEcsRegisterRelation : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+        kind : RelationKind = if argU32 args 2 == 1. .multi else .exclusive
+        rel = hctx.world.registerRelation nm kind
+        setResAt res 0 (WRT/valU32 (rel.id.raw ()))
+        setResAt res 1 (WRT/valU32 (if rel.kind == .multi. 1 else 0))
+
+private cbEcsSpawn : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        e = match hctx.activeEvCtx ().
+            val ctx => ctx.spawn ()
+            null => hctx.world.spawn ()
+        setResAt res 0 (WRT/valU64 (e.raw ()))
+
+private cbEcsDespawn : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        e = EntityId (argU64 args 0)
+        match hctx.activeEvCtx ().
+            val ctx => ctx.despawn e
+            null => hctx.world.despawn e
+
+private cbEcsAddRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+        data = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+        match hctx.activeEvCtx ().
+            val ctx => ctx.addRaw e cid data
+            null => hctx.world.addRaw e cid data
+
+private cbEcsRemoveRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+        match hctx.activeEvCtx ().
+            val ctx => ctx.removeRaw e cid
+            null => hctx.world.removeRaw e cid
+
+private cbEcsReadRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+        out_buf = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+        n = hctx.world.readCompRaw e cid out_buf
+        setResAt res 0 (WRT/valU32 n)
+
+private cbEcsWriteRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+        data = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+        ok = hctx.world.writeCompRaw e cid data
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsHasComp : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+        ok = match hctx.activeEvCtx ().
+            val ctx => ctx.hasCompId e cid
+            null => hctx.world.hasCompId e cid
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsGetCompOffset : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+        off = match hctx.activeEvCtx ().
+            val ctx => ctx.getCompOffset e cid
+            null => hctx.world.getCompOffset e cid
+        setResAt res 0 (WRT/valU32 off)
+
+private cbEcsInsertResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        rid = ResourceId (argU32 args 0)
+        data = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+        hctx.ensureEcsHeadroom 4096
+        hctx.world.insertResourceRaw rid data
+
+private cbEcsReadResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        rid = ResourceId (argU32 args 0)
+        out_buf = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+        copied = match hctx.world.readResourceRaw rid.
+            val src => if src.len == 0.
+                U32 0
+            else do
+                /ctrl/assert 'BufferTooSmall (out_buf.len >= src.len). "readResourceRaw buffer too small"
+                /mem/move out_buf[0 ..< src.len] src
+                /instr/castWrap U32 src.len
+            null => U32 0
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbEcsRemoveResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        ok = hctx.world.removeResourceId (ResourceId (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsHasResource : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        ok = hctx.world.hasResourceId (ResourceId (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsGetResourceOffset : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        off = hctx.world.getResourceOffset (ResourceId (argU32 args 0))
+        setResAt res 0 (WRT/valU32 off)
+
+private unpackRel = fun id_u32: U32, kind_u32: U32 -> Relation.
+    Relation{
+        .id = RelationId id_u32
+        .kind = if kind_u32 == 1. .multi else .exclusive
+    }
+
+private cbEcsLink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+        dst = EntityId (argU64 args 3)
+        match hctx.activeEvCtx ().
+            val ctx => ctx.link src rel dst
+            null => hctx.world.link src rel dst
+
+private cbEcsUnlink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+        dst = EntityId (argU64 args 3)
+        match hctx.activeEvCtx ().
+            val ctx => ctx.unlink src rel dst
+            null => hctx.world.unlink src rel dst
+
+private cbEcsUnlinkAll : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+        match hctx.activeEvCtx ().
+            val ctx => ctx.unlinkAll src rel
+            null => hctx.world.unlinkAll src rel
+
+private cbEcsTargetOf : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+        tgt = match hctx.activeEvCtx ().
+            val ctx => ctx.targetOf src rel
+            null => hctx.world.targetOf src rel
+        match tgt.
+            val e => do
+                setResAt res 0 (WRT/valU64 (e.raw ()))
+                setResAt res 1 (WRT/valU32 1)
+            null => do
+                setResAt res 0 (WRT/valU64 0)
+                setResAt res 1 (WRT/valU32 0)
+
+private cbEcsHasEdge : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+        dst = EntityId (argU64 args 3)
+        ok = match hctx.activeEvCtx ().
+            val ctx => ctx.hasEdge src rel dst
+            null => hctx.world.hasEdge src rel dst
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsFlush : WT/TessHostCallback = fun env, caller, _a, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        hctx.ensureEcsHeadroom 65536
+        hctx.world.flush ()
+
+private cbEcsIsAlive : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        e = EntityId (argU64 args 0)
+        ok = match hctx.activeEvCtx ().
+            val ctx => ctx.isAlive e
+            null => hctx.world.isAlive e
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsEntityCount : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valU32 (hctx.world.entityCount ()))
+
+private cbEcsQueryBegin : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        ;; Wasm32 layout of `QuerySpec` (92 bytes):
+        ;; n_comps@0, c0@4, c1@8, c2@12, c3@16,
+        ;; with_ids.buffer@20..52, with_ids.count@52,
+        ;; without_ids.buffer@56..88, without_ids.count@88.
+        raw = readCallerMem0 caller (argU32 args 0) 92
+        flt = local QueryFilter.none
+        nw = /bits/readLeU32 raw 52
+        i = local USize 0
+        while i < /instr/castWrap USize nw, i < 8.
+            flt <- flt.withCompId (ComponentId (/bits/readLeU32 raw (20 + i * 4)))
+            i <- i + 1
+        nwo = /bits/readLeU32 raw 88
+        j = local USize 0
+        while j < /instr/castWrap USize nwo, j < 8.
+            flt <- flt.withoutCompId (ComponentId (/bits/readLeU32 raw (56 + j * 4)))
+            j <- j + 1
+        spec = QuerySpec{
+            .n_comps = /bits/readLeU32 raw 0
+            .c0 = ComponentId (/bits/readLeU32 raw 4)
+            .c1 = ComponentId (/bits/readLeU32 raw 8)
+            .c2 = ComponentId (/bits/readLeU32 raw 12)
+            .c3 = ComponentId (/bits/readLeU32 raw 16)
+            .filter = flt
+        }
+        qh = hctx.cursors.begin spec
+        setResAt res 0 (WRT/valU32 qh)
+
+private cbEcsQueryNext : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        ;; `sret` return for `opt ChunkDesc` (28 bytes: 6x U32 ChunkDesc @0..24 + tag U8 @24).
+        sret_ptr = argU32 args 0
+        qh = argU32 args 1
+        out_sl = readCallerMem0 caller sret_ptr 28
+        match hctx.cursors.next hctx.world qh.
+            val ch => do
+                /bits/writeLeU32 out_sl 0 ch.entities_off
+                /bits/writeLeU32 out_sl 4 ch.col0_off
+                /bits/writeLeU32 out_sl 8 ch.col1_off
+                /bits/writeLeU32 out_sl 12 ch.col2_off
+                /bits/writeLeU32 out_sl 16 ch.col3_off
+                /bits/writeLeU32 out_sl 20 ch.count
+                out_sl[24] <- 1
+                out_sl[25] <- 0
+                out_sl[26] <- 0
+                out_sl[27] <- 0
+            null => /mem/fill out_sl 0
+
+private cbEcsQueryEnd : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        hctx.cursors.end (argU32 args 0)
+
+;; "kit.ecs.slab" host callback (returns 0 on Wasm32: base of imported `"kit"/"ecs"` linear memory)
+
+private cbSlabBaseAddr : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun _hctx.
+        setResAt res 0 (WRT/valU64 0)
+
+;; "kit.events" host callbacks
+
+private cbEventsOnEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        cid = ComponentId (argU32 args 0)
+        eid = EventId (argU32 args 1)
+        prio = argI32 args 2
+        slot = argU32 args 3
+        comp_sz = argU32 args 4
+        ev_sz = argU32 args 5
+
+        box_p = /mem/create 'C WasmHandlerBox
+        box_p.* <- WasmHandlerBox{
+            .host_ctx = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) hctx
+            .guest_id = hctx.current_guest_id
+            .owner_id = hctx.current_owner_id
+            .guest_slot = slot
+            .comp_size = comp_sz
+            .ev_size = ev_sz
+        }
+        hctx.wasm_handlers.append box_p
+        ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize box_p)
+        hctx.world.onEventRawOwned cid eid prio wasmEventTrampoline ud hctx.current_owner_id
+
+private cbEventsFireRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        eid = EventId (argU32 args 0)
+        tgt = EntityId (argU64 args 1)
+        pay_off = argU32 args 2
+        pay_len = argU32 args 3
+        prop_off = argU32 args 4
+        prop_len = argU32 args 5
+
+        prop_raw = readCallerMem0 caller prop_off prop_len
+        wp = local WirePropagation{}
+        /unsafe/eraseAction. /mem/copyFromBytes @wp prop_raw
+        prop = Ecs/unpackPropagation wp
+
+        ;; Copy payload out of guest Memory 0 before firing (re-entrant Wasm calls may grow Memory 0)
+        pay_copy = local (/mem/ArrayList 'C U8).empty
+        defer pay_copy.deinit ()
+        when pay_len > 0.
+            src_pay = readCallerMem0 caller pay_off pay_len
+            pay_copy.appendSlice src_pay
+
+        ev_res = match hctx.activeEvCtx ().
+            val ctx => ctx.fireRaw eid tgt (pay_copy.slice ()) prop
+            null => hctx.world.fireRaw eid tgt (pay_copy.slice ()) prop
+
+        ;; Write mutated payload back into guest Memory 0 (re-fetching slice in case memory grew)
+        when pay_len > 0.
+            dst_pay = readCallerMem0 caller pay_off pay_len
+            /mem/move dst_pay (pay_copy.slice ())
+
+        setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
+
+;; "kit.time" host callbacks
+
+private cbTimeDelta : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.time.dt)
+
+private cbTimeElapsed : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valF64 hctx.time.elapsed)
+
+private cbTimeFrame : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valU64 hctx.time.frame)
+
+private cbTimeNowNs : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valI64 (/instr/castWrap I64 hctx.time.now_ns))
+
+;; "kit.input" host callbacks
+
+private cbInputKeyDown : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        ok = hctx.input.isKeyDown (/instr/castWrap U16 (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbInputKeyPressed : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        ok = hctx.input.isKeyPressed (/instr/castWrap U16 (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbInputMouseX : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.input.mouse_x)
+
+private cbInputMouseY : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.input.mouse_y)
+
+private cbInputMouseDown : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        ok = hctx.input.isMouseDown (/instr/castWrap U8 (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbInputScrollY : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.input.scroll_y)
+
+private resolvePolicySpec = fun
+    hctx: ptr 'C WasmHostContext
+    mod_id: ptr $Rm slice U8
+    meta_pol: Ecs/PermissionPolicy
+    fallback_buf: ptr $Rf (/ext/PolicySpec 'C)
+-> ptr 'C (/ext/PolicySpec 'C) with [
+    /mem/Read Rm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /ctrl/Err
+].
+    when hctx.findModPolicy mod_id is val existing. return existing
+    fallback_buf.deinit ()
+    fallback_buf.* <- if meta_pol.allow_gpu. fullHostPolicy () else baseModPolicy ()
+    /unsafe/eraseAction. /refl/bitCast (ptr 'C (/ext/PolicySpec 'C)) fallback_buf
+
+;;; Configure a Layer 1 `EnvBuilder 'C` for standard Layer 2 capabilities plus any `extra_env_fn` hook.
+public configureKitEnv = fun
+    env: ptr 'C (EvB/EnvBuilder 'C)
+    hctx: ptr 'C WasmHostContext
+    policy: ptr 'C (/ext/PolicySpec 'C)
+    wire_plan: opt ptr 'C (Mod/AbiWirePlan 'C)
+    consumer_mf: opt ptr 'C (/ext/AbiManifest 'C)
+-> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+    env_p : opt ptr 'C Opaque = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) hctx
+    empty_k = local [U8 0]
+    ek = empty_k[0 ..< 0]
+
+    when policy.allow_tess_hook.
+        env.attachHooks hctx.hook_bridge
+
+    ;; Apply explicit deny/mock rules from `policy` first
+    ci = local USize 0
+    while ci < policy.cap_rules.len ().
+        cr = policy.cap_rules.getPtr ci catch unreachable
+        cname = cr.abi_name.slice ()
+        match cr.policy.
+            .deny => env.deny cname (cr.reason.slice ())
+            .mock => env.mock cname
+            _ => ()
+        ci <- ci + 1
+
+    ;; Apply memory policy for `("kit", "ecs")`
+    match policy.findMemRule "kit" "ecs".
+        val mr => match mr.policy.
+            .deny => env.denyMemory "kit" "ecs" (mr.reason.slice ())
+            .attenuate => do
+                env.provideMemory "kit" "ecs" hctx.ecs_mem_id mr.max_access null
+                env.attenuateMemory "kit" "ecs" mr.max_access
+            _ => do
+                mx : opt U32 = if mr.has_max_pages. mr.max_pages else null
+                env.provideMemory "kit" "ecs" hctx.ecs_mem_id mr.max_access mx
+        null => env.denyMemory "kit" "ecs" "ECS shared memory not granted"
+
+    ;; "kit.ecs"
+    when isCapPermitted policy "kit.ecs".
+        p_i32 = local [k_i32]
+        p_i64 = local [k_i64]
+        p_u64_u32 = local [k_i64, k_i32]
+        p_reg = local [k_i32, k_i32, k_i64, k_i32, k_i32]
+        p_reg_rel = local [k_i32, k_i32, k_i32]
+        r_rel = local [k_i32, k_i32]
+        p_add = local [k_i64, k_i32, k_i32, k_i32]
+        p_res_rw = local [k_i32, k_i32, k_i32]
+        p_link = local [k_i64, k_i32, k_i32, k_i64]
+        p_unla = local [k_i64, k_i32, k_i32]
+        r_opt_ent = local [k_i64, k_i32]
+        p_qnext = local [k_i32, k_i32]
+
+        env.provideFunc "kit.ecs" "activeWorld" ek p_i32[0 ..< 1] cbEcsActiveWorld env_p
+        env.provideFunc "kit.ecs" "registerComponent" p_reg[0 ..< 5] p_i32[0 ..< 1] cbEcsRegisterComponent env_p
+        env.provideFunc "kit.ecs" "registerResource" p_reg[0 ..< 5] p_i32[0 ..< 1] cbEcsRegisterResource env_p
+        env.provideFunc "kit.ecs" "registerEvent" p_reg[0 ..< 5] p_i32[0 ..< 1] cbEcsRegisterEvent env_p
+        env.provideFunc "kit.ecs" "registerRelation" p_reg_rel[0 ..< 3] r_rel[0 ..< 2] cbEcsRegisterRelation env_p
+        env.provideFunc "kit.ecs" "spawn" ek p_i64[0 ..< 1] cbEcsSpawn env_p
+        env.provideFunc "kit.ecs" "despawn" p_i64[0 ..< 1] ek cbEcsDespawn env_p
+        env.provideFunc "kit.ecs" "addRaw" p_add[0 ..< 4] ek cbEcsAddRaw env_p
+        env.provideFunc "kit.ecs" "removeRaw" p_u64_u32[0 ..< 2] ek cbEcsRemoveRaw env_p
+        env.provideFunc "kit.ecs" "readRaw" p_add[0 ..< 4] p_i32[0 ..< 1] cbEcsReadRaw env_p
+        env.provideFunc "kit.ecs" "writeRaw" p_add[0 ..< 4] p_i32[0 ..< 1] cbEcsWriteRaw env_p
+        env.provideFunc "kit.ecs" "hasComp" p_u64_u32[0 ..< 2] p_i32[0 ..< 1] cbEcsHasComp env_p
+        env.provideFunc "kit.ecs" "getCompOffset" p_u64_u32[0 ..< 2] p_i32[0 ..< 1] cbEcsGetCompOffset env_p
+        env.provideFunc "kit.ecs" "insertResourceRaw" p_res_rw[0 ..< 3] ek cbEcsInsertResourceRaw env_p
+        env.provideFunc "kit.ecs" "readResourceRaw" p_res_rw[0 ..< 3] p_i32[0 ..< 1] cbEcsReadResourceRaw env_p
+        env.provideFunc "kit.ecs" "removeResourceRaw" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsRemoveResourceRaw env_p
+        env.provideFunc "kit.ecs" "hasResource" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsHasResource env_p
+        env.provideFunc "kit.ecs" "getResourceOffset" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsGetResourceOffset env_p
+        env.provideFunc "kit.ecs" "link" p_link[0 ..< 4] ek cbEcsLink env_p
+        env.provideFunc "kit.ecs" "unlink" p_link[0 ..< 4] ek cbEcsUnlink env_p
+        env.provideFunc "kit.ecs" "unlinkAll" p_unla[0 ..< 3] ek cbEcsUnlinkAll env_p
+        env.provideFunc "kit.ecs" "targetOf" p_unla[0 ..< 3] r_opt_ent[0 ..< 2] cbEcsTargetOf env_p
+        env.provideFunc "kit.ecs" "hasEdge" p_link[0 ..< 4] p_i32[0 ..< 1] cbEcsHasEdge env_p
+        env.provideFunc "kit.ecs" "flush" ek ek cbEcsFlush env_p
+        env.provideFunc "kit.ecs" "isAlive" p_i64[0 ..< 1] p_i32[0 ..< 1] cbEcsIsAlive env_p
+        env.provideFunc "kit.ecs" "entityCount" ek p_i32[0 ..< 1] cbEcsEntityCount env_p
+        env.provideFunc "kit.ecs" "queryBegin" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsQueryBegin env_p
+        env.provideFunc "kit.ecs" "queryNext" p_qnext[0 ..< 2] ek cbEcsQueryNext env_p
+        env.provideFunc "kit.ecs" "queryEnd" p_i32[0 ..< 1] ek cbEcsQueryEnd env_p
+
+    ;; "kit.ecs.slab"
+    when isCapPermitted policy "kit.ecs.slab".
+        r_i64 = local [k_i64]
+        env.provideFunc "kit.ecs.slab" "slabBaseAddr" ek r_i64[0 ..< 1] cbSlabBaseAddr env_p
+
+    ;; "kit.events"
+    when isCapPermitted policy "kit.events".
+        p_on = local [k_i32, k_i32, k_i32, k_i32, k_i32, k_i32]
+        p_fire = local [k_i32, k_i64, k_i32, k_i32, k_i32, k_i32]
+        r_i32 = local [k_i32]
+        env.provideFunc "kit.events" "onEvent" p_on[0 ..< 6] ek cbEventsOnEvent env_p
+        env.provideFunc "kit.events" "fireRaw" p_fire[0 ..< 6] r_i32[0 ..< 1] cbEventsFireRaw env_p
+
+    ;; "kit.time"
+    when isCapPermitted policy "kit.time".
+        r_f32 = local [k_f32]
+        r_f64 = local [k_f64]
+        r_i64 = local [k_i64]
+        env.provideFunc "kit.time" "deltaSeconds" ek r_f32[0 ..< 1] cbTimeDelta env_p
+        env.provideFunc "kit.time" "elapsedSeconds" ek r_f64[0 ..< 1] cbTimeElapsed env_p
+        env.provideFunc "kit.time" "frameNumber" ek r_i64[0 ..< 1] cbTimeFrame env_p
+        env.provideFunc "kit.time" "nowNs" ek r_i64[0 ..< 1] cbTimeNowNs env_p
+
+    ;; "kit.input"
+    when isCapPermitted policy "kit.input".
+        p_i32 = local [k_i32]
+        r_f32 = local [k_f32]
+        env.provideFunc "kit.input" "isKeyDown" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputKeyDown env_p
+        env.provideFunc "kit.input" "isKeyPressed" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputKeyPressed env_p
+        env.provideFunc "kit.input" "mouseX" ek r_f32[0 ..< 1] cbInputMouseX env_p
+        env.provideFunc "kit.input" "mouseY" ek r_f32[0 ..< 1] cbInputMouseY env_p
+        env.provideFunc "kit.input" "isMouseDown" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputMouseDown env_p
+        env.provideFunc "kit.input" "scrollY" ek r_f32[0 ..< 1] cbInputScrollY env_p
+
+    ;; Optional Layer 3 engine capabilities (e.g. Mosaic's `"mosaic.render"`).
+    when hctx.extra_env_fn is val hook_fn.
+        hook_fn env policy hctx.extra_env_user_data
+
+    ;; Apply Tier-1 DAG cross-guest capability routes via `EnvBuilder.wireCapabilityFromGuest`
+    when wire_plan is val wp, consumer_mf is val cmf.
+        ri = local USize 0
+        while ri < wp.len ().
+            rt_e = wp.routes.getPtr ri catch unreachable
+            when rt_e.provider_guest_id != 0.
+                when
+                    hctx.findGuestSlotPtr rt_e.provider_guest_id is val prov_slot
+                    prov_slot.guest is val pg
+                .
+                    _ = env.wireCapabilityFromGuest (rt_e.abi_name.slice ()) pg cmf
+            ri <- ri + 1
+
+private instantiateRawViaEnv = fun
+    hctx: ptr 'C WasmHostContext
+    mod_id: ptr $Rm slice U8
+    wasm_bytes: ptr $Rw slice U8
+    sidecar_abi: opt ptr $Rj slice U8
+    policy: ptr 'C (/ext/PolicySpec 'C)
+    wire_plan: opt ptr 'C (Mod/AbiWirePlan 'C)
+    consumer_mf: opt ptr 'C (/ext/AbiManifest 'C)
+    owner_id: U32
+    guest_id: U32
+    env_out: ptr $Re (opt ptr 'C (EvB/EnvBuilder 'C))
+-> EvB/WasmGuest 'C with [
+    /mem/Read Rm
+    /mem/Read Rw
+    /mem/Read Rj
+    /mem/ReadWrite Re
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    env_p = /mem/create 'C (EvB/EnvBuilder 'C)
+    env_p.* <- (EvB/EnvBuilder 'C).init hctx.rt
+    unwind defer do
+        env_p.deinit ()
+        /mem/destroy env_p
+
+    configureKitEnv env_p hctx policy wire_plan consumer_mf
+
+    prev_gid = hctx.current_guest_id
+    prev_oid = hctx.current_owner_id
+    hctx.current_guest_id <- guest_id
+    hctx.current_owner_id <- owner_id
+    defer do
+        hctx.current_guest_id <- prev_gid
+        hctx.current_owner_id <- prev_oid
+
+    guest = env_p.instantiate wasm_bytes sidecar_abi owner_id
+    env_out.* <- env_p
+    guest
+
+;;; Discharge Layer 2 `/kit/mod/ModWasmBackend 'C` against `hctx` using Layer 1 `EnvBuilder`.
+public runModWasmBackend = fun
+    hctx: ptr 'C WasmHostContext
+    body: fun () -> $Out with [Mod/ModWasmBackend 'C, ...$Rest]
+-> Out with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+    ...Rest
+].
+    do body () where
+        (Mod/ModWasmBackend 'C).instantiateMod mod_id wasm_bytes abi_mf wire_plan meta_pol owner_id _dep_rank => do
+            gid = hctx.next_guest_id
+            hctx.next_guest_id <- gid + 1
+            no_sidecar : opt ptr 'Constant slice U8 = null
+            env_box = local (opt ptr 'C (EvB/EnvBuilder 'C)) null
+            fb_pol = local (/ext/PolicySpec 'C).init ()
+            defer fb_pol.deinit ()
+            pol_ptr = resolvePolicySpec hctx mod_id meta_pol @fb_pol
+            gptr = /mem/create 'C (EvB/WasmGuest 'C)
+            gptr.* <- instantiateRawViaEnv hctx mod_id wasm_bytes no_sidecar pol_ptr wire_plan abi_mf owner_id gid @env_box
+            unwind defer do
+                gptr.deinit ()
+                /mem/destroy gptr
+                when env_box is val ep.
+                    ep.deinit ()
+                    /mem/destroy ep
+
+            id_copy = local (/mem/ArrayList 'C U8).fromSlice mod_id
+            unwind defer id_copy.deinit ()
+            hctx.guests.append GuestSlot{
+                .active = true
+                .guest_id = gid
+                .owner_id = owner_id
+                .mod_id = id_copy
+                .guest = gptr
+                .env = env_box
+            }
+            hctx.hook_bridge.registerGuest gid gptr
+            gid
+
+        (Mod/ModWasmBackend 'C).callModPhase guest_id export_name => do
+            slot_p = hctx.findGuestSlotPtr guest_id orelse /ctrl/fail 'InvalidState "callModPhase: unknown guest_id"
+            gptr = slot_p.guest orelse /ctrl/fail 'InvalidState "callModPhase: guest pointer is null"
+            prev_gid = hctx.current_guest_id
+            prev_oid = hctx.current_owner_id
+            hctx.current_guest_id <- slot_p.guest_id
+            hctx.current_owner_id <- slot_p.owner_id
+            defer do
+                hctx.current_guest_id <- prev_gid
+                hctx.current_owner_id <- prev_oid
+            gptr.callVoid export_name
+
+        (Mod/ModWasmBackend 'C).callModServiceI32 guest_id export_name arg0 arg1 => do
+            slot_p = hctx.findGuestSlotPtr guest_id orelse /ctrl/fail 'InvalidState "callModServiceI32: unknown guest_id"
+            gptr = slot_p.guest orelse /ctrl/fail 'InvalidState "callModServiceI32: guest pointer is null"
+            prev_gid = hctx.current_guest_id
+            prev_oid = hctx.current_owner_id
+            hctx.current_guest_id <- slot_p.guest_id
+            hctx.current_owner_id <- slot_p.owner_id
+            defer do
+                hctx.current_guest_id <- prev_gid
+                hctx.current_owner_id <- prev_oid
+            args_arr = local [WRT/valI32 arg0, WRT/valI32 arg1]
+            res_arr = local [WRT/valI32 0]
+            gptr.call export_name args_arr[0 ..< 2] res_arr[0 ..< 1]
+            WRT/asI32 res_arr[0]
+
+        (Mod/ModWasmBackend 'C).dropMod guest_id => do
+            when hctx.findGuestSlotPtr guest_id is val slot_p.
+                hctx.world.removeHandlersByOwner slot_p.owner_id
+                hctx.hook_bridge.unregisterGuest slot_p.guest_id
+                when slot_p.guest is val gptr.
+                    gptr.deinit ()
+                    /mem/destroy gptr
+                    slot_p.guest <- null
+                when slot_p.env is val ep.
+                    ep.deinit ()
+                    /mem/destroy ep
+                    slot_p.env <- null
+                slot_p.active <- false
+
+;;; Discharge Layer 2 `/kit/reload/GuestSwapBackend 'C` against `hctx` for atomic Wasm hot reload.
+public runGuestSwapBackend = fun
+    hctx: ptr 'C WasmHostContext
+    orch: ptr 'C (Mod/ModOrchestrator 'C)
+    body: fun () -> $Out with [Reload/GuestSwapBackend 'C, ...$Rest]
+-> Out with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+    ...Rest
+].
+    do body () where
+        (Reload/GuestSwapBackend 'C).stageWasm mod_id wasm_bytes abi_mf meta_pol owner_id _dep_rank => do
+            hctx.clearStaged ()
+            gid = hctx.next_guest_id
+            hctx.next_guest_id <- gid + 1
+            when hctx.findGuestSlotByModId mod_id is val prev_slot, prev_slot.guest is val pg.
+                rrep = local /ext/validateReload 'C (@pg.manifest) abi_mf
+                defer rrep.deinit ()
+                rrep.requireOk ()
+
+            no_sidecar : opt ptr 'Constant slice U8 = null
+            wp = orch.modWirePlan mod_id
+            env_box = local (opt ptr 'C (EvB/EnvBuilder 'C)) null
+            fb_pol = local (/ext/PolicySpec 'C).init ()
+            defer fb_pol.deinit ()
+            pol_ptr = resolvePolicySpec hctx mod_id meta_pol @fb_pol
+            sg = /mem/create 'C (EvB/WasmGuest 'C)
+            sg.* <- instantiateRawViaEnv hctx mod_id wasm_bytes no_sidecar pol_ptr wp abi_mf owner_id gid @env_box
+            hctx.staged_guest <- sg
+            hctx.staged_env <- env_box
+            hctx.staged_owner_id <- owner_id
+            hctx.staged_mod_id.clear ()
+            hctx.staged_mod_id.appendSlice mod_id
+            hctx.staged_active <- true
+            gid
+
+        (Reload/GuestSwapBackend 'C).discardStaged _staged_id => do
+            hctx.clearStaged ()
+
+        (Reload/GuestSwapBackend 'C).exportState guest_id out_buf => do
+            when hctx.findGuestSlotPtr guest_id is val slot_p, slot_p.guest is val gptr.
+                when gptr.hasExport "export_state".
+                    saved = gptr.saveScratch ()
+                    defer gptr.resetScratch saved
+                    cap : U32 = 4096
+                    buf_off = gptr.allocScratch cap 16
+                    args_arr = local [WRT/valU32 buf_off, WRT/valU32 cap]
+                    res_arr = local [WRT/valU32 0]
+                    gptr.call "export_state" args_arr[0 ..< 2] res_arr[0 ..< 1]
+                    n = WRT/asU32 res_arr[0]
+                    when n > 0, n <= cap.
+                        tmp = local [U8 0] ** 4096
+                        gptr.readMem0 buf_off tmp[0 ..< /instr/castWrap USize n]
+                        out_buf.appendSlice tmp[0 ..< /instr/castWrap USize n]
+                        return true
+            false
+
+        (Reload/GuestSwapBackend 'C).callLifecycle guest_id export_name => do
+            when hctx.findGuestSlotPtr guest_id is val slot_p, slot_p.guest is val gptr.
+                when gptr.hasExport export_name.
+                    prev_gid = hctx.current_guest_id
+                    prev_oid = hctx.current_owner_id
+                    hctx.current_guest_id <- slot_p.guest_id
+                    hctx.current_owner_id <- slot_p.owner_id
+                    defer do
+                        hctx.current_guest_id <- prev_gid
+                        hctx.current_owner_id <- prev_oid
+                    gptr.callVoid export_name
+
+        (Reload/GuestSwapBackend 'C).commitSwap _mod_id old_guest_id staged_id => do
+            /ctrl/assert 'InvalidState hctx.staged_active. "commitSwap called without staged Wasm guest"
+            sg = hctx.staged_guest orelse /ctrl/fail 'InvalidState "staged guest pointer is null"
+            when hctx.findGuestSlotPtr old_guest_id is val old_slot.
+                hctx.world.removeHandlersByOwner old_slot.owner_id
+                hctx.hook_bridge.unregisterGuest old_slot.guest_id
+                when old_slot.guest is val og.
+                    og.deinit ()
+                    /mem/destroy og
+                when old_slot.env is val old_ep.
+                    old_ep.deinit ()
+                    /mem/destroy old_ep
+                    old_slot.env <- null
+                old_slot.guest_id <- staged_id
+                old_slot.guest <- sg
+                old_slot.env <- hctx.staged_env
+                old_slot.active <- true
+                hctx.staged_active <- false
+                hctx.staged_guest <- null
+                hctx.staged_env <- null
+                hctx.hook_bridge.registerGuest staged_id sg
+                return
+
+            id_copy = local (/mem/ArrayList 'C U8).fromSlice (hctx.staged_mod_id.slice ())
+            hctx.guests.append GuestSlot{
+                .active = true
+                .guest_id = staged_id
+                .owner_id = hctx.staged_owner_id
+                .mod_id = id_copy
+                .guest = sg
+                .env = hctx.staged_env
+            }
+            hctx.staged_active <- false
+            hctx.staged_guest <- null
+            hctx.staged_env <- null
+            hctx.hook_bridge.registerGuest staged_id sg
+
+        (Reload/GuestSwapBackend 'C).importState guest_id state_bytes => do
+            when
+                state_bytes.len > 0
+                hctx.findGuestSlotPtr guest_id is val slot_p
+                slot_p.guest is val gptr
+            .
+                when gptr.hasExport "import_state".
+                    saved = gptr.saveScratch ()
+                    defer gptr.resetScratch saved
+                    n = /instr/castWrap U32 state_bytes.len
+                    buf_off = gptr.allocScratch n 16
+                    gptr.writeMem0 buf_off state_bytes
+                    args_arr = local [WRT/valU32 buf_off, WRT/valU32 n]
+                    empty_r = local [WRT/valU32 0]
+                    gptr.call "import_state" args_arr[0 ..< 2] empty_r[0 ..< 0]
+
+;;; Zero-overhead native `where` runner composing Layer 2 `KitEcs`, `KitEcsSlab`, `KitEvents`,
+;;; `KitTime`, and `KitInput` directly onto host memory.
+public NativeHostRunner = newtype struct {
+    ;;; Active simulation ECS world.
+    .world: ptr 'C World
+    ;;; Optional attached `FrameTime` state.
+    .time: opt ptr 'C FrameTime = null
+    ;;; Optional attached `InputState`.
+    .input: opt ptr 'C InputState = null
+    ;;; Owner ID assigned to native ECS event handlers.
+    .owner_id: U32 = 1
+} with
+    ;;; Initialize a `NativeHostRunner` bound to `world` and `owner_id`.
+    init = fun world: ptr 'C World, owner_id: U32 -> Self.
+        Self{ .world = world, .owner_id = owner_id }
+
+    ;;; Attach `FrameTime` for `runTime` / `runAll`.
+    attachTime = fun self: ptr $R Self, t: ptr 'C FrameTime -> () with [/mem/Write R].
+        self.time <- t
+
+    ;;; Attach `InputState` for `runInput` / `runAll`.
+    attachInput = fun self: ptr $R Self, inp: ptr 'C InputState -> () with [/mem/Write R].
+        self.input <- inp
+
+    ;;; Update the owner ID assigned to newly registered native event handlers.
+    setOwnerId = fun self: ptr $R Self, owner_id: U32 -> () with [/mem/Write R].
+        self.owner_id <- owner_id
+
+    ;;; Discharge `[KitEcs, KitEcsSlab]` directly against `self.world`.
+    runWorld = fun
+        self: ptr 'C Self
+        body: fun () -> $O with [Ecs/KitEcs, Ecs/KitEcsSlab, ...$Rest]
+    -> O with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err, ...Rest].
+        Ecs/runWithWorldAndSlab self.world body
+
+    ;;; Discharge `KitEvents` directly against `self.world`.
+    runEvents = fun
+        self: ptr 'C Self
+        body: fun () -> $O with [Ecs/KitEvents, ...$Rest]
+    -> O with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+        ...Rest
+    ].
+        Ecs/runEventsWithWorld self.world self.owner_id body
+
+    ;;; Discharge `KitTime` directly against `self.time`.
+    runTime = fun
+        self: ptr $R Self
+        body: fun () -> $O with [AppMod/KitTime, ...$Rest]
+    -> O with [/mem/Read R, /mem/Read 'C, /ctrl/Err, ...Rest].
+        tp = self.time orelse /ctrl/fail 'InvalidState "NativeHostRunner missing FrameTime attachment"
+        AppMod/runWithFrameTime tp body
+
+    ;;; Discharge `KitInput` directly against `self.input`.
+    runInput = fun
+        self: ptr $R Self
+        body: fun () -> $O with [Win/KitInput, ...$Rest]
+    -> O with [/mem/Read R, /mem/Read 'C, /ctrl/Err, ...Rest].
+        ip = self.input orelse /ctrl/fail 'InvalidState "NativeHostRunner missing InputState attachment"
+        Win/runWithInputState ip body
+
+    ;;; Discharge all standard Layer 2 SDK effects (`KitEcs`, `KitEcsSlab`, `KitEvents`, `KitTime`, `KitInput`).
+    runAll = fun
+        self: ptr 'C Self
+        body: fun () -> $O with [
+            Ecs/KitEcs
+            Ecs/KitEcsSlab
+            Ecs/KitEvents
+            AppMod/KitTime
+            Win/KitInput
+            ...$Rest
+        ]
+    -> O with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+        ...Rest
+    ].
+        self.runWorld. fun ().
+            self.runEvents. fun ().
+                self.runTime. fun ().
+                    self.runInput body
+
+;;; Heap-pinned state owned by `WasmHost`.
+public WasmHostState = struct {
+    ;;; Wasmtime runtime instance.
+    .rt: WRT/WasmRuntime
+    ;;; Wasmtime memory ID backing `("kit", "ecs")`.
+    .ecs_mem_id: U32
+    ;;; Concrete Layer 2 `App 'C 'C` (`MetaWorld`, `HookRegistry`, `AssetServer`, `ModOrchestrator`).
+    .app: App
+    ;;; Primary simulation ECS world backed by `ecs_mem_id`.
+    .world: World
+    ;;; Per-frame timing snapshot.
+    .time: FrameTime
+    ;;; Portable keyboard/mouse input state.
+    .input: InputState
+    ;;; Shared Hook Chain bridge between native and Wasm guests.
+    .hook_bridge: opt ptr 'C EvB/HookHostBridge = null
+    ;;; Wasmtime callback & lifecycle host context.
+    .host_ctx: opt ptr 'C WasmHostContext = null
+    ;;; Trusted native SDK effect runner.
+    .native_runner: opt ptr 'C NativeHostRunner = null
+    ;;; Optional live Wasm guest hot reloader.
+    .reloader: opt ptr 'C (Reload/GuestReloader 'C) = null
+    ;;; Optional live `.tesspack` asset hot reloader.
+    .asset_reloader: opt ptr 'C (Reload/AssetReloader 'C) = null
+}
+
+;;; Unified Layer 2 native Wasmtime + ECS + Mod + Asset + Hot-Reload host container.
+public WasmHost = newtype struct {
+    ;;; Heap-allocated host state in `'C`.
+    .state: opt ptr 'C WasmHostState = null
+} with
+    ;;; Initialize a `WasmHost` with default 16..1024 Wasm pages for the shared `("kit", "ecs")` memory.
+    init = fun () -> Self with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        initWithPages default_ecs_initial_pages default_ecs_max_pages
+
+    ;;; Initialize a `WasmHost` with explicit initial and max Wasm 64 KiB page counts for `("kit", "ecs")`.
+    initWithPages = fun initial_pages: U32, max_pages: U32 -> Self with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        st = /mem/create 'C WasmHostState
+        unwind defer /mem/destroy st
+
+        err_b = local (/mem/ArrayList 'C U8).empty
+        defer err_b.deinit ()
+        rt = WRT/WasmRuntime.init @err_b orelse /ctrl/fail 'WasmRuntimeError "failed to initialize Wasmtime runtime"
+
+        app = App.init 60
+        st.* <- WasmHostState{
+            .rt = rt
+            .ecs_mem_id = 0
+            .app = app
+            .world = World{ .state = null }
+            .time = FrameTime{}
+            .input = InputState{}
+            .hook_bridge = null
+            .host_ctx = null
+            .native_runner = null
+            .reloader = null
+            .asset_reloader = null
+        }
+
+        mem_id = (@st.rt).createMemory initial_pages true max_pages @err_b orelse /ctrl/fail 'WasmMemoryError "failed to create shared ECS Wasm memory"
+        st.ecs_mem_id <- mem_id
+        ms = (@st.rt).memoryData mem_id orelse /ctrl/fail 'WasmMemoryError "failed to inspect shared ECS Wasm memory"
+        mp = ms.ptr orelse /ctrl/fail 'WasmMemoryError "shared ECS Wasm memory pointer is null"
+        ecs_sl : ptr 'C slice U8 = /unsafe/eraseAction mp[0 ..< ms.len]
+        st.world <- World.initWithBuffer WorldId.sim_first ecs_sl
+
+        hb = /mem/create 'C EvB/HookHostBridge
+        hb.* <- EvB/HookHostBridge.init @st.rt ((@st.app).hooksPtr ())
+        st.hook_bridge <- hb
+
+        hctx = /mem/create 'C WasmHostContext
+        hctx.* <- WasmHostContext{
+            .rt = @st.rt
+            .hook_bridge = hb
+            .world = @st.world
+            .ecs_mem_id = mem_id
+            .time = @st.time
+            .input = @st.input
+        }
+        st.host_ctx <- hctx
+
+        nr = /mem/create 'C NativeHostRunner
+        nr.* <- NativeHostRunner.init @st.world 1
+        nr.attachTime @st.time
+        nr.attachInput @st.input
+        st.native_runner <- nr
+
+        Self{ .state = st }
+
+    ;;; Initialize the attached `/kit/reload/GuestReloader 'C` using ambient `/time/Clock`.
+    initReloader = fun self: ptr $R Self, cfg: Reload/GuestReloaderConfig -> ptr 'C (Reload/GuestReloader 'C)
+        with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /time/Clock, /ctrl/Err].
+            st = self.statePtr ()
+            when st.reloader is val old_r.
+                old_r.deinit ()
+                /mem/destroy old_r
+                st.reloader <- null
+            r = /mem/create 'C (Reload/GuestReloader 'C)
+            r.* <- (Reload/GuestReloader 'C).init cfg
+            st.reloader <- r
+            r
+
+    ;;; Initialize the attached `/kit/reload/AssetReloader 'C` using ambient `/time/Clock`.
+    initAssetReloader = fun self: ptr $R Self, cfg: Reload/AssetReloaderConfig -> ptr 'C (Reload/AssetReloader 'C)
+        with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /time/Clock, /ctrl/Err].
+            st = self.statePtr ()
+            when st.asset_reloader is val old_ar.
+                old_ar.deinit ()
+                /mem/destroy old_ar
+                st.asset_reloader <- null
+            ar = /mem/create 'C (Reload/AssetReloader 'C)
+            ar.* <- (Reload/AssetReloader 'C).init cfg
+            st.asset_reloader <- ar
+            ar
+
+    ;;; Release all guests, reloaders, ECS world, app subsystems, and Wasmtime runtime.
+    deinit = fun self: ptr $R Self -> ()
+        with [/mem/ReadWrite R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+            when self.state is val st.
+                when st.asset_reloader is val ar.
+                    ar.deinit ()
+                    /mem/destroy ar
+                    st.asset_reloader <- null
+                when st.reloader is val r.
+                    r.deinit ()
+                    /mem/destroy r
+                    st.reloader <- null
+                when st.native_runner is val nr.
+                    /mem/destroy nr
+                    st.native_runner <- null
+                when st.host_ctx is val hctx.
+                    hctx.deinit ()
+                    /mem/destroy hctx
+                    st.host_ctx <- null
+                when st.hook_bridge is val hb.
+                    hb.deinit ()
+                    /mem/destroy hb
+                    st.hook_bridge <- null
+                (@st.world).deinit () catch ()
+                (@st.app).deinit () catch ()
+                (@st.rt).deinit ()
+                /mem/destroy st
+                self.state <- null
+
+    ;;; Borrow the heap-pinned `WasmHostState`.
+    statePtr = fun self: ptr $R Self -> ptr 'C WasmHostState with [/mem/Read R, /ctrl/Err].
+        self.state orelse /ctrl/fail 'InvalidState "WasmHost is uninitialized or already deinited"
+
+    ;;; Borrow the simulation `World 'C 'C`.
+    world = fun self: ptr $R Self -> ptr 'C World with [/mem/Read R, /ctrl/Err].
+        @(self.statePtr ()).world
+
+    ;;; Borrow the concrete Layer 2 `App 'C 'C`.
+    app = fun self: ptr $R Self -> ptr 'C App with [/mem/Read R, /ctrl/Err].
+        @(self.statePtr ()).app
+
+    ;;; Borrow the Host `MetaWorld`.
+    metaWorld = fun self: ptr $R Self -> ptr 'C HostMetaWorld with [
+        /mem/Read R
+        /mem/Read 'C
+        /ctrl/Err
+    ].
+        (@(self.statePtr ()).app).metaPtr ()
+
+    ;;; Borrow the shared Layer 1 `HookRegistry 'C`.
+    hooks = fun self: ptr $R Self -> ptr 'C (/ext/HookRegistry 'C) with [
+        /mem/Read R
+        /mem/Read 'C
+        /ctrl/Err
+    ].
+        (@(self.statePtr ()).app).hooksPtr ()
+
+    ;;; Borrow the Layer 2 `AssetServer 'C`.
+    assets = fun self: ptr $R Self -> ptr 'C (Asset/AssetServer 'C) with [
+        /mem/Read R
+        /mem/Read 'C
+        /ctrl/Err
+    ].
+        (@(self.statePtr ()).app).assetsPtr ()
+
+    ;;; Borrow the Layer 2 `ModOrchestrator 'C`.
+    orchestrator = fun self: ptr $R Self -> ptr 'C (Mod/ModOrchestrator 'C) with [
+        /mem/Read R
+        /mem/Read 'C
+        /ctrl/Err
+    ].
+        (@(self.statePtr ()).app).orchestratorPtr ()
+
+    ;;; Borrow the initialized `GuestReloader 'C`.
+    reloader = fun self: ptr $R Self -> ptr 'C (Reload/GuestReloader 'C) with [
+        /mem/Read R
+        /mem/Read 'C
+        /ctrl/Err
+    ].
+        (self.statePtr ()).reloader orelse /ctrl/fail 'InvalidState "WasmHost reloader not initialized (call initReloader first)"
+
+    ;;; Borrow the initialized `AssetReloader 'C`.
+    assetReloader = fun self: ptr $R Self -> ptr 'C (Reload/AssetReloader 'C) with [
+        /mem/Read R
+        /mem/Read 'C
+        /ctrl/Err
+    ].
+        (self.statePtr ()).asset_reloader orelse /ctrl/fail 'InvalidState "WasmHost asset reloader not initialized (call initAssetReloader first)"
+
+    ;;; Borrow the underlying `WasmRuntime`.
+    runtime = fun self: ptr $R Self -> ptr 'C WRT/WasmRuntime with [/mem/Read R, /ctrl/Err].
+        @(self.statePtr ()).rt
+
+    ;;; Borrow the `HookHostBridge`.
+    hookBridge = fun self: ptr $R Self -> ptr 'C EvB/HookHostBridge with [
+        /mem/Read R
+        /mem/Read 'C
+        /ctrl/Err
+    ].
+        (self.statePtr ()).hook_bridge orelse /ctrl/fail 'InvalidState "WasmHost missing HookHostBridge"
+
+    ;;; Borrow the `WasmHostContext`.
+    hostContext = fun self: ptr $R Self -> ptr 'C WasmHostContext with [
+        /mem/Read R
+        /mem/Read 'C
+        /ctrl/Err
+    ].
+        (self.statePtr ()).host_ctx orelse /ctrl/fail 'InvalidState "WasmHost missing WasmHostContext"
+
+    ;;; Borrow the per-frame `FrameTime`.
+    time = fun self: ptr $R Self -> ptr 'C FrameTime with [/mem/Read R, /ctrl/Err].
+        @(self.statePtr ()).time
+
+    ;;; Borrow the portable `InputState`.
+    input = fun self: ptr $R Self -> ptr 'C InputState with [/mem/Read R, /ctrl/Err].
+        @(self.statePtr ()).input
+
+    ;;; Borrow the `NativeHostRunner`.
+    nativeRunner = fun self: ptr $R Self -> ptr 'C NativeHostRunner with [
+        /mem/Read R
+        /mem/Read 'C
+        /ctrl/Err
+    ].
+        (self.statePtr ()).native_runner orelse /ctrl/fail 'InvalidState "WasmHost missing NativeHostRunner"
+
+    ;;; Register an extra Layer 3 capability callback invoked during `EnvBuilder` setup.
+    setExtraEnvHook = fun
+        self: ptr $R Self
+        hook_fn: opt ExtraEnvConfigFn
+        user_data: opt ptr 'C Opaque
+    -> () with [/mem/Read R, /mem/ReadWrite 'C, /ctrl/Err].
+        (self.hostContext ()).setExtraEnvHook hook_fn user_data
+
+    ;;; Ensure the shared `("kit", "ecs")` linear memory has at least `min_free_bytes` free.
+    ensureEcsHeadroom = fun self: ptr $R Self, min_free_bytes: U32 -> ()
+        with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+            (self.hostContext ()).ensureEcsHeadroom min_free_bytes
+
+    ;;; Ensure ECS headroom and atomically flush all staged world commands.
+    flush = fun self: ptr $R Self -> ()
+        with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+            self.ensureEcsHeadroom 65536
+            (self.world ()).flush ()
+
+    ;;; Advance frame timing state for a new frame.
+    advanceFrame = fun self: ptr $R Self, dt: F32, now_ns: I128 -> ()
+        with [/mem/Read R, /mem/ReadWrite 'C, /ctrl/Err].
+            (self.time ()).advance dt now_ns
+
+    ;;; Register a Wasm32 mod (auto-reading embedded `tess.mod` + `tess.abi` custom sections).
+    registerWasmMod = fun
+        self: ptr $R Self
+        wasm_bytes: ptr $Rw slice U8
+        policy: /ext/PolicySpec 'C
+    -> Mod/ModHandle with [/mem/Read R, /mem/Read Rw, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        pol_loc = local policy
+        meta_pol = summarizePolicy @pol_loc
+        mf = local (Mod/ModManifest 'C).parseFromWasm wasm_bytes orelse /ctrl/fail 'MissingModManifest "Wasm mod missing embedded tess.mod custom section"
+        defer mf.deinit ()
+        (self.hostContext ()).setModPolicy (mf.idSlice ()) pol_loc
+        wb = local (/mem/ArrayList 'C U8).fromSlice wasm_bytes
+        unwind defer wb.deinit ()
+        (self.app ()).addWasmMod (Mod/WasmModDesc 'C){
+            .manifest = null
+            .wasm_bytes = wb
+            .policy = meta_pol
+        }
+
+    ;;; Register a Wasm32 mod with an explicit `ModManifest 'C` (for fixtures without a `tess.mod` section).
+    registerWasmModWithManifest = fun
+        self: ptr $R Self
+        manifest: Mod/ModManifest 'C
+        wasm_bytes: ptr $Rw slice U8
+        policy: /ext/PolicySpec 'C
+    -> Mod/ModHandle with [/mem/Read R, /mem/Read Rw, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+        pol_loc = local policy
+        meta_pol = summarizePolicy @pol_loc
+        mf_loc = local manifest
+        (self.hostContext ()).setModPolicy (mf_loc.idSlice ()) pol_loc
+        wb = local (/mem/ArrayList 'C U8).fromSlice wasm_bytes
+        unwind defer wb.deinit ()
+        (self.app ()).addWasmMod (Mod/WasmModDesc 'C){
+            .manifest = mf_loc
+            .wasm_bytes = wb
+            .policy = meta_pol
+        }
+
+    ;;; Register a trusted native extension into `ModOrchestrator`.
+    registerNativeMod = fun self: ptr $R Self, desc: Mod/NativeExtensionDesc 'C -> Mod/ModHandle
+        with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
+            (self.app ()).addNativeExtension desc
+
+    ;;; Resolve DAG dependencies, validate capabilities, instantiate Wasm mods via `EnvBuilder`,
+    ;;; and run deterministic `declare` -> `wire` -> `ready` bootstrap + `app.startup`.
+    bootstrap = fun self: ptr $R Self -> Mod/OrchestratorReport 'C
+        with [
+            /mem/Read R
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            hctx = self.hostContext ()
+            hb = self.hookBridge ()
+            runModWasmBackend hctx. fun ().
+                hb.withGuestDispatch. fun ().
+                    (self.app ()).startupWithBackend ()
+
+    ;;; Unload a mod cleanly using Meta-World `DependsOn` / `OwnedBy` queries.
+    unloadMod = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, cascade: Bool -> USize
+        with [
+            /mem/Read R
+            /mem/Read Rm
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            hctx = self.hostContext ()
+            runModWasmBackend hctx. fun ().
+                (self.app ()).unloadModWithBackend mod_id cascade
+
+    ;;; Look up the live `WasmGuest` instance for loaded mod `mod_id`.
+    findGuest = fun self: ptr $R Self, mod_id: ptr $Rm slice U8 -> opt ptr 'C (EvB/WasmGuest 'C)
+        with [/mem/Read R, /mem/Read Rm, /mem/Read 'C, /ctrl/Err].
+            when (self.hostContext ()).findGuestSlotByModId mod_id is val sp.
+                return sp.guest
+            null
+
+    ;;; Call a void export on loaded Wasm mod `mod_id`.
+    callModVoid = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, export_name: ptr $Re slice U8 -> ()
+        with [
+            /mem/Read R
+            /mem/Read Rm
+            /mem/Read Re
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            hctx = self.hostContext ()
+            sp = hctx.findGuestSlotByModId mod_id orelse /ctrl/fail 'NotFound "unknown Wasm mod id"
+            gptr = sp.guest orelse /ctrl/fail 'InvalidState "Wasm guest pointer is null"
+            prev_gid = hctx.current_guest_id
+            prev_oid = hctx.current_owner_id
+            hctx.current_guest_id <- sp.guest_id
+            hctx.current_owner_id <- sp.owner_id
+            defer do
+                hctx.current_guest_id <- prev_gid
+                hctx.current_owner_id <- prev_oid
+            gptr.callVoid export_name
+
+    ;;; Call `on_tick(dt: F32)` (or `tick(dt: F32)`) on loaded Wasm mod `mod_id`.
+    callModTick = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, dt: F32 -> ()
+        with [
+            /mem/Read R
+            /mem/Read Rm
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            hctx = self.hostContext ()
+            sp = hctx.findGuestSlotByModId mod_id orelse /ctrl/fail 'NotFound "unknown Wasm mod id"
+            gptr = sp.guest orelse /ctrl/fail 'InvalidState "Wasm guest pointer is null"
+            prev_gid = hctx.current_guest_id
+            prev_oid = hctx.current_owner_id
+            hctx.current_guest_id <- sp.guest_id
+            hctx.current_owner_id <- sp.owner_id
+            defer do
+                hctx.current_guest_id <- prev_gid
+                hctx.current_owner_id <- prev_oid
+            args_arr = local [WRT/valF32 dt]
+            empty_r = local [WRT/valU32 0]
+            if gptr.hasExport "on_tick".
+                gptr.call "on_tick" args_arr[0 ..< 1] empty_r[0 ..< 0]
+            else when gptr.hasExport "tick".
+                gptr.call "tick" args_arr[0 ..< 1] empty_r[0 ..< 0]
+
+    ;;; Call a zero-arg `I32`-returning export on loaded Wasm mod `mod_id`.
+    callModI32 = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, export_name: ptr $Re slice U8 -> I32
+        with [
+            /mem/Read R
+            /mem/Read Rm
+            /mem/Read Re
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            hctx = self.hostContext ()
+            sp = hctx.findGuestSlotByModId mod_id orelse /ctrl/fail 'NotFound "unknown Wasm mod id"
+            gptr = sp.guest orelse /ctrl/fail 'InvalidState "Wasm guest pointer is null"
+            prev_gid = hctx.current_guest_id
+            prev_oid = hctx.current_owner_id
+            hctx.current_guest_id <- sp.guest_id
+            hctx.current_owner_id <- sp.owner_id
+            defer do
+                hctx.current_guest_id <- prev_gid
+                hctx.current_owner_id <- prev_oid
+            gptr.callI32 export_name
+
+    ;;; Call `on_tick(dt)` on every loaded Wasm mod in topological order.
+    tickAllWasmMods = fun self: ptr $R Self, dt: F32 -> ()
+        with [
+            /mem/Read R
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            orch = self.orchestrator ()
+            order = orch.topoOrderSlice ()
+            i = local USize 0
+            while i < order.len.
+                mid = orch.modIdAt order[i]
+                when (self.hostContext ()).findGuestSlotByModId mid != null.
+                    self.callModTick mid dt
+                i <- i + 1
+
+    ;;; Execute `/kit/app` schedules (`fixed_update`, `frame_update`, `render`) with live `HookHostBridge`.
+    stepAppFrame = fun self: ptr $R Self, dt: F32 -> U32
+        with [
+            /mem/Read R
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite 'C
+            /mem/Alloc 'C
+            /host/Interop
+            /ctrl/Err
+        ].
+            hb = self.hookBridge ()
+            hb.withGuestDispatch. fun ().
+                (self.app ()).stepFrameWithDispatch dt
+
+    ;;; Poll watched guest mods via `/kit/reload/GuestReloader`.
+    pollHotReloads = fun
+        self: ptr $R Self
+        events_out: ptr $Re (/mem/ArrayList 'C (Reload/GuestReloadEvent 'C))
+    -> U32 with [
+        /mem/Read R
+        /mem/ReadWrite Re
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /fs/FsRead 'C
+        /time/Clock
+        Reload/GuestCompiler 'C
+        Reload/ReloadMigrationHook 'C
+        Reload/ShaderPipelineSwapper 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        hctx = self.hostContext ()
+        orch = self.orchestrator ()
+        rel = self.reloader ()
+        hrefs = (self.app ()).hostRefs ()
+        runModWasmBackend hctx. fun ().
+            runGuestSwapBackend hctx orch. fun ().
+                rel.poll hrefs orch events_out
+
+    ;;; Trigger an immediate hot reload of `mod_id` via `/kit/reload/GuestReloader`.
+    reloadModNow = fun
+        self: ptr $R Self
+        mod_id: ptr $Rm slice U8
+    -> Reload/GuestReloadEvent 'C with [
+        /mem/Read R
+        /mem/Read Rm
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /fs/FsRead 'C
+        /time/Clock
+        Reload/GuestCompiler 'C
+        Reload/ReloadMigrationHook 'C
+        Reload/ShaderPipelineSwapper 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        hctx = self.hostContext ()
+        orch = self.orchestrator ()
+        rel = self.reloader ()
+        hrefs = (self.app ()).hostRefs ()
+        runModWasmBackend hctx. fun ().
+            runGuestSwapBackend hctx orch. fun ().
+                rel.reloadModNow hrefs orch mod_id
+
+    ;;; Poll watched `.tesspack` asset packs via `/kit/reload/AssetReloader`.
+    pollAssetReloads = fun
+        self: ptr $R Self
+        events_out: ptr $Re (/mem/ArrayList 'C (Reload/AssetReloadEvent 'C))
+    -> U32 with [
+        /mem/Read R
+        /mem/ReadWrite Re
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /fs/FsRead 'C
+        /time/Clock
+        Reload/AssetCompiler 'C
+        /ctrl/Err
+    ].
+        ar = self.assetReloader ()
+        ar.poll (self.assets ()) events_out

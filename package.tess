@@ -5,4 +5,7 @@
     .entry = "src/lib.tess"
     .build = "build.tess"
     .target = "native"
+    .deps = {
+        .tess = "../tess"
+    }
 }
