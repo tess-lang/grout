@@ -9,7 +9,9 @@
 ;;; Version tag of the `/kit/gfx` module contract.
 public module_version : U32 = 1
 
+;;; Core portable GPU handles, descriptors, `KitGfx` boundary effect, and `GfxRecorder` submodule.
 public contract = ~/gfx/contract
+;;; Dual-target native/`wasm32` trusted plugin callbacks and host runner submodule.
 public trusted_plugin = ~/gfx/trusted_plugin
 
 public ShaderHandle = ~/gfx/contract/ShaderHandle

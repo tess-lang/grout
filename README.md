@@ -5,8 +5,9 @@ Designed for native desktop (`x86_64` / `aarch64`) and browser (`wasm32`) hosts 
 
 ## Documentation
 
-- **[Architecture & Developer Guide](docs/guide.md)** — Full walkthrough of Layer 2 design, Multi-World ECS, `AssetServer`, two-tier `ModOrchestrator`, `App` schedules, unified hot reload + `/refl` migration, `/kit/gfx`, vendored GLFW 3.4 `/kit/window`, and dual-target extensions.
-- **[Module & API Reference](docs/reference.md)** — Concise reference for all 7 `/kit/*` modules, boundary effects (`"kit.ecs"`, `"kit.mod"`, `"kit.gfx"`, `"kit.window"`, `"kit.input"`), and `kit/build.tess` steps.
+- **[Architecture & Developer Guide](https://tess-lang.dev/docs/kit/)** ([source](https://github.com/tess-lang/docs/blob/main/kit/guide.md)) — Full walkthrough of Layer 2 design, Multi-World ECS, `AssetServer`, two-tier `ModOrchestrator`, `App` schedules & `KitTime`, unified hot reload + `/refl` migration, `/kit/gfx`, vendored GLFW 3.4 `/kit/window`, and opt-in `/kit/host`.
+- **[Kit Quick Reference](https://tess-lang.dev/docs/kit/reference/)** ([source](https://github.com/tess-lang/docs/blob/main/kit/reference.md)) — Concise overview of all 8 `/kit/*` modules, boundary effects (`"kit.ecs"`, `"kit.ecs.slab"`, `"kit.events"`, `"kit.time"`, `"kit.mod"`, `"kit.gfx"`, `"kit.window"`, `"kit.input"`), and `kit/build.tess` steps.
+- **[Kit API Reference](https://tess-lang.dev/docs/kit/api/)** ([source](https://github.com/tess-lang/docs/blob/main/kit/api/index.md)) — Generated item-by-item API documentation for all 8 `/kit/*` modules (`tess doc`).
 - **[WebGPU Host Demo](examples/web-host/README.md)** — Running `demo_mod.tess` natively and in a WebGPU browser via `tess-runtime.mjs` + `naga.wasm`.
 
 ## Module Map

@@ -9,10 +9,15 @@
 ;;; Version tag of the `/kit/window` module contract.
 public module_version : U32 = 1
 
+;;; Portable window, key code, mouse button, and input state types submodule.
 public types = ~/window/types
+;;; Boundary effects `KitWindow` / `KitInput` and freestanding state handlers submodule.
 public contract = ~/window/contract
+;;; Raw C FFI bindings to vendored GLFW 3.4 submodule.
 public glfw_ffi = ~/window/glfw_ffi
+;;; Main-thread-affined native GLFW 3.4 runtime and window backend submodule.
 public glfw_backend = ~/window/glfw_backend
+;;; Browser `<canvas>` DPR and DOM keyboard/mouse mapping helpers submodule.
 public web_backend = ~/window/web_backend
 
 public WindowId = ~/window/types/WindowId

@@ -1,5 +1,5 @@
 ;;; Public `/kit/app` facade exporting concrete realtime application schedules
-;;; (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`) and `App RM RSlab`.
+;;; (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`), `App RM RSlab`, and `FrameTime` / `KitTime`.
 
 ;;; Version tag of the `/kit/app` module contract.
 public module_version : U32 = 1

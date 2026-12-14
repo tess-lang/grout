@@ -1,4 +1,4 @@
-;;; Public `/kit/ecs` facade exporting the Multi-World ECS, Meta-World, schemas, and `"kit.ecs"` SDK.
+;;; Public `/kit/ecs` facade exporting the Multi-World ECS, Meta-World, schemas, and `"kit.ecs"` / `"kit.ecs.slab"` / `"kit.events"` SDKs.
 
 public EntityId = ~/ecs/types/EntityId
 public WorldId = ~/ecs/types/WorldId
