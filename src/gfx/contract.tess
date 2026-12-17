@@ -386,7 +386,7 @@ public KitGfx = effect [/attr/abi "kit.gfx"].
     setPushConstants : fun offset: U32, data: ptr $R slice U8 -> ()
         with [/mem/Read R]
     ;;; Bind vertex buffer `buffer` at input `slot` starting at byte `offset`.
-    setVertexBuffer : fun slot: U32, buffer: BufferHandle, offset: U32 -> ()
+    setVertexBuffer : fun slot: U32, \buffer: BufferHandle, offset: U32 -> ()
     ;;; Issue a non-indexed instanced draw call inside the active render pass.
     draw : fun vertex_count: U32, instance_count: U32, first_vertex: U32, first_instance: U32 -> ()
     ;;; Close the active render pass.
