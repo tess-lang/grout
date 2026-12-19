@@ -1,7 +1,7 @@
-;;; Freestanding unit tests for Host `MetaWorld` and the unified `KitEcs` (`effect [/attr/abi "kit.ecs"]`) SDK.
+;;; Freestanding unit tests for Host `MetaWorld` and the unified `GroutEcs` (`effect [/attr/abi "grout.ecs"]`) SDK.
 ;;;
 ;;; Verifies Meta-World components and relational queries, native `runWithWorld` discharge of
-;;; `KitEcs`, and compiles a `public` Wasm32 boundary export declaring `with [KitEcs]`.
+;;; `GroutEcs`, and compiles a `public` Wasm32 boundary export declaring `with [GroutEcs]`.
 
 ecs = ~/ecs
 
@@ -28,19 +28,19 @@ private withHeap = fun
     /testing/expect. fl.initSlice test_heap[0 ..< 262144]
     fl.run body
 
-;;; Portable gameplay tick written purely against `effect [/attr/abi "kit.ecs"]`.
+;;; Portable gameplay tick written purely against `effect [/attr/abi "grout.ecs"]`.
 ;;; Discharged natively via `ecs/runWithWorld` here; see `fixtures/ecs_guest_probe.tess` for Wasm32 export lowering.
-private guestTick = fun delta_x: F32 -> U32 with [ecs/KitEcs, /ctrl/Err].
+private guestTick = fun delta_x: F32 -> U32 with [ecs/GroutEcs, /ctrl/Err].
     c_tr = ecs/sdkRegisterComponent Transform "demo.Transform"
     r_sc = ecs/sdkRegisterResource ScoreResource "demo.Score"
     rel_parent = ecs/sdkRegisterRelation "ParentOf" .exclusive
 
-    e0 = ecs/KitEcs.spawn ()
-    e1 = ecs/KitEcs.spawn ()
+    e0 = ecs/GroutEcs.spawn ()
+    e1 = ecs/GroutEcs.spawn ()
     ecs/sdkAdd e0 c_tr Transform{ .x = 1.0, .y = 2.0 }
     ecs/sdkAdd e1 c_tr Transform{ .x = 10.0, .y = 20.0 }
-    ecs/KitEcs.link e1 rel_parent e0
-    ecs/KitEcs.flush ()
+    ecs/GroutEcs.link e1 rel_parent e0
+    ecs/GroutEcs.flush ()
 
     when ecs/sdkRead e0 c_tr is val cur.
         _ = ecs/sdkWrite e0 c_tr Transform{ .x = cur.x + delta_x, .y = cur.y }
@@ -51,11 +51,11 @@ private guestTick = fun delta_x: F32 -> U32 with [ecs/KitEcs, /ctrl/Err].
     ecs/sdkInsertResource r_sc ScoreResource{ .points = prev_pts + 5 }
 
     ;; Count matching chunks through the cursor query API.
-    qh = ecs/KitEcs.queryBegin ecs/QuerySpec{ .n_comps = 1, .c0 = c_tr.id }
-    defer ecs/KitEcs.queryEnd qh
+    qh = ecs/GroutEcs.queryBegin ecs/QuerySpec{ .n_comps = 1, .c0 = c_tr.id }
+    defer ecs/GroutEcs.queryEnd qh
     total_rows = local U32 0
     loop do
-        chunk = ecs/KitEcs.queryNext qh orelse break
+        chunk = ecs/GroutEcs.queryNext qh orelse break
         total_rows <- total_rows + chunk.count
     total_rows
 
@@ -196,7 +196,7 @@ test meta_world_components_and_relational_queries = fun () -> () with [
         /testing/expect. (wp.get pack_e mw.handles.loaded_pack orelse unreachable).entry_count == 12
         /testing/expect. (wp.get areg_e mw.handles.asset_registry orelse unreachable).asset_count == 12
 
-test kit_ecs_sdk_native_handler_roundtrip = fun () -> () with [
+test grout_ecs_sdk_native_handler_roundtrip = fun () -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
@@ -206,7 +206,7 @@ test kit_ecs_sdk_native_handler_roundtrip = fun () -> () with [
         defer (w.deinit () catch ())
 
         rows = ecs/runWithWorld @w. fun ().
-            /testing/expect. ecs/KitEcs.activeWorld () == ecs/WorldId 5
+            /testing/expect. ecs/GroutEcs.activeWorld () == ecs/WorldId 5
             guestTick 4.5
 
         /testing/expectEqual (U32 2) rows

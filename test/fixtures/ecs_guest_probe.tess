@@ -1,5 +1,5 @@
-;;; Wasm32 boundary-effect probe exporting a `public` function using `effect [/attr/abi "kit.ecs"]`.
-;;; Compiled with `--target=wasm32 --emit-abi` to verify `"kit.ecs"` Wasm imports and Schema v2 `tess.abi`.
+;;; Wasm32 boundary-effect probe exporting a `public` function using `effect [/attr/abi "grout.ecs"]`.
+;;; Compiled with `--target=wasm32 --emit-abi` to verify `"grout.ecs"` Wasm imports and Schema v2 `tess.abi`.
 
 ecs = ~/ecs
 
@@ -12,15 +12,15 @@ private ScoreResource = struct {
     .points: U32 = 0
 }
 
-public on_load = fun () -> () with [ecs/KitEcs, /ctrl/Err].
+public on_load = fun () -> () with [ecs/GroutEcs, /ctrl/Err].
     _ = ecs/sdkRegisterComponent Transform "demo.Transform"
     _ = ecs/sdkRegisterResource ScoreResource "demo.Score"
 
-public guest_tick = fun delta_x: F32 -> U32 with [ecs/KitEcs, /ctrl/Err].
+public guest_tick = fun delta_x: F32 -> U32 with [ecs/GroutEcs, /ctrl/Err].
     c_tr = ecs/sdkRegisterComponent Transform "demo.Transform"
     r_sc = ecs/sdkRegisterResource ScoreResource "demo.Score"
-    e0 = ecs/KitEcs.spawn ()
+    e0 = ecs/GroutEcs.spawn ()
     ecs/sdkAdd e0 c_tr Transform{ .x = delta_x, .y = 2.0 }
-    ecs/KitEcs.flush ()
+    ecs/GroutEcs.flush ()
     ecs/sdkInsertResource r_sc ScoreResource{ .points = 42 }
-    ecs/KitEcs.entityCount ()
+    ecs/GroutEcs.entityCount ()

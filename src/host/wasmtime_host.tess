@@ -1,9 +1,9 @@
 ;;; Layer 2 native Wasmtime host adapter (`WasmHost`, `WasmHostContext`, `NativeHostRunner`)
 ;;; bridging Layer 1 (`WasmRuntime`, `EnvBuilder`, `HookHostBridge`) to Layer 2
-;;; (`/kit/ecs`, `/kit/app`, `/kit/mod`, `/kit/asset`, `/kit/window`, `/kit/reload`).
+;;; (`/grout/ecs`, `/grout/app`, `/grout/mod`, `/grout/asset`, `/grout/window`, `/grout/reload`).
 ;;;
-;;; Bridges `"kit.ecs"`, `"kit.ecs.slab"`, `"kit.events"`, `"kit.time"`, `"kit.input"`,
-;;; `"kit.mod"`, `"tess.hook"`, and shared `("kit", "ecs")` linear memory directly onto
+;;; Bridges `"grout.ecs"`, `"grout.ecs.slab"`, `"grout.events"`, `"grout.time"`, `"grout.input"`,
+;;; `"grout.mod"`, `"tess.hook"`, and shared `("grout", "ecs")` linear memory directly onto
 ;;; `World 'C 'C`, and exposes an `ExtraEnvConfigFn` hook so Layer 3 engines (such as Mosaic)
 ;;; can attach custom capabilities (e.g. `"mosaic.render"`) without duplicating Wasm hosting.
 
@@ -43,9 +43,9 @@ private k_i64 : U8 = 1
 private k_f32 : U8 = 2
 private k_f64 : U8 = 3
 
-;;; Default initial Wasm 64 KiB page count for the shared `("kit", "ecs")` linear memory.
+;;; Default initial Wasm 64 KiB page count for the shared `("grout", "ecs")` linear memory.
 public default_ecs_initial_pages : U32 = 16
-;;; Default maximum Wasm 64 KiB page count for the shared `("kit", "ecs")` linear memory.
+;;; Default maximum Wasm 64 KiB page count for the shared `("grout", "ecs")` linear memory.
 public default_ecs_max_pages : U32 = 1024
 
 ;;; Optional Layer 3 callback invoked during `EnvBuilder` setup to register engine-specific capabilities.
@@ -63,7 +63,7 @@ public isCapPermitted = fun policy: ptr 'C (/ext/PolicySpec 'C), cap: ptr $Rc sl
             null => false
 
 ;;; Build a standard `/ext/PolicySpec 'C` granting core ECS, slab, events, time, mod, hooks,
-;;; and read-write `("kit", "ecs")` linear memory while denying input and GPU capabilities.
+;;; and read-write `("grout", "ecs")` linear memory while denying input and GPU capabilities.
 public baseModPolicy = fun () -> /ext/PolicySpec 'C with [
     /mem/ReadWrite 'C
     /mem/Alloc 'C
@@ -71,18 +71,18 @@ public baseModPolicy = fun () -> /ext/PolicySpec 'C with [
 ].
     p = local (/ext/PolicySpec 'C).init ()
     unwind defer p.deinit ()
-    p.allowCap "kit.ecs"
-    p.allowCap "kit.ecs.slab"
-    p.allowCap "kit.events"
-    p.allowCap "kit.time"
-    p.allowCap "kit.mod"
+    p.allowCap "grout.ecs"
+    p.allowCap "grout.ecs.slab"
+    p.allowCap "grout.events"
+    p.allowCap "grout.time"
+    p.allowCap "grout.mod"
     p.allow_tess_hook <- true
-    p.allowMemory "kit" "ecs" .read_write null
-    p.denyCap "kit.input" "mod lacks input capability"
-    p.denyCap "kit.gfx" "mod lacks gfx capability"
+    p.allowMemory "grout" "ecs" .read_write null
+    p.denyCap "grout.input" "mod lacks input capability"
+    p.denyCap "grout.gfx" "mod lacks gfx capability"
     p
 
-;;; Build a `/ext/PolicySpec 'C` granting core ECS/events/time plus `"kit.input"` while denying GPU access.
+;;; Build a `/ext/PolicySpec 'C` granting core ECS/events/time plus `"grout.input"` while denying GPU access.
 public inputModPolicy = fun () -> /ext/PolicySpec 'C with [
     /mem/ReadWrite 'C
     /mem/Alloc 'C
@@ -90,15 +90,15 @@ public inputModPolicy = fun () -> /ext/PolicySpec 'C with [
 ].
     p = local (/ext/PolicySpec 'C).init ()
     unwind defer p.deinit ()
-    p.allowCap "kit.ecs"
-    p.allowCap "kit.ecs.slab"
-    p.allowCap "kit.events"
-    p.allowCap "kit.time"
-    p.allowCap "kit.input"
-    p.allowCap "kit.mod"
+    p.allowCap "grout.ecs"
+    p.allowCap "grout.ecs.slab"
+    p.allowCap "grout.events"
+    p.allowCap "grout.time"
+    p.allowCap "grout.input"
+    p.allowCap "grout.mod"
     p.allow_tess_hook <- true
-    p.allowMemory "kit" "ecs" .read_write null
-    p.denyCap "kit.gfx" "mod lacks gfx capability"
+    p.allowMemory "grout" "ecs" .read_write null
+    p.denyCap "grout.gfx" "mod lacks gfx capability"
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting all standard Layer 2 capabilities (ECS, events, time, input, window, gfx, mod).
@@ -109,27 +109,27 @@ public fullHostPolicy = fun () -> /ext/PolicySpec 'C with [
 ].
     p = local (/ext/PolicySpec 'C).init ()
     unwind defer p.deinit ()
-    p.allowCap "kit.ecs"
-    p.allowCap "kit.ecs.slab"
-    p.allowCap "kit.events"
-    p.allowCap "kit.time"
-    p.allowCap "kit.input"
-    p.allowCap "kit.gfx"
-    p.allowCap "kit.window"
-    p.allowCap "kit.mod"
+    p.allowCap "grout.ecs"
+    p.allowCap "grout.ecs.slab"
+    p.allowCap "grout.events"
+    p.allowCap "grout.time"
+    p.allowCap "grout.input"
+    p.allowCap "grout.gfx"
+    p.allowCap "grout.window"
+    p.allowCap "grout.mod"
     p.allow_tess_hook <- true
-    p.allowMemory "kit" "ecs" .read_write null
+    p.allowMemory "grout" "ecs" .read_write null
     p
 
-;;; Convert a `/ext/PolicySpec 'C` into a portable Meta-World `/kit/ecs/PermissionPolicy` summary.
+;;; Convert a `/ext/PolicySpec 'C` into a portable Meta-World `/grout/ecs/PermissionPolicy` summary.
 public summarizePolicy = fun spec: ptr $Rp (/ext/PolicySpec 'C) -> Ecs/PermissionPolicy
     with [/mem/Read Rp, /mem/Read 'C].
-        allow_gpu = match spec.findCapRule "kit.gfx".
+        allow_gpu = match spec.findCapRule "grout.gfx".
             val r => r.policy != .deny
             null => match spec.findCapRule "mosaic.render".
                 val r2 => r2.policy != .deny
                 null => false
-        allow_ecs_w = match spec.findMemRule "kit" "ecs".
+        allow_ecs_w = match spec.findMemRule "grout" "ecs".
             val mr => mr.policy != .deny and mr.max_access == .read_write
             null => false
         Ecs/PermissionPolicy{
@@ -146,7 +146,7 @@ public WasmHandlerBox = struct {
     .guest_id: U32
     ;;; Owner extension ID for automatic handler cleanup on unload/reload.
     .owner_id: U32
-    ;;; Guest-local handler slot index passed to `kit_dispatch_event`.
+    ;;; Guest-local handler slot index passed to `grout_dispatch_event`.
     .guest_slot: U32
     ;;; Component byte size staged into guest Memory 0 scratch (`0` for ZST tags).
     .comp_size: U32
@@ -188,9 +188,9 @@ public WasmHostContext = newtype struct {
     .rt: ptr 'C WRT/WasmRuntime
     ;;; Shared Hook Chain guest bridge.
     .hook_bridge: ptr 'C EvB/HookHostBridge
-    ;;; Active simulation ECS world backed by the `("kit", "ecs")` linear memory.
+    ;;; Active simulation ECS world backed by the `("grout", "ecs")` linear memory.
     .world: ptr 'C World
-    ;;; Wasmtime memory ID for `("kit", "ecs")`.
+    ;;; Wasmtime memory ID for `("grout", "ecs")`.
     .ecs_mem_id: U32
     ;;; Active per-frame timing state.
     .time: ptr 'C FrameTime
@@ -202,7 +202,7 @@ public WasmHostContext = newtype struct {
     .extra_env_user_data: opt ptr 'C Opaque = null
     ;;; Currently executing guest ID (used by re-entrant callbacks).
     .current_guest_id: U32 = 0
-    ;;; Currently executing owner ID (used by `KitEvents.onEvent`).
+    ;;; Currently executing owner ID (used by `GroutEvents.onEvent`).
     .current_owner_id: U32 = 0
     ;;; Stack of active re-entrant ECS `EventContext` pointers.
     .active_ev_ctxs: array 32 (opt ptr 'C EventContext) = [null] ** 32
@@ -361,7 +361,7 @@ public WasmHostContext = newtype struct {
             self.ev_depth <- self.ev_depth - 1
             (@self.active_ev_ctxs)[/instr/castWrap USize self.ev_depth] <- null
 
-    ;;; Ensure the Wasmtime `("kit", "ecs")` linear memory has at least `min_free_bytes` available.
+    ;;; Ensure the Wasmtime `("grout", "ecs")` linear memory has at least `min_free_bytes` available.
     ensureEcsHeadroom = fun self: ptr $R Self, min_free_bytes: U32 -> ()
         with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
             slab = self.world.slabPtr ()
@@ -494,8 +494,8 @@ private wasmEventTrampoline : ErasedHandlerFn = fun
         WRT/valU32 ev_addr
     ]
     res_arr = local [WRT/valU32 0]
-    disp_name : ptr 'Constant slice U8 = if gptr.hasExport "kit_dispatch_event".
-        "kit_dispatch_event"
+    disp_name : ptr 'Constant slice U8 = if gptr.hasExport "grout_dispatch_event".
+        "grout_dispatch_event"
     else
         "mosaic_dispatch_event"
     /c/c_allocator.run. fun ().
@@ -515,7 +515,7 @@ private wasmEventTrampoline : ErasedHandlerFn = fun
 
     Ecs/eventResultFromU32 (WRT/asU32 res_arr[0])
 
-;; "kit.ecs" host callbacks
+;; "grout.ecs" host callbacks
 
 private cbEcsActiveWorld : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
     runCb env caller eb ec el. fun hctx.
@@ -775,13 +775,13 @@ private cbEcsQueryEnd : WT/TessHostCallback = fun env, caller, args, _na, _r, _n
     runCb env caller eb ec el. fun hctx.
         hctx.cursors.end (argU32 args 0)
 
-;; "kit.ecs.slab" host callback (returns 0 on Wasm32: base of imported `"kit"/"ecs"` linear memory)
+;; "grout.ecs.slab" host callback (returns 0 on Wasm32: base of imported `"grout"/"ecs"` linear memory)
 
 private cbSlabBaseAddr : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
     runCb env caller eb ec el. fun _hctx.
         setResAt res 0 (WRT/valU64 0)
 
-;; "kit.events" host callbacks
+;; "grout.events" host callbacks
 
 private cbEventsOnEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
     runCb env caller eb ec el. fun hctx.
@@ -837,7 +837,7 @@ private cbEventsFireRaw : WT/TessHostCallback = fun env, caller, args, _na, res,
 
         setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
 
-;; "kit.time" host callbacks
+;; "grout.time" host callbacks
 
 private cbTimeDelta : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
     runCb env caller eb ec el. fun hctx.
@@ -855,7 +855,7 @@ private cbTimeNowNs : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, 
     runCb env caller eb ec el. fun hctx.
         setResAt res 0 (WRT/valI64 (/instr/castWrap I64 hctx.time.now_ns))
 
-;; "kit.input" host callbacks
+;; "grout.input" host callbacks
 
 private cbInputKeyDown : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
     runCb env caller eb ec el. fun hctx.
@@ -902,7 +902,7 @@ private resolvePolicySpec = fun
     /unsafe/eraseAction. /refl/bitCast (ptr 'C (/ext/PolicySpec 'C)) fallback_buf
 
 ;;; Configure a Layer 1 `EnvBuilder 'C` for standard Layer 2 capabilities plus any `extra_env_fn` hook.
-public configureKitEnv = fun
+public configureGroutEnv = fun
     env: ptr 'C (EvB/EnvBuilder 'C)
     hctx: ptr 'C WasmHostContext
     policy: ptr 'C (/ext/PolicySpec 'C)
@@ -927,20 +927,20 @@ public configureKitEnv = fun
             _ => ()
         ci <- ci + 1
 
-    ;; Apply memory policy for `("kit", "ecs")`
-    match policy.findMemRule "kit" "ecs".
+    ;; Apply memory policy for `("grout", "ecs")`
+    match policy.findMemRule "grout" "ecs".
         val mr => match mr.policy.
-            .deny => env.denyMemory "kit" "ecs" (mr.reason.slice ())
+            .deny => env.denyMemory "grout" "ecs" (mr.reason.slice ())
             .attenuate => do
-                env.provideMemory "kit" "ecs" hctx.ecs_mem_id mr.max_access null
-                env.attenuateMemory "kit" "ecs" mr.max_access
+                env.provideMemory "grout" "ecs" hctx.ecs_mem_id mr.max_access null
+                env.attenuateMemory "grout" "ecs" mr.max_access
             _ => do
                 mx : opt U32 = if mr.has_max_pages. mr.max_pages else null
-                env.provideMemory "kit" "ecs" hctx.ecs_mem_id mr.max_access mx
-        null => env.denyMemory "kit" "ecs" "ECS shared memory not granted"
+                env.provideMemory "grout" "ecs" hctx.ecs_mem_id mr.max_access mx
+        null => env.denyMemory "grout" "ecs" "ECS shared memory not granted"
 
-    ;; "kit.ecs"
-    when isCapPermitted policy "kit.ecs".
+    ;; "grout.ecs"
+    when isCapPermitted policy "grout.ecs".
         p_i32 = local [k_i32]
         p_i64 = local [k_i64]
         p_u64_u32 = local [k_i64, k_i32]
@@ -954,69 +954,69 @@ public configureKitEnv = fun
         r_opt_ent = local [k_i64, k_i32]
         p_qnext = local [k_i32, k_i32]
 
-        env.provideFunc "kit.ecs" "activeWorld" ek p_i32[0 ..< 1] cbEcsActiveWorld env_p
-        env.provideFunc "kit.ecs" "registerComponent" p_reg[0 ..< 5] p_i32[0 ..< 1] cbEcsRegisterComponent env_p
-        env.provideFunc "kit.ecs" "registerResource" p_reg[0 ..< 5] p_i32[0 ..< 1] cbEcsRegisterResource env_p
-        env.provideFunc "kit.ecs" "registerEvent" p_reg[0 ..< 5] p_i32[0 ..< 1] cbEcsRegisterEvent env_p
-        env.provideFunc "kit.ecs" "registerRelation" p_reg_rel[0 ..< 3] r_rel[0 ..< 2] cbEcsRegisterRelation env_p
-        env.provideFunc "kit.ecs" "spawn" ek p_i64[0 ..< 1] cbEcsSpawn env_p
-        env.provideFunc "kit.ecs" "despawn" p_i64[0 ..< 1] ek cbEcsDespawn env_p
-        env.provideFunc "kit.ecs" "addRaw" p_add[0 ..< 4] ek cbEcsAddRaw env_p
-        env.provideFunc "kit.ecs" "removeRaw" p_u64_u32[0 ..< 2] ek cbEcsRemoveRaw env_p
-        env.provideFunc "kit.ecs" "readRaw" p_add[0 ..< 4] p_i32[0 ..< 1] cbEcsReadRaw env_p
-        env.provideFunc "kit.ecs" "writeRaw" p_add[0 ..< 4] p_i32[0 ..< 1] cbEcsWriteRaw env_p
-        env.provideFunc "kit.ecs" "hasComp" p_u64_u32[0 ..< 2] p_i32[0 ..< 1] cbEcsHasComp env_p
-        env.provideFunc "kit.ecs" "getCompOffset" p_u64_u32[0 ..< 2] p_i32[0 ..< 1] cbEcsGetCompOffset env_p
-        env.provideFunc "kit.ecs" "insertResourceRaw" p_res_rw[0 ..< 3] ek cbEcsInsertResourceRaw env_p
-        env.provideFunc "kit.ecs" "readResourceRaw" p_res_rw[0 ..< 3] p_i32[0 ..< 1] cbEcsReadResourceRaw env_p
-        env.provideFunc "kit.ecs" "removeResourceRaw" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsRemoveResourceRaw env_p
-        env.provideFunc "kit.ecs" "hasResource" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsHasResource env_p
-        env.provideFunc "kit.ecs" "getResourceOffset" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsGetResourceOffset env_p
-        env.provideFunc "kit.ecs" "link" p_link[0 ..< 4] ek cbEcsLink env_p
-        env.provideFunc "kit.ecs" "unlink" p_link[0 ..< 4] ek cbEcsUnlink env_p
-        env.provideFunc "kit.ecs" "unlinkAll" p_unla[0 ..< 3] ek cbEcsUnlinkAll env_p
-        env.provideFunc "kit.ecs" "targetOf" p_unla[0 ..< 3] r_opt_ent[0 ..< 2] cbEcsTargetOf env_p
-        env.provideFunc "kit.ecs" "hasEdge" p_link[0 ..< 4] p_i32[0 ..< 1] cbEcsHasEdge env_p
-        env.provideFunc "kit.ecs" "flush" ek ek cbEcsFlush env_p
-        env.provideFunc "kit.ecs" "isAlive" p_i64[0 ..< 1] p_i32[0 ..< 1] cbEcsIsAlive env_p
-        env.provideFunc "kit.ecs" "entityCount" ek p_i32[0 ..< 1] cbEcsEntityCount env_p
-        env.provideFunc "kit.ecs" "queryBegin" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsQueryBegin env_p
-        env.provideFunc "kit.ecs" "queryNext" p_qnext[0 ..< 2] ek cbEcsQueryNext env_p
-        env.provideFunc "kit.ecs" "queryEnd" p_i32[0 ..< 1] ek cbEcsQueryEnd env_p
+        env.provideFunc "grout.ecs" "activeWorld" ek p_i32[0 ..< 1] cbEcsActiveWorld env_p
+        env.provideFunc "grout.ecs" "registerComponent" p_reg[0 ..< 5] p_i32[0 ..< 1] cbEcsRegisterComponent env_p
+        env.provideFunc "grout.ecs" "registerResource" p_reg[0 ..< 5] p_i32[0 ..< 1] cbEcsRegisterResource env_p
+        env.provideFunc "grout.ecs" "registerEvent" p_reg[0 ..< 5] p_i32[0 ..< 1] cbEcsRegisterEvent env_p
+        env.provideFunc "grout.ecs" "registerRelation" p_reg_rel[0 ..< 3] r_rel[0 ..< 2] cbEcsRegisterRelation env_p
+        env.provideFunc "grout.ecs" "spawn" ek p_i64[0 ..< 1] cbEcsSpawn env_p
+        env.provideFunc "grout.ecs" "despawn" p_i64[0 ..< 1] ek cbEcsDespawn env_p
+        env.provideFunc "grout.ecs" "addRaw" p_add[0 ..< 4] ek cbEcsAddRaw env_p
+        env.provideFunc "grout.ecs" "removeRaw" p_u64_u32[0 ..< 2] ek cbEcsRemoveRaw env_p
+        env.provideFunc "grout.ecs" "readRaw" p_add[0 ..< 4] p_i32[0 ..< 1] cbEcsReadRaw env_p
+        env.provideFunc "grout.ecs" "writeRaw" p_add[0 ..< 4] p_i32[0 ..< 1] cbEcsWriteRaw env_p
+        env.provideFunc "grout.ecs" "hasComp" p_u64_u32[0 ..< 2] p_i32[0 ..< 1] cbEcsHasComp env_p
+        env.provideFunc "grout.ecs" "getCompOffset" p_u64_u32[0 ..< 2] p_i32[0 ..< 1] cbEcsGetCompOffset env_p
+        env.provideFunc "grout.ecs" "insertResourceRaw" p_res_rw[0 ..< 3] ek cbEcsInsertResourceRaw env_p
+        env.provideFunc "grout.ecs" "readResourceRaw" p_res_rw[0 ..< 3] p_i32[0 ..< 1] cbEcsReadResourceRaw env_p
+        env.provideFunc "grout.ecs" "removeResourceRaw" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsRemoveResourceRaw env_p
+        env.provideFunc "grout.ecs" "hasResource" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsHasResource env_p
+        env.provideFunc "grout.ecs" "getResourceOffset" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsGetResourceOffset env_p
+        env.provideFunc "grout.ecs" "link" p_link[0 ..< 4] ek cbEcsLink env_p
+        env.provideFunc "grout.ecs" "unlink" p_link[0 ..< 4] ek cbEcsUnlink env_p
+        env.provideFunc "grout.ecs" "unlinkAll" p_unla[0 ..< 3] ek cbEcsUnlinkAll env_p
+        env.provideFunc "grout.ecs" "targetOf" p_unla[0 ..< 3] r_opt_ent[0 ..< 2] cbEcsTargetOf env_p
+        env.provideFunc "grout.ecs" "hasEdge" p_link[0 ..< 4] p_i32[0 ..< 1] cbEcsHasEdge env_p
+        env.provideFunc "grout.ecs" "flush" ek ek cbEcsFlush env_p
+        env.provideFunc "grout.ecs" "isAlive" p_i64[0 ..< 1] p_i32[0 ..< 1] cbEcsIsAlive env_p
+        env.provideFunc "grout.ecs" "entityCount" ek p_i32[0 ..< 1] cbEcsEntityCount env_p
+        env.provideFunc "grout.ecs" "queryBegin" p_i32[0 ..< 1] p_i32[0 ..< 1] cbEcsQueryBegin env_p
+        env.provideFunc "grout.ecs" "queryNext" p_qnext[0 ..< 2] ek cbEcsQueryNext env_p
+        env.provideFunc "grout.ecs" "queryEnd" p_i32[0 ..< 1] ek cbEcsQueryEnd env_p
 
-    ;; "kit.ecs.slab"
-    when isCapPermitted policy "kit.ecs.slab".
+    ;; "grout.ecs.slab"
+    when isCapPermitted policy "grout.ecs.slab".
         r_i64 = local [k_i64]
-        env.provideFunc "kit.ecs.slab" "slabBaseAddr" ek r_i64[0 ..< 1] cbSlabBaseAddr env_p
+        env.provideFunc "grout.ecs.slab" "slabBaseAddr" ek r_i64[0 ..< 1] cbSlabBaseAddr env_p
 
-    ;; "kit.events"
-    when isCapPermitted policy "kit.events".
+    ;; "grout.events"
+    when isCapPermitted policy "grout.events".
         p_on = local [k_i32, k_i32, k_i32, k_i32, k_i32, k_i32]
         p_fire = local [k_i32, k_i64, k_i32, k_i32, k_i32, k_i32]
         r_i32 = local [k_i32]
-        env.provideFunc "kit.events" "onEvent" p_on[0 ..< 6] ek cbEventsOnEvent env_p
-        env.provideFunc "kit.events" "fireRaw" p_fire[0 ..< 6] r_i32[0 ..< 1] cbEventsFireRaw env_p
+        env.provideFunc "grout.events" "onEvent" p_on[0 ..< 6] ek cbEventsOnEvent env_p
+        env.provideFunc "grout.events" "fireRaw" p_fire[0 ..< 6] r_i32[0 ..< 1] cbEventsFireRaw env_p
 
-    ;; "kit.time"
-    when isCapPermitted policy "kit.time".
+    ;; "grout.time"
+    when isCapPermitted policy "grout.time".
         r_f32 = local [k_f32]
         r_f64 = local [k_f64]
         r_i64 = local [k_i64]
-        env.provideFunc "kit.time" "deltaSeconds" ek r_f32[0 ..< 1] cbTimeDelta env_p
-        env.provideFunc "kit.time" "elapsedSeconds" ek r_f64[0 ..< 1] cbTimeElapsed env_p
-        env.provideFunc "kit.time" "frameNumber" ek r_i64[0 ..< 1] cbTimeFrame env_p
-        env.provideFunc "kit.time" "nowNs" ek r_i64[0 ..< 1] cbTimeNowNs env_p
+        env.provideFunc "grout.time" "deltaSeconds" ek r_f32[0 ..< 1] cbTimeDelta env_p
+        env.provideFunc "grout.time" "elapsedSeconds" ek r_f64[0 ..< 1] cbTimeElapsed env_p
+        env.provideFunc "grout.time" "frameNumber" ek r_i64[0 ..< 1] cbTimeFrame env_p
+        env.provideFunc "grout.time" "nowNs" ek r_i64[0 ..< 1] cbTimeNowNs env_p
 
-    ;; "kit.input"
-    when isCapPermitted policy "kit.input".
+    ;; "grout.input"
+    when isCapPermitted policy "grout.input".
         p_i32 = local [k_i32]
         r_f32 = local [k_f32]
-        env.provideFunc "kit.input" "isKeyDown" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputKeyDown env_p
-        env.provideFunc "kit.input" "isKeyPressed" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputKeyPressed env_p
-        env.provideFunc "kit.input" "mouseX" ek r_f32[0 ..< 1] cbInputMouseX env_p
-        env.provideFunc "kit.input" "mouseY" ek r_f32[0 ..< 1] cbInputMouseY env_p
-        env.provideFunc "kit.input" "isMouseDown" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputMouseDown env_p
-        env.provideFunc "kit.input" "scrollY" ek r_f32[0 ..< 1] cbInputScrollY env_p
+        env.provideFunc "grout.input" "isKeyDown" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputKeyDown env_p
+        env.provideFunc "grout.input" "isKeyPressed" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputKeyPressed env_p
+        env.provideFunc "grout.input" "mouseX" ek r_f32[0 ..< 1] cbInputMouseX env_p
+        env.provideFunc "grout.input" "mouseY" ek r_f32[0 ..< 1] cbInputMouseY env_p
+        env.provideFunc "grout.input" "isMouseDown" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputMouseDown env_p
+        env.provideFunc "grout.input" "scrollY" ek r_f32[0 ..< 1] cbInputScrollY env_p
 
     ;; Optional Layer 3 engine capabilities (e.g. Mosaic's `"mosaic.render"`).
     when hctx.extra_env_fn is val hook_fn.
@@ -1062,7 +1062,7 @@ private instantiateRawViaEnv = fun
         env_p.deinit ()
         /mem/destroy env_p
 
-    configureKitEnv env_p hctx policy wire_plan consumer_mf
+    configureGroutEnv env_p hctx policy wire_plan consumer_mf
 
     prev_gid = hctx.current_guest_id
     prev_oid = hctx.current_owner_id
@@ -1076,7 +1076,7 @@ private instantiateRawViaEnv = fun
     env_out.* <- env_p
     guest
 
-;;; Discharge Layer 2 `/kit/mod/ModWasmBackend 'C` against `hctx` using Layer 1 `EnvBuilder`.
+;;; Discharge Layer 2 `/grout/mod/ModWasmBackend 'C` against `hctx` using Layer 1 `EnvBuilder`.
 public runModWasmBackend = fun
     hctx: ptr 'C WasmHostContext
     body: fun () -> $Out with [Mod/ModWasmBackend 'C, ...$Rest]
@@ -1160,7 +1160,7 @@ public runModWasmBackend = fun
                     slot_p.env <- null
                 slot_p.active <- false
 
-;;; Discharge Layer 2 `/kit/reload/GuestSwapBackend 'C` against `hctx` for atomic Wasm hot reload.
+;;; Discharge Layer 2 `/grout/reload/GuestSwapBackend 'C` against `hctx` for atomic Wasm hot reload.
 public runGuestSwapBackend = fun
     hctx: ptr 'C WasmHostContext
     orch: ptr 'C (Mod/ModOrchestrator 'C)
@@ -1285,8 +1285,8 @@ public runGuestSwapBackend = fun
                     empty_r = local [WRT/valU32 0]
                     gptr.call "import_state" args_arr[0 ..< 2] empty_r[0 ..< 0]
 
-;;; Zero-overhead native `where` runner composing Layer 2 `KitEcs`, `KitEcsSlab`, `KitEvents`,
-;;; `KitTime`, and `KitInput` directly onto host memory.
+;;; Zero-overhead native `where` runner composing Layer 2 `GroutEcs`, `GroutEcsSlab`, `GroutEvents`,
+;;; `GroutTime`, and `GroutInput` directly onto host memory.
 public NativeHostRunner = newtype struct {
     ;;; Active simulation ECS world.
     .world: ptr 'C World
@@ -1313,17 +1313,17 @@ public NativeHostRunner = newtype struct {
     setOwnerId = fun self: ptr $R Self, owner_id: U32 -> () with [/mem/Write R].
         self.owner_id <- owner_id
 
-    ;;; Discharge `[KitEcs, KitEcsSlab]` directly against `self.world`.
+    ;;; Discharge `[GroutEcs, GroutEcsSlab]` directly against `self.world`.
     runWorld = fun
         self: ptr 'C Self
-        body: fun () -> $O with [Ecs/KitEcs, Ecs/KitEcsSlab, ...$Rest]
+        body: fun () -> $O with [Ecs/GroutEcs, Ecs/GroutEcsSlab, ...$Rest]
     -> O with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err, ...Rest].
         Ecs/runWithWorldAndSlab self.world body
 
-    ;;; Discharge `KitEvents` directly against `self.world`.
+    ;;; Discharge `GroutEvents` directly against `self.world`.
     runEvents = fun
         self: ptr 'C Self
-        body: fun () -> $O with [Ecs/KitEvents, ...$Rest]
+        body: fun () -> $O with [Ecs/GroutEvents, ...$Rest]
     -> O with [
         /mem/ReadWrite 'Shared
         /mem/ReadWrite 'C
@@ -1334,31 +1334,31 @@ public NativeHostRunner = newtype struct {
     ].
         Ecs/runEventsWithWorld self.world self.owner_id body
 
-    ;;; Discharge `KitTime` directly against `self.time`.
+    ;;; Discharge `GroutTime` directly against `self.time`.
     runTime = fun
         self: ptr $R Self
-        body: fun () -> $O with [AppMod/KitTime, ...$Rest]
+        body: fun () -> $O with [AppMod/GroutTime, ...$Rest]
     -> O with [/mem/Read R, /mem/Read 'C, /ctrl/Err, ...Rest].
         tp = self.time orelse /ctrl/fail 'InvalidState "NativeHostRunner missing FrameTime attachment"
         AppMod/runWithFrameTime tp body
 
-    ;;; Discharge `KitInput` directly against `self.input`.
+    ;;; Discharge `GroutInput` directly against `self.input`.
     runInput = fun
         self: ptr $R Self
-        body: fun () -> $O with [Win/KitInput, ...$Rest]
+        body: fun () -> $O with [Win/GroutInput, ...$Rest]
     -> O with [/mem/Read R, /mem/Read 'C, /ctrl/Err, ...Rest].
         ip = self.input orelse /ctrl/fail 'InvalidState "NativeHostRunner missing InputState attachment"
         Win/runWithInputState ip body
 
-    ;;; Discharge all standard Layer 2 SDK effects (`KitEcs`, `KitEcsSlab`, `KitEvents`, `KitTime`, `KitInput`).
+    ;;; Discharge all standard Layer 2 SDK effects (`GroutEcs`, `GroutEcsSlab`, `GroutEvents`, `GroutTime`, `GroutInput`).
     runAll = fun
         self: ptr 'C Self
         body: fun () -> $O with [
-            Ecs/KitEcs
-            Ecs/KitEcsSlab
-            Ecs/KitEvents
-            AppMod/KitTime
-            Win/KitInput
+            Ecs/GroutEcs
+            Ecs/GroutEcsSlab
+            Ecs/GroutEvents
+            AppMod/GroutTime
+            Win/GroutInput
             ...$Rest
         ]
     -> O with [
@@ -1378,7 +1378,7 @@ public NativeHostRunner = newtype struct {
 public WasmHostState = struct {
     ;;; Wasmtime runtime instance.
     .rt: WRT/WasmRuntime
-    ;;; Wasmtime memory ID backing `("kit", "ecs")`.
+    ;;; Wasmtime memory ID backing `("grout", "ecs")`.
     .ecs_mem_id: U32
     ;;; Concrete Layer 2 `App 'C 'C` (`MetaWorld`, `HookRegistry`, `AssetServer`, `ModOrchestrator`).
     .app: App
@@ -1405,7 +1405,7 @@ public WasmHost = newtype struct {
     ;;; Heap-allocated host state in `'C`.
     .state: opt ptr 'C WasmHostState = null
 } with
-    ;;; Initialize a `WasmHost` with default 16..1024 Wasm pages for the shared `("kit", "ecs")` memory.
+    ;;; Initialize a `WasmHost` with default 16..1024 Wasm pages for the shared `("grout", "ecs")` memory.
     init = fun () -> Self with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C
@@ -1414,7 +1414,7 @@ public WasmHost = newtype struct {
     ].
         initWithPages default_ecs_initial_pages default_ecs_max_pages
 
-    ;;; Initialize a `WasmHost` with explicit initial and max Wasm 64 KiB page counts for `("kit", "ecs")`.
+    ;;; Initialize a `WasmHost` with explicit initial and max Wasm 64 KiB page counts for `("grout", "ecs")`.
     initWithPages = fun initial_pages: U32, max_pages: U32 -> Self with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C
@@ -1473,7 +1473,7 @@ public WasmHost = newtype struct {
 
         Self{ .state = st }
 
-    ;;; Initialize the attached `/kit/reload/GuestReloader 'C` using ambient `/time/Clock`.
+    ;;; Initialize the attached `/grout/reload/GuestReloader 'C` using ambient `/time/Clock`.
     initReloader = fun self: ptr $R Self, cfg: Reload/GuestReloaderConfig -> ptr 'C (Reload/GuestReloader 'C)
         with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /time/Clock, /ctrl/Err].
             st = self.statePtr ()
@@ -1486,7 +1486,7 @@ public WasmHost = newtype struct {
             st.reloader <- r
             r
 
-    ;;; Initialize the attached `/kit/reload/AssetReloader 'C` using ambient `/time/Clock`.
+    ;;; Initialize the attached `/grout/reload/AssetReloader 'C` using ambient `/time/Clock`.
     initAssetReloader = fun self: ptr $R Self, cfg: Reload/AssetReloaderConfig -> ptr 'C (Reload/AssetReloader 'C)
         with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /time/Clock, /ctrl/Err].
             st = self.statePtr ()
@@ -1632,7 +1632,7 @@ public WasmHost = newtype struct {
     -> () with [/mem/Read R, /mem/ReadWrite 'C, /ctrl/Err].
         (self.hostContext ()).setExtraEnvHook hook_fn user_data
 
-    ;;; Ensure the shared `("kit", "ecs")` linear memory has at least `min_free_bytes` free.
+    ;;; Ensure the shared `("grout", "ecs")` linear memory has at least `min_free_bytes` free.
     ensureEcsHeadroom = fun self: ptr $R Self, min_free_bytes: U32 -> ()
         with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
             (self.hostContext ()).ensureEcsHeadroom min_free_bytes
@@ -1825,7 +1825,7 @@ public WasmHost = newtype struct {
                     self.callModTick mid dt
                 i <- i + 1
 
-    ;;; Execute `/kit/app` schedules (`fixed_update`, `frame_update`, `render`) with live `HookHostBridge`.
+    ;;; Execute `/grout/app` schedules (`fixed_update`, `frame_update`, `render`) with live `HookHostBridge`.
     stepAppFrame = fun self: ptr $R Self, dt: F32 -> U32
         with [
             /mem/Read R
@@ -1839,7 +1839,7 @@ public WasmHost = newtype struct {
             hb.withGuestDispatch. fun ().
                 (self.app ()).stepFrameWithDispatch dt
 
-    ;;; Poll watched guest mods via `/kit/reload/GuestReloader`.
+    ;;; Poll watched guest mods via `/grout/reload/GuestReloader`.
     pollHotReloads = fun
         self: ptr $R Self
         events_out: ptr $Re (/mem/ArrayList 'C (Reload/GuestReloadEvent 'C))
@@ -1865,7 +1865,7 @@ public WasmHost = newtype struct {
             runGuestSwapBackend hctx orch. fun ().
                 rel.poll hrefs orch events_out
 
-    ;;; Trigger an immediate hot reload of `mod_id` via `/kit/reload/GuestReloader`.
+    ;;; Trigger an immediate hot reload of `mod_id` via `/grout/reload/GuestReloader`.
     reloadModNow = fun
         self: ptr $R Self
         mod_id: ptr $Rm slice U8
@@ -1891,7 +1891,7 @@ public WasmHost = newtype struct {
             runGuestSwapBackend hctx orch. fun ().
                 rel.reloadModNow hrefs orch mod_id
 
-    ;;; Poll watched `.tesspack` asset packs via `/kit/reload/AssetReloader`.
+    ;;; Poll watched `.tesspack` asset packs via `/grout/reload/AssetReloader`.
     pollAssetReloads = fun
         self: ptr $R Self
         events_out: ptr $Re (/mem/ArrayList 'C (Reload/AssetReloadEvent 'C))

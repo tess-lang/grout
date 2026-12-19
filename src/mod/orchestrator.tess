@@ -365,9 +365,9 @@ public runNativeOnly = fun
             /ctrl/fail 'NoWasmBackend "cannot invoke Wasm mod service without an active ModWasmBackend handler"
         (ModWasmBackend RM).dropMod _ => ()
 
-;;; Unified Layer 2 mod coordination boundary effect (`effect [/attr/abi "kit.mod"]`).
-;;; Discharges natively via `ModPhaseCtx.runWithKitMod` or lowers to `"kit.mod"` Wasm imports.
-public KitMod = effect [/attr/abi "kit.mod"].
+;;; Unified Layer 2 mod coordination boundary effect (`effect [/attr/abi "grout.mod"]`).
+;;; Discharges natively via `ModPhaseCtx.runWithGroutMod` or lowers to `"grout.mod"` Wasm imports.
+public GroutMod = effect [/attr/abi "grout.mod"].
     ;;; Return the current `ModPhase` discriminant (`0=declare`, `1=wire`, `2=ready`, `3=running`).
     currentPhase : fun () -> U32
     ;;; Return `true` when mod `id` is currently loaded and active.
@@ -1038,10 +1038,10 @@ public ModPhaseCtx = fun RM: Region -> Type.
             syncAssetRegistry self.host.meta self.host.assets self.asset_reg_entity
             mid
 
-        ;;; Discharge the `KitMod` boundary effect natively against this `ModPhaseCtx`.
-        runWithKitMod = fun
+        ;;; Discharge the `GroutMod` boundary effect natively against this `ModPhaseCtx`.
+        runWithGroutMod = fun
             self: ptr $Rs Self
-            body: fun () -> $Out with [KitMod, ...$Rest]
+            body: fun () -> $Out with [GroutMod, ...$Rest]
         -> Out with [
             /mem/Read Rs
             /mem/ReadWrite RM
@@ -1053,19 +1053,19 @@ public ModPhaseCtx = fun RM: Region -> Type.
             do
                 body ()
             where
-                KitMod.currentPhase () => match self.phase.
+                GroutMod.currentPhase () => match self.phase.
                     .declare => U32 0
                     .wire => U32 1
                     .ready => U32 2
                     .running => U32 3
-                KitMod.isModLoaded id => self.isModLoaded id
-                KitMod.defineHookPoint name in_sz out_sz => U32 (self.defineHookPoint name in_sz out_sz)
-                KitMod.attachHook point_name ph_raw prio exp_name => do
+                GroutMod.isModLoaded id => self.isModLoaded id
+                GroutMod.defineHookPoint name in_sz out_sz => U32 (self.defineHookPoint name in_sz out_sz)
+                GroutMod.attachHook point_name ph_raw prio exp_name => do
                     ph : /ext/HookPhase = if ph_raw == 0. .before else if ph_raw == 1. .around else .after
                     U64 (self.attachGuestHook point_name ph prio self.guest_id exp_name)
-                KitMod.publishService sname exp_name => self.publishGuestService sname self.guest_id exp_name
-                KitMod.hasService sname => self.hasService sname
-                KitMod.callServiceI32 sname a0 a1 => self.callServiceI32 sname a0 a1
+                GroutMod.publishService sname exp_name => self.publishGuestService sname self.guest_id exp_name
+                GroutMod.hasService sname => self.hasService sname
+                GroutMod.callServiceI32 sname a0 a1 => self.callServiceI32 sname a0 a1
 
 ;;; Phase callback signature for native extensions participating in `declare`, `wire`, `ready`, and `unload`.
 public ModPhaseFn = fun RM: Region -> Type.
@@ -1449,7 +1449,7 @@ public ModOrchestrator = fun RM: Region -> Type.
                 mp = self.mods.getPtr idx catch unreachable
                 if mp.has_abi_manifest. @mp.abi_manifest else null
 
-        ;;; Toggle the Tier-2 registry-sealed flag (used by `/kit/reload` around single-mod `declare`/`wire`).
+        ;;; Toggle the Tier-2 registry-sealed flag (used by `/grout/reload` around single-mod `declare`/`wire`).
         setRegistriesSealed = fun self: ptr $Rs Self, sealed: Bool -> ()
             with [/mem/ReadWrite Rs, /mem/ReadWrite RM].
                 when self.shared is val sh.
@@ -2059,7 +2059,7 @@ public ModOrchestrator = fun RM: Region -> Type.
 
             ;; Register `ProvidedCapability` component in MetaWorld once.
             wp = host.meta.worldPtr ()
-            c_cap = wp.registerComponentWithDefault ProvidedCapability "kit.mod.ProvidedCapability" ProvidedCapability{}
+            c_cap = wp.registerComponentWithDefault ProvidedCapability "grout.mod.ProvidedCapability" ProvidedCapability{}
 
             ;; Spawn Meta-World extension entities and `ProvidesCap` capability entities in topo order.
             ti = local USize 0

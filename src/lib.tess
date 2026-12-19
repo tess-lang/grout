@@ -1,10 +1,10 @@
-;;; Root entry point of the Layer 2 `kit` portable app package.
+;;; Root entry point of the Layer 2 `grout` portable app package.
 ;;;
-;;; Re-exports `/kit/ecs`, `/kit/asset`, `/kit/mod`, `/kit/app`, `/kit/reload`, `/kit/gfx`,
-;;; and `/kit/window`, and tracks the package version.
+;;; Re-exports `/grout/ecs`, `/grout/asset`, `/grout/mod`, `/grout/app`, `/grout/reload`, `/grout/gfx`,
+;;; and `/grout/window`, and tracks the package version.
 
-;;; Semantic version string of the `kit` package.
-public kit_version : ptr 'Constant slice U8 = "0.1.0"
+;;; Semantic version string of the `grout` package.
+public grout_version : ptr 'Constant slice U8 = "0.1.0"
 
 public ecs = ~/ecs
 public asset = ~/asset

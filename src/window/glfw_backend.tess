@@ -1,5 +1,5 @@
 ;;; Main-thread-affined native GLFW 3.4 backend (`GlfwRuntime`, `GlfwWindow`, `runGlfwWindow`)
-;;; built on vendored `kit/deps/glfw/` with runtime `dlopen` platform loading.
+;;; built on vendored `grout/deps/glfw/` with runtime `dlopen` platform loading.
 ;;;
 ;;; Every mutating OS window call requires `/thread/Affinity 'Main`, statically preventing
 ;;; off-thread window creation or event polling.
@@ -405,11 +405,11 @@ public GlfwWindow = newtype struct {
         w.add entity meta.handles.window_handle h
         w.flush ()
 
-;;; Discharge `KitWindow` and `KitInput` directly against a live main-thread `GlfwWindow` and `WindowState`.
+;;; Discharge `GroutWindow` and `GroutInput` directly against a live main-thread `GlfwWindow` and `WindowState`.
 public runGlfwWindow = fun
     win: ptr $Rw GlfwWindow
     state: ptr $Rs wt/WindowState
-    body: fun () -> $Out with [wc/KitWindow, wc/KitInput, ...$Rest]
+    body: fun () -> $Out with [wc/GroutWindow, wc/GroutInput, ...$Rest]
 -> Out with [
     /mem/Read Rw
     /mem/ReadWrite Rs
@@ -420,26 +420,26 @@ public runGlfwWindow = fun
     (/thread/Affinity 'Main).check ()
     win.syncState state
     do body () where
-        wc/KitWindow.width () => (win.windowSize ())[0]
-        wc/KitWindow.height () => (win.windowSize ())[1]
-        wc/KitWindow.framebufferWidth () => (win.framebufferSize ())[0]
-        wc/KitWindow.framebufferHeight () => (win.framebufferSize ())[1]
-        wc/KitWindow.contentScale () => win.contentScale ()
-        wc/KitWindow.shouldClose () => win.shouldClose ()
-        wc/KitWindow.requestClose () => do
+        wc/GroutWindow.width () => (win.windowSize ())[0]
+        wc/GroutWindow.height () => (win.windowSize ())[1]
+        wc/GroutWindow.framebufferWidth () => (win.framebufferSize ())[0]
+        wc/GroutWindow.framebufferHeight () => (win.framebufferSize ())[1]
+        wc/GroutWindow.contentScale () => win.contentScale ()
+        wc/GroutWindow.shouldClose () => win.shouldClose ()
+        wc/GroutWindow.requestClose () => do
             win.setShouldClose true
             state.should_close <- true
-        wc/KitWindow.setTitle title => do
+        wc/GroutWindow.setTitle title => do
             win.setTitle title
             state.setTitle title
-        wc/KitWindow.pollEvents () => do
+        wc/GroutWindow.pollEvents () => do
             G/glfwPollEvents ()
             win.pollInput @state.input
             win.syncState state
             state.poll_count <- state.poll_count + 1
-        wc/KitInput.isKeyDown key => state.input.isKeyDown key
-        wc/KitInput.isKeyPressed key => state.input.isKeyPressed key
-        wc/KitInput.mouseX () => state.input.mouse_x
-        wc/KitInput.mouseY () => state.input.mouse_y
-        wc/KitInput.isMouseDown btn => state.input.isMouseDown btn
-        wc/KitInput.scrollY () => state.input.scroll_y
+        wc/GroutInput.isKeyDown key => state.input.isKeyDown key
+        wc/GroutInput.isKeyPressed key => state.input.isKeyPressed key
+        wc/GroutInput.mouseX () => state.input.mouse_x
+        wc/GroutInput.mouseY () => state.input.mouse_y
+        wc/GroutInput.isMouseDown btn => state.input.isMouseDown btn
+        wc/GroutInput.scrollY () => state.input.scroll_y

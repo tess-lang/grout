@@ -39,17 +39,9 @@ public SnapshotHeader = struct {
     .entity_count: U32 = 0
 }
 
-private appendU32Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U32 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-        out.append (/instr/castWrap U8 v)
-        out.append (/instr/castWrap U8 (v bshr 8))
-        out.append (/instr/castWrap U8 (v bshr 16))
-        out.append (/instr/castWrap U8 (v bshr 24))
+private appendU32Le = /bits/appendLeU32
 
-private appendU64Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U64 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-        appendU32Le out (/instr/castWrap U32 v)
-        appendU32Le out (/instr/castWrap U32 (v bshr 32))
+private appendU64Le = /bits/appendLeU64
 
 private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
@@ -61,17 +53,19 @@ private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
 
 private readU32LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U32
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
-        b0 = readU8Checked src pos
-        b1 = readU8Checked src pos
-        b2 = readU8Checked src pos
-        b3 = readU8Checked src pos
-        U32 b0 bor (U32 b1 bshl 8) bor (U32 b2 bshl 16) bor (U32 b3 bshl 24)
+        when pos.* > src.len or 4 > src.len - pos.*.
+            /ctrl/fail 'CorruptSnapshot "unexpected end of world snapshot"
+        v = /bits/readLeU32 src pos.*
+        pos.* <- pos.* + 4
+        v
 
 private readU64LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U64
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
-        lo = readU32LeChecked src pos
-        hi = readU32LeChecked src pos
-        U64 lo bor (U64 hi bshl 32)
+        when pos.* > src.len or 8 > src.len - pos.*.
+            /ctrl/fail 'CorruptSnapshot "unexpected end of world snapshot"
+        v = /bits/readLeU64 src pos.*
+        pos.* <- pos.* + 8
+        v
 
 private readBytesChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize, len: USize -> ptr R slice U8
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].

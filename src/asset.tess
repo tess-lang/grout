@@ -1,4 +1,4 @@
-;;; Public `/kit/asset` facade exporting the Layer 2 `AssetServer` resource and mount metadata.
+;;; Public `/grout/asset` facade exporting the Layer 2 `AssetServer` resource and mount metadata.
 
 public MountId = ~/asset/store/MountId
 public MountKind = ~/asset/store/MountKind

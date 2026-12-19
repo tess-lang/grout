@@ -1,4 +1,4 @@
-;;; Freestanding deterministic `MemoryFs` + `StepClock` unit tests for `/kit/reload` `GuestReloader`:
+;;; Freestanding deterministic `MemoryFs` + `StepClock` unit tests for `/grout/reload` `GuestReloader`:
 ;;; - Poll interval gating, debounce window, and source + dependency mtime detection
 ;;; - Compile failure rollback and `PermissionPolicy` denial rollback leaving live guest intact
 ;;; - Exact reload pipeline order: recompile -> policy check -> stage -> export_state -> on_unload
@@ -124,7 +124,7 @@ private guest_abi_ok : ptr 'Constant slice U8 =
     \\    "imported": []
     \\  },
     \\  "capabilities": [
-    \\    { "abi_name": "kit.ecs", "display_name": "KitEcs", "ops": [] }
+    \\    { "abi_name": "grout.ecs", "display_name": "GroutEcs", "ops": [] }
     \\  ],
     \\  "lifecycle": { "on_load": false, "on_unload": true, "on_reload": true, "export_state": true, "import_state": true, "on_init": false }
     \\}

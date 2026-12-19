@@ -1,8 +1,8 @@
-;;; Layer 2 portable GPU shader and resource loader contract (`effect [/attr/abi "kit.gfx"]`).
+;;; Layer 2 portable GPU shader and resource loader contract (`effect [/attr/abi "grout.gfx"]`).
 ;;;
 ;;; Provides a thin, portable graphics resource, inline-shader registration, and render/compute
 ;;; pass contract shared across desktop Vulkan 1.3 hosts (Layer 3 Mosaic) and browser WebGPU
-;;; hosts (`kit/examples/web-host/` via `naga-wasm`), plus a freestanding `GfxRecorder RM`
+;;; hosts (`grout/examples/web-host/` via `naga-wasm`), plus a freestanding `GfxRecorder RM`
 ;;; backend for headless testing and `HotPipeline` shader reload integration.
 
 ecs = ~/ecs
@@ -324,8 +324,8 @@ public RenderPassDesc = struct {
     .clear_a: F32 = 1.0
 }
 
-;;; Compiler-lowered boundary effect (`"kit.gfx"`) exposing portable inline-shader and GPU resource operations.
-public KitGfx = effect [/attr/abi "kit.gfx"].
+;;; Compiler-lowered boundary effect (`"grout.gfx"`) exposing portable inline-shader and GPU resource operations.
+public GroutGfx = effect [/attr/abi "grout.gfx"].
     ;;; Register a compiled SPIR-V 1.6 shader binary and reflection manifest, returning a `ShaderHandle`.
     registerShader : fun
         name: ptr $Rn slice U8
@@ -402,45 +402,45 @@ private spirvWordsAsBytes = fun words: ptr $R slice U32 -> ptr R slice U8.
     when words.len == 0. return /mem/emptySlice R U8
     /unsafe/eraseAction (/mem/sliceAsBytes words)
 
-;;; Register an inline `shader.` or `/gpu/ShaderBlob` through `KitGfx` (zero-copy over SPIR-V words).
-public registerShaderBlob = fun blob: /gpu/ShaderBlob -> ShaderHandle with [KitGfx].
+;;; Register an inline `shader.` or `/gpu/ShaderBlob` through `GroutGfx` (zero-copy over SPIR-V words).
+public registerShaderBlob = fun blob: /gpu/ShaderBlob -> ShaderHandle with [GroutGfx].
     spv_bytes = spirvWordsAsBytes blob.spirv
-    KitGfx.registerShader blob.name blob.target blob.spv_hash spv_bytes blob.manifest_json
+    GroutGfx.registerShader blob.name blob.target blob.spv_hash spv_bytes blob.manifest_json
 
-;;; Register a decoded `tess.shaders` Wasm custom-section entry through `KitGfx`.
+;;; Register a decoded `tess.shaders` Wasm custom-section entry through `GroutGfx`.
 public registerEmbeddedShader = fun entry: /ext/EmbeddedShaderEntry $Rw -> ShaderHandle with [
-    KitGfx
+    GroutGfx
     /mem/Read Rw
 ].
     tgt: /gpu/ShaderTarget = if entry.target == 1. .spirv64 else .spirv32
-    KitGfx.registerShader entry.name tgt entry.spv_hash entry.spv_bytes entry.manifest_json
+    GroutGfx.registerShader entry.name tgt entry.spv_hash entry.spv_bytes entry.manifest_json
 
 ;;; Upload a typed value `value` into GPU buffer `handle` at byte `offset`.
-public writeUniform = fun handle: BufferHandle, offset: U32, value: $T -> () with [KitGfx].
+public writeUniform = fun handle: BufferHandle, offset: U32, value: $T -> () with [GroutGfx].
     loc = local value
-    KitGfx.writeBuffer handle offset (/unsafe/eraseAction (/mem/asBytes @loc))
+    GroutGfx.writeBuffer handle offset (/unsafe/eraseAction (/mem/asBytes @loc))
 
 ;;; Upload a typed push-constant value `value` at byte `offset`.
-public pushConstants = fun offset: U32, value: $T -> () with [KitGfx].
+public pushConstants = fun offset: U32, value: $T -> () with [GroutGfx].
     loc = local value
-    KitGfx.setPushConstants offset (/unsafe/eraseAction (/mem/asBytes @loc))
+    GroutGfx.setPushConstants offset (/unsafe/eraseAction (/mem/asBytes @loc))
 
 ;;; Execute `body` inside a scoped render pass, always closing the pass via `defer`.
 public withRenderPass = fun
     desc: RenderPassDesc
-    body: fun () -> $Out with [KitGfx, ...$Rest]
--> Out with [KitGfx, ...Rest].
-    KitGfx.beginRenderPass desc
-    defer KitGfx.endRenderPass ()
+    body: fun () -> $Out with [GroutGfx, ...$Rest]
+-> Out with [GroutGfx, ...Rest].
+    GroutGfx.beginRenderPass desc
+    defer GroutGfx.endRenderPass ()
     body ()
 
 ;;; Execute `body` inside a scoped compute pass, always closing the pass via `defer`.
-public withComputePass = fun body: fun () -> $Out with [KitGfx, ...$Rest] -> Out with [
-    KitGfx
+public withComputePass = fun body: fun () -> $Out with [GroutGfx, ...$Rest] -> Out with [
+    GroutGfx
     ...Rest
 ].
-    KitGfx.beginComputePass ()
-    defer KitGfx.endComputePass ()
+    GroutGfx.beginComputePass ()
+    defer GroutGfx.endComputePass ()
     body ()
 
 ;;; Recorded metadata for one shader registered with `GfxRecorder`.
@@ -531,7 +531,7 @@ public RecordedCommand = struct {
     .arg3: U32 = 0
 }
 
-;;; Freestanding in-memory `KitGfx` recording and validation backend for native and `wasm32` hosts.
+;;; Freestanding in-memory `GroutGfx` recording and validation backend for native and `wasm32` hosts.
 public GfxRecorder = fun RM: Region -> Type.
     ShaderList = /mem/ArrayList RM RecordedShader
     BufferList = /mem/ArrayList RM RecordedBuffer
@@ -647,13 +647,13 @@ public GfxRecorder = fun RM: Region -> Type.
         ].
             self.last_buffer_write.slice ()
 
-;;; Discharge `KitGfx` against a freestanding `GfxRecorder RM` via a zero-overhead `where` handler.
+;;; Discharge `GroutGfx` against a freestanding `GfxRecorder RM` via a zero-overhead `where` handler.
 public runWithGfxRecorder = fun
     rec: ptr $Rr (GfxRecorder $RM)
-    body: fun () -> $Out with [KitGfx, ...$Rest]
+    body: fun () -> $Out with [GroutGfx, ...$Rest]
 -> Out with [/mem/ReadWrite Rr, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err, ...Rest].
     do body () where
-        KitGfx.registerShader name target spv_hash spv_bytes manifest_json => do
+        GroutGfx.registerShader name target spv_hash spv_bytes manifest_json => do
             ;; Reject malformed SPIR-V payloads (must be 4-byte aligned with SPIR-V magic 0x07230203).
             when spv_bytes.len < 20 or spv_bytes.len % 4 != 0. return ShaderHandle.invalid
             magic = /bits/readLeU32 spv_bytes 0
@@ -671,7 +671,7 @@ public runWithGfxRecorder = fun
                 .alive = true
             }
             h
-        KitGfx.replaceShader handle spv_hash spv_bytes manifest_json => do
+        GroutGfx.replaceShader handle spv_hash spv_bytes manifest_json => do
             when spv_bytes.len < 20 or spv_bytes.len % 4 != 0. return false
             magic = /bits/readLeU32 spv_bytes 0
             when magic != 0x07230203. return false
@@ -684,10 +684,10 @@ public runWithGfxRecorder = fun
                     sp.replace_count <- sp.replace_count + 1
                     true
                 null => false
-        KitGfx.destroyShader handle => do
+        GroutGfx.destroyShader handle => do
             when rec.findShaderPtr handle is val sp.
                 sp.alive <- false
-        KitGfx.createBuffer desc => do
+        GroutGfx.createBuffer desc => do
             h = BufferHandle rec.next_buffer_id
             rec.next_buffer_id <- rec.next_buffer_id + 1
             rec.buffers.append RecordedBuffer{
@@ -697,30 +697,30 @@ public runWithGfxRecorder = fun
                 .alive = true
             }
             h
-        KitGfx.writeBuffer handle _offset data => do
+        GroutGfx.writeBuffer handle _offset data => do
             when rec.findBufferPtr handle is val bp, bp.alive.
                 bp.write_count <- bp.write_count + 1
                 bp.bytes_written <- bp.bytes_written + U64 data.len
                 rec.last_buffer_write.clear ()
                 when data.len > 0.
                     rec.last_buffer_write.appendSlice data
-        KitGfx.destroyBuffer handle => do
+        GroutGfx.destroyBuffer handle => do
             when rec.findBufferPtr handle is val bp.
                 bp.alive <- false
-        KitGfx.createTexture _desc => do
+        GroutGfx.createTexture _desc => do
             h = TextureHandle rec.next_texture_id
             rec.next_texture_id <- rec.next_texture_id + 1
             rec.textures_created <- rec.textures_created + 1
             h
-        KitGfx.writeTexture _handle _w _h _pixels => ()
-        KitGfx.destroyTexture _handle => ()
-        KitGfx.createSampler _desc => do
+        GroutGfx.writeTexture _handle _w _h _pixels => ()
+        GroutGfx.destroyTexture _handle => ()
+        GroutGfx.createSampler _desc => do
             h = SamplerHandle rec.next_sampler_id
             rec.next_sampler_id <- rec.next_sampler_id + 1
             rec.samplers_created <- rec.samplers_created + 1
             h
-        KitGfx.destroySampler _handle => ()
-        KitGfx.createRenderPipeline desc => do
+        GroutGfx.destroySampler _handle => ()
+        GroutGfx.createRenderPipeline desc => do
             h = PipelineHandle rec.next_pipeline_id
             rec.next_pipeline_id <- rec.next_pipeline_id + 1
             rec.pipelines.append RecordedPipeline{
@@ -731,7 +731,7 @@ public runWithGfxRecorder = fun
                 .alive = true
             }
             h
-        KitGfx.createComputePipeline desc => do
+        GroutGfx.createComputePipeline desc => do
             h = PipelineHandle rec.next_pipeline_id
             rec.next_pipeline_id <- rec.next_pipeline_id + 1
             rec.pipelines.append RecordedPipeline{
@@ -741,7 +741,7 @@ public runWithGfxRecorder = fun
                 .alive = true
             }
             h
-        KitGfx.destroyPipeline handle => do
+        GroutGfx.destroyPipeline handle => do
             i = local USize 0
             while i < rec.pipelines.len ().
                 pp = rec.pipelines.getPtr i catch unreachable
@@ -749,46 +749,46 @@ public runWithGfxRecorder = fun
                     pp.alive <- false
                     break
                 i <- i + 1
-        KitGfx.createBindGroup _set_idx _entries => do
+        GroutGfx.createBindGroup _set_idx _entries => do
             h = BindGroupHandle rec.next_bind_group_id
             rec.next_bind_group_id <- rec.next_bind_group_id + 1
             rec.bind_groups_created <- rec.bind_groups_created + 1
             h
-        KitGfx.destroyBindGroup _handle => ()
-        KitGfx.surfaceWidth () => rec.surface_width
-        KitGfx.surfaceHeight () => rec.surface_height
-        KitGfx.beginRenderPass desc => do
+        GroutGfx.destroyBindGroup _handle => ()
+        GroutGfx.surfaceWidth () => rec.surface_width
+        GroutGfx.surfaceHeight () => rec.surface_height
+        GroutGfx.beginRenderPass desc => do
             rec.in_render_pass <- true
             rec.last_clear_color <- [desc.clear_r, desc.clear_g, desc.clear_b, desc.clear_a]
             rec.commands.append RecordedCommand{
                 .kind = .begin_render_pass
                 .arg0 = desc.target.raw ()
             }
-        KitGfx.setPipeline pipeline => do
+        GroutGfx.setPipeline pipeline => do
             rec.commands.append RecordedCommand{
                 .kind = .set_pipeline
                 .arg0 = pipeline.raw ()
             }
-        KitGfx.setBindGroup set_idx group => do
+        GroutGfx.setBindGroup set_idx group => do
             rec.commands.append RecordedCommand{
                 .kind = .set_bind_group
                 .arg0 = set_idx
                 .arg1 = group.raw ()
             }
-        KitGfx.setPushConstants offset data => do
+        GroutGfx.setPushConstants offset data => do
             rec.commands.append RecordedCommand{
                 .kind = .set_push_constants
                 .arg0 = offset
                 .arg1 = /instr/castWrap U32 data.len
             }
-        KitGfx.setVertexBuffer slot buf offset => do
+        GroutGfx.setVertexBuffer slot buf offset => do
             rec.commands.append RecordedCommand{
                 .kind = .set_vertex_buffer
                 .arg0 = slot
                 .arg1 = buf.raw ()
                 .arg2 = offset
             }
-        KitGfx.draw vc ic fv fi => do
+        GroutGfx.draw vc ic fv fi => do
             rec.draw_count <- rec.draw_count + 1
             rec.commands.append RecordedCommand{
                 .kind = .draw
@@ -797,13 +797,13 @@ public runWithGfxRecorder = fun
                 .arg2 = fv
                 .arg3 = fi
             }
-        KitGfx.endRenderPass () => do
+        GroutGfx.endRenderPass () => do
             rec.in_render_pass <- false
             rec.commands.append RecordedCommand{ .kind = .end_render_pass }
-        KitGfx.beginComputePass () => do
+        GroutGfx.beginComputePass () => do
             rec.in_compute_pass <- true
             rec.commands.append RecordedCommand{ .kind = .begin_compute_pass }
-        KitGfx.dispatch wx wy wz => do
+        GroutGfx.dispatch wx wy wz => do
             rec.dispatch_count <- rec.dispatch_count + 1
             rec.commands.append RecordedCommand{
                 .kind = .dispatch
@@ -811,11 +811,11 @@ public runWithGfxRecorder = fun
                 .arg1 = wy
                 .arg2 = wz
             }
-        KitGfx.endComputePass () => do
+        GroutGfx.endComputePass () => do
             rec.in_compute_pass <- false
             rec.commands.append RecordedCommand{ .kind = .end_compute_pass }
 
-;;; Discharge `/kit/reload/ShaderPipelineSwapper RM` against a live `GfxRecorder RM`, replacing
+;;; Discharge `/grout/reload/ShaderPipelineSwapper RM` against a live `GfxRecorder RM`, replacing
 ;;; existing shaders in place or registering new inline shaders discovered during hot reload.
 public runRecorderShaderSwapper = fun
     RM: Region
@@ -827,7 +827,7 @@ public runRecorderShaderSwapper = fun
             runWithGfxRecorder rec. fun ().
                 match rec.findShaderByNamePtr entry.name.
                     val existing => do
-                        ok = KitGfx.replaceShader existing.handle entry.spv_hash entry.spv_bytes entry.manifest_json
+                        ok = GroutGfx.replaceShader existing.handle entry.spv_hash entry.spv_bytes entry.manifest_json
                         unless ok.
                             /ctrl/fail 'ShaderSwapFailed "failed to replace inline shader in GfxRecorder"
                     null => do

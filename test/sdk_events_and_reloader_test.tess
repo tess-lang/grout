@@ -1,7 +1,7 @@
 ;;; Freestanding unit tests for the completed Layer 2 SDKs and `AssetReloader`:
-;;; - Zero-copy `KitEcsSlab` (`sdkGet`, `sdkQuery1`..`sdkQuery2Filtered`)
-;;; - Hierarchical synchronous `KitEvents` (`sdkOnEvent`, `sdkOnTagEvent`, `sdkFire`, `.veto`, nested fire)
-;;; - Portable `KitTime` (`FrameTime.advance`, `runWithFrameTime`)
+;;; - Zero-copy `GroutEcsSlab` (`sdkGet`, `sdkQuery1`..`sdkQuery2Filtered`)
+;;; - Hierarchical synchronous `GroutEvents` (`sdkOnEvent`, `sdkOnTagEvent`, `sdkFire`, `.veto`, nested fire)
+;;; - Portable `GroutTime` (`FrameTime.advance`, `runWithFrameTime`)
 ;;; - Deterministic `AssetReloader` (`MemoryFs` + `StepClock`, debounce, rollback on compile/reload errors)
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
@@ -138,12 +138,12 @@ test sdk_slab_queries_events_and_time = fun () -> () with [
                     /testing/expectEqual (U64 2) (app/frameNumber ())
                     /testing/expectEqual (I64 2_000_000) (app/nowNs ())
 
-                    c_pos = ecs/sdkRegisterComponent Pos "kit_test.Pos"
-                    c_vel = ecs/sdkRegisterComponent Vel "kit_test.Vel"
-                    c_frz = ecs/sdkRegisterComponent FrozenTag "kit_test.Frozen"
-                    c_arm = ecs/sdkRegisterComponent Armor "kit_test.Armor"
-                    c_phs = ecs/sdkRegisterComponent PhaseTag "kit_test.Phase"
-                    ev_dmg = ecs/sdkRegisterEvent DamageEv "kit_test.Damage"
+                    c_pos = ecs/sdkRegisterComponent Pos "grout_test.Pos"
+                    c_vel = ecs/sdkRegisterComponent Vel "grout_test.Vel"
+                    c_frz = ecs/sdkRegisterComponent FrozenTag "grout_test.Frozen"
+                    c_arm = ecs/sdkRegisterComponent Armor "grout_test.Armor"
+                    c_phs = ecs/sdkRegisterComponent PhaseTag "grout_test.Phase"
+                    ev_dmg = ecs/sdkRegisterEvent DamageEv "grout_test.Damage"
                     rel_eq = ecs/sdkRegisterRelation "EquippedBy" .multi
 
                     ecs/sdkOnEvent c_arm ev_dmg ecs/priority_normal armorReduce
@@ -163,7 +163,7 @@ test sdk_slab_queries_events_and_time = fun () -> () with [
                     ecs/sdkLink shield rel_eq hero
                     ecs/sdkFlush ()
 
-                    ;; Zero-copy filtered SoA query advances only non-frozen entities using KitTime.
+                    ;; Zero-copy filtered SoA query advances only non-frozen entities using GroutTime.
                     dt = app/deltaSeconds ()
                     flt = ecs/QueryFilter.none.withoutComp c_frz
                     ecs/sdkQuery2FilteredIn 'Shared c_pos c_vel flt. fun ents, ps, vs.

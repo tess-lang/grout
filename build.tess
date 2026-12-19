@@ -1,8 +1,8 @@
-;;; Pure-Tess build script for the Layer 2 `kit` workspace package.
+;;; Pure-Tess build script for the Layer 2 `grout` workspace package.
 ;;;
 ;;; Usage:
-;;;   tess build --manifest kit/package.tess --list-steps
-;;;   tess build --manifest kit/package.tess [test|test-native|test-wasm|test-native-so|glfw|test-glfw|web-host|test-web-host|check|fmt-check]
+;;;   tess build --manifest grout/package.tess --list-steps
+;;;   tess build --manifest grout/package.tess [test|test-native|test-wasm|test-native-so|glfw|test-glfw|web-host|test-web-host|check|fmt-check]
 
 private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
 
@@ -102,7 +102,7 @@ private buildGlfw = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nativ
     when /fs/exists R (hdr_file.slice ()) and not ctx.isStaleOne (lib_file.slice ()) ins[0 ..< 3].
         return
 
-    ctx.log "Building vendored GLFW 3.4 static library -> kit/tess-out/lib/libglfw.a"
+    ctx.log "Building vendored GLFW 3.4 static library -> grout/tess-out/lib/libglfw.a"
     lib_dir = local ctx.outPath "lib"
     defer lib_dir.deinit ()
     inc_dir = local ctx.outPath "include"
@@ -237,7 +237,7 @@ private copyIfStale = fun
         /fs/copyFile R src dst
 
 private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
-    ctx.log "Building WebGPU host demo -> kit/tess-out/web-host/"
+    ctx.log "Building WebGPU host demo -> grout/tess-out/web-host/"
     out_dir = local ctx.outPath "web-host"
     defer out_dir.deinit ()
     /fs/mkdir R (out_dir.slice ())
@@ -369,14 +369,14 @@ private runTestTarget = fun
     cmd.arg (man_p.slice ())
     ctx.addStdlibFlag @cmd
     cmd.setCwd (ctx.rootDir ())
-    ctx.runChecked @cmd "kit test suite failed"
+    ctx.runChecked @cmd "grout test suite failed"
 
 private testNative = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
-    ctx.log "Running kit unit tests (native)"
+    ctx.log "Running grout unit tests (native)"
     runTestTarget ctx "native"
 
 private testWasm = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
-    ctx.log "Running kit unit tests (wasm32)"
+    ctx.log "Running grout unit tests (wasm32)"
     runTestTarget ctx "wasm32"
 
 private testNativeSo = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
@@ -417,7 +417,7 @@ private testNativeSo = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
     if std_root.len > 0.
         cr.arg std_root
     else
-        cr.arg "../tess/std"
+        cr.arg "../base"
     cr.arg (work_dir.slice ())
     cr.setCwd (ctx.rootDir ())
     ctx.runChecked @cr "native .so hot-reload integration test failed"
@@ -440,15 +440,15 @@ private checkTarget = fun
     cmd.arg (man_p.slice ())
     ctx.addStdlibFlag @cmd
     cmd.arg (entry_p.slice ())
-    ctx.runChecked @cmd "kit check failed"
+    ctx.runChecked @cmd "grout check failed"
 
 private runCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
-    ctx.log "Checking kit/src/lib.tess (native & wasm32)"
+    ctx.log "Checking grout/src/lib.tess (native & wasm32)"
     checkTarget ctx "native"
     checkTarget ctx "wasm32"
 
 private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
-    ctx.log "Checking kit formatting"
+    ctx.log "Checking grout formatting"
     cmd = local ctx.tessCmd ()
     defer cmd.deinit ()
     cmd.arg "fmt"
@@ -460,10 +460,10 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.arg "build.tess"
     cmd.arg "package.tess"
     cmd.setCwd (ctx.rootDir ())
-    ctx.runChecked @cmd "kit formatting check failed"
+    ctx.runChecked @cmd "grout formatting check failed"
 
 public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
-    s_glfw = b.addNamedTask "glfw" "Build vendored GLFW 3.4 static library (kit/tess-out/lib/libglfw.a)" buildGlfw
+    s_glfw = b.addNamedTask "glfw" "Build vendored GLFW 3.4 static library (grout/tess-out/lib/libglfw.a)" buildGlfw
     s_test_glfw = b.addNamedTask "test-glfw" "Compile and run native vendored GLFW 3.4 smoke test" testGlfw
     b.dependOn s_test_glfw s_glfw
 
@@ -471,17 +471,17 @@ public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEf
     s_test_web = b.addNamedTask "test-web-host" "Run WebGPU host smoke tests (tess.abi, tess.shaders -> WGSL, EnvBuilder/Hooks)" testWebHost
     b.dependOn s_test_web s_web
 
-    s_native = b.addNamedTask "test-native" "Run kit freestanding test suite on native target" testNative
-    s_wasm = b.addNamedTask "test-wasm" "Run kit freestanding test suite on wasm32 target" testWasm
+    s_native = b.addNamedTask "test-native" "Run grout freestanding test suite on native target" testNative
+    s_wasm = b.addNamedTask "test-wasm" "Run grout freestanding test suite on wasm32 target" testWasm
     s_so = b.addNamedTask "test-native-so" "Run real native --emit=sharedlib .so hot-reload integration test" testNativeSo
-    s_check = b.addNamedTask "check" "Typecheck and lower kit/src/lib.tess for native and wasm32" runCheck
-    s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across kit sources and tests" runFmtCheck
+    s_check = b.addNamedTask "check" "Typecheck and lower grout/src/lib.tess for native and wasm32" runCheck
+    s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across grout sources and tests" runFmtCheck
 
-    s_test = b.step "test" "Run all kit tests (native, wasm32, .so reload, vendored GLFW, and WebGPU host smoke)"
+    s_test = b.step "test" "Run all grout tests (native, wasm32, .so reload, vendored GLFW, and WebGPU host smoke)"
     b.dependOn s_test s_native
     b.dependOn s_test s_wasm
     b.dependOn s_test s_so
     b.dependOn s_test s_test_glfw
     b.dependOn s_test s_test_web
 
-    _ = b.aliasStep "default" "Default step (runs full kit verification suite)" s_test
+    _ = b.aliasStep "default" "Default step (runs full grout verification suite)" s_test

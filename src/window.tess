@@ -1,17 +1,17 @@
-;;; Layer 2 portable windowing and input module (`/kit/window`).
+;;; Layer 2 portable windowing and input module (`/grout/window`).
 ;;;
 ;;; Provides:
 ;;; - Portable window/input types (`WindowConfig`, `WindowFlags`, `InputState`, `WindowState`)
-;;; - Compiler-lowered boundary effects `KitWindow` (`"kit.window"`) and `KitInput` (`"kit.input"`)
+;;; - Compiler-lowered boundary effects `GroutWindow` (`"grout.window"`) and `GroutInput` (`"grout.input"`)
 ;;; - Main-thread-affined (`with [/thread/Affinity 'Main]`) vendored GLFW 3.4 desktop backend
 ;;; - Browser `<canvas>` and DOM input helpers for `wasm32` hosts.
 
-;;; Version tag of the `/kit/window` module contract.
+;;; Version tag of the `/grout/window` module contract.
 public module_version : U32 = 1
 
 ;;; Portable window, key code, mouse button, and input state types submodule.
 public types = ~/window/types
-;;; Boundary effects `KitWindow` / `KitInput` and freestanding state handlers submodule.
+;;; Boundary effects `GroutWindow` / `GroutInput` and freestanding state handlers submodule.
 public contract = ~/window/contract
 ;;; Raw C FFI bindings to vendored GLFW 3.4 submodule.
 public glfw_ffi = ~/window/glfw_ffi
@@ -66,8 +66,8 @@ public WindowConfig = ~/window/types/WindowConfig
 public InputState = ~/window/types/InputState
 public WindowState = ~/window/types/WindowState
 
-public KitWindow = ~/window/contract/KitWindow
-public KitInput = ~/window/contract/KitInput
+public GroutWindow = ~/window/contract/GroutWindow
+public GroutInput = ~/window/contract/GroutInput
 public windowSize = ~/window/contract/windowSize
 public framebufferSize = ~/window/contract/framebufferSize
 public mousePos = ~/window/contract/mousePos

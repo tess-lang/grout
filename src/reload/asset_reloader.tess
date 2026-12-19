@@ -1,9 +1,9 @@
 ;;; Live declarative asset pack hot reloader (`AssetReloader RM`) built on `/fs/FsRead`,
-;;; `/time/Clock`, and `/kit/asset/AssetServer`.
+;;; `/time/Clock`, and `/grout/asset/AssetServer`.
 ;;;
 ;;; Freestanding Layer 2 module compiling identically for `native` and `wasm32` (testable
 ;;; deterministically with `/fs/MemoryFs` and `/time/StepClock`). Desktop hosts discharge
-;;; `AssetCompiler 'C` in-process via `/kit/host/EmbedCompiler`.
+;;; `AssetCompiler 'C` in-process via `/grout/host/EmbedCompiler`.
 
 asset = ~/asset
 

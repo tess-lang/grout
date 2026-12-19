@@ -1,10 +1,10 @@
-;;; Real native end-to-end integration test driver for `/kit/reload` `NativeReloader`:
+;;; Real native end-to-end integration test driver for `/grout/reload` `NativeReloader`:
 ;;; Compiles a real Tess module with `--target=native --emit=sharedlib` into a versioned `.so`/`.dylib`/`.dll`,
 ;;; loads v1 via real OS `dlopen`/`LoadLibraryA` (`runHostDynLibLoader`), steps it against a `PersistentShell`,
 ;;; verifies compile-error rollback, compiles v2 with updated logic, hot-reloads with live state handoff,
 ;;; verifies preserved state + updated v2 computation + old `.so` cleanup, and unloads cleanly.
 ;;;
-;;; Executed via `kit/build.tess` (`test-native-so`). Usage:
+;;; Executed via `grout/build.tess` (`test-native-so`). Usage:
 ;;;   native_so_reload_driver <tess_bin> <stdlib_root> <work_dir>
 
 reload = ~/reload

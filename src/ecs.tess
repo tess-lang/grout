@@ -1,4 +1,4 @@
-;;; Public `/kit/ecs` facade exporting the Multi-World ECS, Meta-World, schemas, and `"kit.ecs"` / `"kit.ecs.slab"` / `"kit.events"` SDKs.
+;;; Public `/grout/ecs` facade exporting the Multi-World ECS, Meta-World, schemas, and `"grout.ecs"` / `"grout.ecs.slab"` / `"grout.events"` SDKs.
 
 public EntityId = ~/ecs/types/EntityId
 public WorldId = ~/ecs/types/WorldId
@@ -102,9 +102,9 @@ public ChunkDesc = ~/ecs/sdk/ChunkDesc
 public QuerySpec = ~/ecs/sdk/QuerySpec
 public QueryCursor = ~/ecs/sdk/QueryCursor
 public QueryCursorTable = ~/ecs/sdk/QueryCursorTable
-public KitEcs = ~/ecs/sdk/KitEcs
+public GroutEcs = ~/ecs/sdk/GroutEcs
 public EcsMem = ~/ecs/sdk/EcsMem
-public KitEcsSlab = ~/ecs/sdk/KitEcsSlab
+public GroutEcsSlab = ~/ecs/sdk/GroutEcsSlab
 public slabBaseIn = ~/ecs/sdk/slabBaseIn
 public slabBase = ~/ecs/sdk/slabBase
 public ptrFromSlabBase = ~/ecs/sdk/ptrFromSlabBase
@@ -157,7 +157,7 @@ public propKindToU32 = ~/ecs/sdk_events/propKindToU32
 public propKindFromU32 = ~/ecs/sdk_events/propKindFromU32
 public packPropagation = ~/ecs/sdk_events/packPropagation
 public unpackPropagation = ~/ecs/sdk_events/unpackPropagation
-public KitEvents = ~/ecs/sdk_events/KitEvents
+public GroutEvents = ~/ecs/sdk_events/GroutEvents
 public SdkHandlerFn = ~/ecs/sdk_events/SdkHandlerFn
 public SdkTagHandlerFn = ~/ecs/sdk_events/SdkTagHandlerFn
 public SdkErasedHandlerFn = ~/ecs/sdk_events/SdkErasedHandlerFn

@@ -1,8 +1,8 @@
-;;; Public `/kit/reload` facade exporting `/refl` `FieldSchema` migration,
+;;; Public `/grout/reload` facade exporting `/refl` `FieldSchema` migration,
 ;;; unified guest hot reload (`GuestReloader`), live asset pack reload (`AssetReloader`),
 ;;; and native `.so`/`.dylib`/`.dll` reload (`NativeReloader`).
 
-;;; Version tag of the `/kit/reload` module contract.
+;;; Version tag of the `/grout/reload` module contract.
 public module_version : U32 = 1
 
 public MigrationPolicy = ~/reload/migrate/MigrationPolicy

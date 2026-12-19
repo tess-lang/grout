@@ -81,16 +81,16 @@ private metaFor = fun T: Type -> TypeMeta T.
     match /refl/typeInfo T.
         .unit _ => makeTypeMeta T .unit (U16 0) false
         .bool _ => makeTypeMeta T .bool (U16 1) false
-        .int_info ii => makeTypeMeta T (if ii.signed. .sint else .uint) ii.bits false
-        .float_info fi => makeTypeMeta T .float fi.bits false
-        .enum_info _ => makeTypeMeta T .enum_val (U16 0) false
-        .struct_info si => makeTypeMeta T .struct_val (U16 0) si.is_bitpacked
-        .union_info _ => makeTypeMeta T .union_val (U16 0) false
-        .array_info _ => makeTypeMeta T .array_val (U16 0) false
-        .vec_info _ => makeTypeMeta T .vec_val (U16 0) false
-        .opt_info _ => makeTypeMeta T .opt_val (U16 0) false
-        .newtype_info ni => match /refl/typeInfo ni.underlying.
-            .struct_info si => makeTypeMeta T .newtype_val (U16 0) si.is_bitpacked
+        .int ii => makeTypeMeta T (if ii.signed. .sint else .uint) ii.bits false
+        .float fi => makeTypeMeta T .float fi.bits false
+        .enum _ => makeTypeMeta T .enum_val (U16 0) false
+        .struct si => makeTypeMeta T .struct_val (U16 0) si.is_bitpacked
+        .union _ => makeTypeMeta T .union_val (U16 0) false
+        .array _ => makeTypeMeta T .array_val (U16 0) false
+        .vec _ => makeTypeMeta T .vec_val (U16 0) false
+        .opt _ => makeTypeMeta T .opt_val (U16 0) false
+        .newtype ni => match /refl/typeInfo ni.underlying.
+            .struct si => makeTypeMeta T .newtype_val (U16 0) si.is_bitpacked
             _ => makeTypeMeta T .newtype_val (U16 0) false
         _ => makeTypeMeta T .opaque_other (U16 0) false
 

@@ -1,4 +1,4 @@
-;;; Freestanding unit tests for Layer 2 Multi-World ECS (`/kit/ecs`):
+;;; Freestanding unit tests for Layer 2 Multi-World ECS (`/grout/ecs`):
 ;;; - Shared `SlabAllocator RM 'Ecs` multi-world isolation, growth, quotas, and external buffers
 ;;; - Comptime `/refl` `TypeSchema` & `FieldSchema` derivation, `/refl/defaults` capture, and codec
 ;;; - Bevy-style portable and host-only `Resource` singletons

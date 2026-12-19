@@ -1,10 +1,10 @@
-;;; Compiler-lowered boundary effects (`"kit.window"` and `"kit.input"`) and freestanding
+;;; Compiler-lowered boundary effects (`"grout.window"` and `"grout.input"`) and freestanding
 ;;; `WindowState` handlers for portable desktop and browser applications.
 
 wt = ~/window/types
 
-;;; Compiler-lowered boundary effect (`"kit.window"`) exposing portable window queries and controls.
-public KitWindow = effect [/attr/abi "kit.window"].
+;;; Compiler-lowered boundary effect (`"grout.window"`) exposing portable window queries and controls.
+public GroutWindow = effect [/attr/abi "grout.window"].
     ;;; Return the logical window width in screen coordinates / CSS pixels.
     width : fun () -> U32
     ;;; Return the logical window height in screen coordinates / CSS pixels.
@@ -24,8 +24,8 @@ public KitWindow = effect [/attr/abi "kit.window"].
     ;;; Poll pending OS or browser window/input events.
     pollEvents : fun () -> ()
 
-;;; Compiler-lowered boundary effect (`"kit.input"`) exposing portable keyboard and pointer input.
-public KitInput = effect [/attr/abi "kit.input"].
+;;; Compiler-lowered boundary effect (`"grout.input"`) exposing portable keyboard and pointer input.
+public GroutInput = effect [/attr/abi "grout.input"].
     ;;; Return `true` while `key` is currently held down.
     isKeyDown : fun key: wt/KeyCode -> Bool
     ;;; Return `true` on the frame `key` transitioned from released to pressed.
@@ -39,76 +39,76 @@ public KitInput = effect [/attr/abi "kit.input"].
     ;;; Return the accumulated vertical scroll wheel delta for the current frame.
     scrollY : fun () -> F32
 
-;;; Return the logical window dimensions `[width, height]` via `KitWindow`.
-public windowSize = fun () -> /math/UVec2 with [KitWindow].
-    [KitWindow.width (), KitWindow.height ()]
+;;; Return the logical window dimensions `[width, height]` via `GroutWindow`.
+public windowSize = fun () -> /math/UVec2 with [GroutWindow].
+    [GroutWindow.width (), GroutWindow.height ()]
 
-;;; Return the physical framebuffer dimensions `[width, height]` via `KitWindow`.
-public framebufferSize = fun () -> /math/UVec2 with [KitWindow].
-    [KitWindow.framebufferWidth (), KitWindow.framebufferHeight ()]
+;;; Return the physical framebuffer dimensions `[width, height]` via `GroutWindow`.
+public framebufferSize = fun () -> /math/UVec2 with [GroutWindow].
+    [GroutWindow.framebufferWidth (), GroutWindow.framebufferHeight ()]
 
-;;; Return the current pointer position `[x, y]` via `KitInput`.
-public mousePos = fun () -> /math/Vec2 with [KitInput].
-    [KitInput.mouseX (), KitInput.mouseY ()]
+;;; Return the current pointer position `[x, y]` via `GroutInput`.
+public mousePos = fun () -> /math/Vec2 with [GroutInput].
+    [GroutInput.mouseX (), GroutInput.mouseY ()]
 
-;;; Return `true` while `key` is held down via `KitInput`.
-public isKeyDown = fun key: wt/KeyCode -> Bool with [KitInput].
-    KitInput.isKeyDown key
+;;; Return `true` while `key` is held down via `GroutInput`.
+public isKeyDown = fun key: wt/KeyCode -> Bool with [GroutInput].
+    GroutInput.isKeyDown key
 
-;;; Return `true` on the frame `key` was freshly pressed via `KitInput`.
-public isKeyPressed = fun key: wt/KeyCode -> Bool with [KitInput].
-    KitInput.isKeyPressed key
+;;; Return `true` on the frame `key` was freshly pressed via `GroutInput`.
+public isKeyPressed = fun key: wt/KeyCode -> Bool with [GroutInput].
+    GroutInput.isKeyPressed key
 
-;;; Return `true` while mouse button `btn` is held down via `KitInput`.
-public isMouseDown = fun btn: wt/MouseButton -> Bool with [KitInput].
-    KitInput.isMouseDown btn
+;;; Return `true` while mouse button `btn` is held down via `GroutInput`.
+public isMouseDown = fun btn: wt/MouseButton -> Bool with [GroutInput].
+    GroutInput.isMouseDown btn
 
-;;; Return the accumulated vertical scroll wheel delta for the current frame via `KitInput`.
-public scrollY = fun () -> F32 with [KitInput].
-    KitInput.scrollY ()
+;;; Return the accumulated vertical scroll wheel delta for the current frame via `GroutInput`.
+public scrollY = fun () -> F32 with [GroutInput].
+    GroutInput.scrollY ()
 
-;;; Discharge `KitInput` directly against a freestanding `InputState`.
+;;; Discharge `GroutInput` directly against a freestanding `InputState`.
 public runWithInputState = fun
     input: ptr $Ri wt/InputState
-    body: fun () -> $Out with [KitInput, ...$Rest]
+    body: fun () -> $Out with [GroutInput, ...$Rest]
 -> Out with [/mem/Read Ri, ...Rest].
     do body () where
-        KitInput.isKeyDown key => input.isKeyDown key
-        KitInput.isKeyPressed key => input.isKeyPressed key
-        KitInput.mouseX () => input.mouse_x
-        KitInput.mouseY () => input.mouse_y
-        KitInput.isMouseDown btn => input.isMouseDown btn
-        KitInput.scrollY () => input.scroll_y
+        GroutInput.isKeyDown key => input.isKeyDown key
+        GroutInput.isKeyPressed key => input.isKeyPressed key
+        GroutInput.mouseX () => input.mouse_x
+        GroutInput.mouseY () => input.mouse_y
+        GroutInput.isMouseDown btn => input.isMouseDown btn
+        GroutInput.scrollY () => input.scroll_y
 
-;;; Discharge both `KitWindow` and `KitInput` against a freestanding `WindowState`.
+;;; Discharge both `GroutWindow` and `GroutInput` against a freestanding `WindowState`.
 public runWithWindowState = fun
     state: ptr $Rw wt/WindowState
-    body: fun () -> $Out with [KitWindow, KitInput, ...$Rest]
+    body: fun () -> $Out with [GroutWindow, GroutInput, ...$Rest]
 -> Out with [/mem/ReadWrite Rw, ...Rest].
     do body () where
-        KitWindow.width () => state.width
-        KitWindow.height () => state.height
-        KitWindow.framebufferWidth () => state.fb_width
-        KitWindow.framebufferHeight () => state.fb_height
-        KitWindow.contentScale () => state.content_scale
-        KitWindow.shouldClose () => state.should_close
-        KitWindow.requestClose () => do
+        GroutWindow.width () => state.width
+        GroutWindow.height () => state.height
+        GroutWindow.framebufferWidth () => state.fb_width
+        GroutWindow.framebufferHeight () => state.fb_height
+        GroutWindow.contentScale () => state.content_scale
+        GroutWindow.shouldClose () => state.should_close
+        GroutWindow.requestClose () => do
             state.should_close <- true
-        KitWindow.setTitle title => do
+        GroutWindow.setTitle title => do
             state.setTitle title
-        KitWindow.pollEvents () => do
+        GroutWindow.pollEvents () => do
             state.poll_count <- state.poll_count + 1
-        KitInput.isKeyDown key => state.input.isKeyDown key
-        KitInput.isKeyPressed key => state.input.isKeyPressed key
-        KitInput.mouseX () => state.input.mouse_x
-        KitInput.mouseY () => state.input.mouse_y
-        KitInput.isMouseDown btn => state.input.isMouseDown btn
-        KitInput.scrollY () => state.input.scroll_y
+        GroutInput.isKeyDown key => state.input.isKeyDown key
+        GroutInput.isKeyPressed key => state.input.isKeyPressed key
+        GroutInput.mouseX () => state.input.mouse_x
+        GroutInput.mouseY () => state.input.mouse_y
+        GroutInput.isMouseDown btn => state.input.isMouseDown btn
+        GroutInput.scrollY () => state.input.scroll_y
 
 ;;; Run a windowing operation requiring `/thread/Affinity 'Main`, enforcing main-thread execution at compile time.
 public runWindowOnMainThread = fun
     state: ptr $Rw wt/WindowState
-    body: fun () -> $Out with [KitWindow, KitInput, /thread/Affinity 'Main, ...$Rest]
+    body: fun () -> $Out with [GroutWindow, GroutInput, /thread/Affinity 'Main, ...$Rest]
 -> Out with [/mem/ReadWrite Rw, /thread/Affinity 'Main, ...Rest].
     (/thread/Affinity 'Main).check ()
     runWithWindowState state body

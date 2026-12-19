@@ -70,7 +70,7 @@ async function main() {
     });
     const hookVal = host.hooks.invoke("demo.energy", (x) => x * 2, 10);
 
-    modTitle.textContent = host.window.title || "Tess Kit WebGPU Host";
+    modTitle.textContent = host.window.title || "Tess Grout WebGPU Host";
     statHook.textContent = String(hookVal);
 
     capList.innerHTML = "";

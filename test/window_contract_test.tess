@@ -1,6 +1,6 @@
-;;; Freestanding unit tests for `/kit/window`:
+;;; Freestanding unit tests for `/grout/window`:
 ;;; - `WindowConfig`, `WindowState`, and `InputState` edge-triggered key & pointer transitions
-;;; - `KitWindow` and `KitInput` boundary effect handlers via `runWithWindowState`
+;;; - `GroutWindow` and `GroutInput` boundary effect handlers via `runWithWindowState`
 ;;; - Host `MetaWorld` `WindowHandle` synchronization
 ;;; - Browser `<canvas>` DPR computation and DOM key/button mapping (`web_backend`)
 ;;; - Compile-time `/thread/Affinity 'Main` enforcement via `runWindowOnMainThread`
@@ -25,7 +25,7 @@ private withHeap = fun
 
 test window_state_input_transitions_and_effects = fun () -> () with [/ctrl/Err].
     ws = local win/WindowState.fromConfig win/WindowConfig{
-        .title = "Kit Window"
+        .title = "Grout Window"
         .width = 1024
         .height = 600
         .platform = .null_headless
@@ -55,18 +55,18 @@ test window_state_input_transitions_and_effects = fun () -> () with [/ctrl/Err].
         /testing/expectEqual (U32 600) sz[1]
         /testing/expectEqual (U32 2048) fb[0]
         /testing/expectEqual (U32 1200) fb[1]
-        /testing/expect. win/KitWindow.contentScale () == 2.0
+        /testing/expect. win/GroutWindow.contentScale () == 2.0
         /testing/expect. win/isKeyDown win/key_space
         /testing/expect. win/isMouseDown win/mouse_left
         /testing/expect. not win/isMouseDown win/mouse_right
         /testing/expect. mp[0] == 320.0 and mp[1] == 180.0
         /testing/expect. win/scrollY () == -3.5
 
-        win/KitWindow.setTitle "Updated Title"
-        win/KitWindow.pollEvents ()
-        /testing/expect. not win/KitWindow.shouldClose ()
-        win/KitWindow.requestClose ()
-        /testing/expect. win/KitWindow.shouldClose ()
+        win/GroutWindow.setTitle "Updated Title"
+        win/GroutWindow.pollEvents ()
+        /testing/expect. not win/GroutWindow.shouldClose ()
+        win/GroutWindow.requestClose ()
+        /testing/expect. win/GroutWindow.shouldClose ()
 
     /testing/expect. ws.title.eqlSlice "Updated Title"
     /testing/expectEqual (U64 1) ws.poll_count
@@ -119,7 +119,7 @@ test window_main_thread_affinity_discharge = fun () -> () with [/ctrl/Err].
     ;; Simulate discharging `/thread/Affinity 'Main` cleanly without requiring OS thread syscalls on wasm32.
     res = do
         win/runWindowOnMainThread @ws. fun ().
-            win/KitWindow.width () + win/KitWindow.height ()
+            win/GroutWindow.width () + win/GroutWindow.height ()
     where
         (/thread/Affinity 'Main).check () => ()
     /testing/expectEqual (U32 1120) res

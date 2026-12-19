@@ -1,4 +1,4 @@
-;;; Freestanding unit tests for `/kit/gfx` (`KitGfx`, `GfxRecorder`, `HotPipeline` shader swap,
+;;; Freestanding unit tests for `/grout/gfx` (`GroutGfx`, `GfxRecorder`, `HotPipeline` shader swap,
 ;;; and dual native/`wasm32` `TrustedPluginCallbacks` execution).
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
@@ -43,7 +43,7 @@ private inline_compute_shader = shader.
         u: ComputeUniforms = u_buf
         idx = gid[0]
         when idx < u.count.
-            out_buf[idx] <- /gpu/vec4 u.scale 0.5 0.25 1.0
+            out_buf[idx] <- /math/vec4 u.scale 0.5 0.25 1.0
 
 private QuadUniforms = struct [/attr/std140] {
     .time: F32 = 0.0
@@ -63,7 +63,7 @@ private inline_quad_shader = shader.
     ].
         px: F32 = if vid == 1. 3.0 else -1.0
         py: F32 = if vid == 2. 3.0 else -1.0
-        pos <- /gpu/vec4 px py 0.0 1.0
+        pos <- /math/vec4 px py 0.0 1.0
 
     public frag = fun () -> () with [
         /attr/stage .fragment
@@ -71,7 +71,7 @@ private inline_quad_shader = shader.
         /mem/Write 'Output
     ].
         u: QuadUniforms = u_buf
-        out_c <- /gpu/vec4 u.tint[0] u.tint[1] u.tint[2] 1.0
+        out_c <- /math/vec4 u.tint[0] u.tint[1] u.tint[2] 1.0
 
 private SampleBody = struct {
     .x: F32 = 0.0
@@ -86,16 +86,16 @@ private p_pipe_id = shared U32 0
 private p_ent = shared ecs/EntityId.null_entity
 
 private samplePluginLoad = fun () -> () with gfx/PluginEffects.
-    win/KitWindow.setTitle "Trusted Plugin"
+    win/GroutWindow.setTitle "Trusted Plugin"
     c = ecs/sdkRegisterComponent SampleBody "sample.Body"
     p_comp_id <- c.id.raw ()
-    e = ecs/KitEcs.spawn ()
+    e = ecs/GroutEcs.spawn ()
     ecs/sdkAdd e c SampleBody{ .x = 1.0, .vx = 2.0 }
-    ecs/KitEcs.flush ()
+    ecs/GroutEcs.flush ()
     p_ent <- e
 
     sh = gfx/registerShaderBlob inline_quad_shader
-    ubo = gfx/KitGfx.createBuffer gfx/BufferDesc{
+    ubo = gfx/GroutGfx.createBuffer gfx/BufferDesc{
         .size_bytes = /instr/castWrap U32 (/refl/sizeOf QuadUniforms)
         .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
     }
@@ -106,8 +106,8 @@ private samplePluginLoad = fun () -> () with gfx/PluginEffects.
             .resource_id = ubo.raw ()
         }
     ]
-    bg = gfx/KitGfx.createBindGroup 0 entries[0 ..< 1]
-    pipe = gfx/KitGfx.createRenderPipeline gfx/RenderPipelineDesc{ .shader = sh }
+    bg = gfx/GroutGfx.createBindGroup 0 entries[0 ..< 1]
+    pipe = gfx/GroutGfx.createRenderPipeline gfx/RenderPipelineDesc{ .shader = sh }
     p_shader_id <- sh.raw ()
     p_ubo_id <- ubo.raw ()
     p_bg_id <- bg.raw ()
@@ -118,20 +118,20 @@ private samplePluginFrame = fun dt: F32 -> U32 with gfx/PluginEffects.
     when ecs/sdkRead p_ent c is val cur.
         _ = ecs/sdkWrite p_ent c SampleBody{ .x = cur.x + cur.vx * dt, .vx = cur.vx }
     gfx/writeUniform (gfx/BufferHandle p_ubo_id) 0 QuadUniforms{ .time = dt, .tint = [0.2, 0.7, 1.0] }
-    ecs/KitEcs.entityCount ()
+    ecs/GroutEcs.entityCount ()
 
 private samplePluginRender = fun _t: F32 -> () with gfx/PluginEffects.
     pass = gfx/RenderPassDesc{ .clear_r = 0.05, .clear_g = 0.06, .clear_b = 0.10, .clear_a = 1.0 }
     gfx/withRenderPass pass. fun ().
-        gfx/KitGfx.setPipeline (gfx/PipelineHandle p_pipe_id)
-        gfx/KitGfx.setBindGroup 0 (gfx/BindGroupHandle p_bg_id)
-        gfx/KitGfx.draw 3 1 0 0
+        gfx/GroutGfx.setPipeline (gfx/PipelineHandle p_pipe_id)
+        gfx/GroutGfx.setBindGroup 0 (gfx/BindGroupHandle p_bg_id)
+        gfx/GroutGfx.draw 3 1 0 0
 
 private samplePluginUnload = fun () -> () with gfx/PluginEffects.
-    gfx/KitGfx.destroyPipeline (gfx/PipelineHandle p_pipe_id)
-    gfx/KitGfx.destroyBindGroup (gfx/BindGroupHandle p_bg_id)
-    gfx/KitGfx.destroyBuffer (gfx/BufferHandle p_ubo_id)
-    gfx/KitGfx.destroyShader (gfx/ShaderHandle p_shader_id)
+    gfx/GroutGfx.destroyPipeline (gfx/PipelineHandle p_pipe_id)
+    gfx/GroutGfx.destroyBindGroup (gfx/BindGroupHandle p_bg_id)
+    gfx/GroutGfx.destroyBuffer (gfx/BufferHandle p_ubo_id)
+    gfx/GroutGfx.destroyShader (gfx/ShaderHandle p_shader_id)
 
 test gfx_contract_shader_registration_passes_and_hot_swap = fun () -> () with [
     /mem/ReadWrite 'Shared
@@ -142,13 +142,13 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun () -> () with [
         defer rec.deinit ()
 
         gfx/runWithGfxRecorder @rec. fun ().
-            /testing/expectEqual (U32 1280) (gfx/KitGfx.surfaceWidth ())
-            /testing/expectEqual (U32 720) (gfx/KitGfx.surfaceHeight ())
+            /testing/expectEqual (U32 1280) (gfx/GroutGfx.surfaceWidth ())
+            /testing/expectEqual (U32 720) (gfx/GroutGfx.surfaceHeight ())
 
             sh = gfx/registerShaderBlob inline_compute_shader
             /testing/expect. sh.isValid ()
 
-            ubo = gfx/KitGfx.createBuffer gfx/BufferDesc{
+            ubo = gfx/GroutGfx.createBuffer gfx/BufferDesc{
                 .size_bytes = 16
                 .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
             }
@@ -164,16 +164,16 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun () -> () with [
                     .size = 16
                 }
             ]
-            bg = gfx/KitGfx.createBindGroup 0 entries[0 ..< 1]
-            cpipe = gfx/KitGfx.createComputePipeline gfx/ComputePipelineDesc{ .shader = sh }
+            bg = gfx/GroutGfx.createBindGroup 0 entries[0 ..< 1]
+            cpipe = gfx/GroutGfx.createComputePipeline gfx/ComputePipelineDesc{ .shader = sh }
             /testing/expect. bg.isValid ()
             /testing/expect. cpipe.isValid ()
 
             gfx/withComputePass. fun ().
-                gfx/KitGfx.setPipeline cpipe
-                gfx/KitGfx.setBindGroup 0 bg
+                gfx/GroutGfx.setPipeline cpipe
+                gfx/GroutGfx.setBindGroup 0 bg
                 gfx/pushConstants 0 (U32 77)
-                gfx/KitGfx.dispatch 4 1 1
+                gfx/GroutGfx.dispatch 4 1 1
 
         /testing/expectEqual (U32 1) (rec.aliveShaderCount ())
         /testing/expectEqual (U32 1) rec.dispatch_count
@@ -183,7 +183,7 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun () -> () with [
         /testing/expectEqual comp_blob.spv_hash sp.spv_hash
         /testing/expectEqual (U32 0) sp.replace_count
 
-        ;; Exercise `/kit/reload/ShaderPipelineSwapper` via `runRecorderShaderSwapper` (live shader replacement).
+        ;; Exercise `/grout/reload/ShaderPipelineSwapper` via `runRecorderShaderSwapper` (live shader replacement).
         spv_bytes: ptr 'Constant slice U8 = /unsafe/eraseAction do
             b: ptr 'Constant buffer U8 = /refl/bitCast comp_blob.spirv.ptr
             b[0 ..< comp_blob.spirv.len * 4]

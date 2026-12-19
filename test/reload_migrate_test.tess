@@ -1,4 +1,4 @@
-;;; Freestanding unit tests for `/kit/reload` `/refl` `FieldSchema` migration:
+;;; Freestanding unit tests for `/grout/reload` `/refl` `FieldSchema` migration:
 ;;; - Added fields populated via `/refl/defaults` (`fromTypeWithDefault`)
 ;;; - Removed fields dropped cleanly (and policy rejection when disallowed)
 ;;; - Reordered fields copied accurately to new byte offsets

@@ -1,7 +1,7 @@
-;;; Public `/kit/mod` facade exporting pure-Tess mod manifests, SemVer constraints,
+;;; Public `/grout/mod` facade exporting pure-Tess mod manifests, SemVer constraints,
 ;;; and the two-tier `ModOrchestrator` (`declare` -> `wire` -> `ready`).
 
-;;; Version tag of the `/kit/mod` module contract.
+;;; Version tag of the `/grout/mod` module contract.
 public module_version : U32 = 1
 
 public readModSection = ~/mod/manifest/readModSection
@@ -26,7 +26,7 @@ public CrossGuestRoute = ~/mod/orchestrator/CrossGuestRoute
 public AbiWirePlan = ~/mod/orchestrator/AbiWirePlan
 public ModWasmBackend = ~/mod/orchestrator/ModWasmBackend
 public runNativeOnly = ~/mod/orchestrator/runNativeOnly
-public KitMod = ~/mod/orchestrator/KitMod
+public GroutMod = ~/mod/orchestrator/GroutMod
 public HostRefs = ~/mod/orchestrator/HostRefs
 public NativeServiceI32Fn = ~/mod/orchestrator/NativeServiceI32Fn
 public ServiceKind = ~/mod/orchestrator/ServiceKind

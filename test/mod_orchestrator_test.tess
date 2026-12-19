@@ -1,4 +1,4 @@
-;;; Freestanding unit tests for `/kit/mod` `ModOrchestrator`:
+;;; Freestanding unit tests for `/grout/mod` `ModOrchestrator`:
 ;;; - Tier-1 DAG topological sort, SemVer validation, optional deps, and cycle path diagnostics
 ;;; - Tier-1 cross-mod ABI route planning (`effect [/attr/abi "mod_a.api"]`) and mismatch rejection
 ;;; - Tier-2 `declare` -> `wire` -> `ready` mutual dependency coordination across native & Wasm mods
@@ -484,10 +484,10 @@ private blacksmithDeclare : mod/ModPhaseFn 'Shared = fun ctx, _u.
 
 private blacksmithWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
     tr : ptr 'Shared MutualTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared MutualTrace) (raw_u orelse unreachable)
-    ;; Exercise `KitMod` boundary effect natively via `runWithKitMod`.
-    ctx.runWithKitMod. fun ().
-        tr.blacksmith_saw_alchemy <- mod/KitMod.isModLoaded "mod.alchemy" and mod/KitMod.hasService "alchemy.transmute"
-        tr.blacksmith_called_transmute <- mod/KitMod.callServiceI32 "alchemy.transmute" 2 5
+    ;; Exercise `GroutMod` boundary effect natively via `runWithGroutMod`.
+    ctx.runWithGroutMod. fun ().
+        tr.blacksmith_saw_alchemy <- mod/GroutMod.isModLoaded "mod.alchemy" and mod/GroutMod.hasService "alchemy.transmute"
+        tr.blacksmith_called_transmute <- mod/GroutMod.callServiceI32 "alchemy.transmute" 2 5
     ;; Attach `around` interceptor onto alchemy's hook point declared in Phase 1.
     _ = ctx.attachNativeAround I32 I32 "craft.evaluate" 0 (fun tok, x.
         inner = /ext/callNext I32 tok (x * 2)

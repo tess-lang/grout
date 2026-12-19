@@ -1,4 +1,4 @@
-;;; Freestanding deterministic `MemoryFs` + `StepClock` unit tests for `/kit/reload` `NativeReloader`:
+;;; Freestanding deterministic `MemoryFs` + `StepClock` unit tests for `/grout/reload` `NativeReloader`:
 ;;; - Versioned `.so`/`.dylib`/`.dll` path generation (`<cache>/<name>_v<gen>.so`)
 ;;; - `PersistentShell` survival and state handoff (`export_state` -> `on_unload` -> `dlOpen(v2)` -> `on_reload` -> `dlClose(v1)`)
 ;;; - Compile-error rollback, `dlOpen` failure rollback, and ABI version mismatch rollback leaving v1 loaded

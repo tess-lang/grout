@@ -1,7 +1,7 @@
 ;;; Browser `<canvas>` and DOM input backend helpers for `wasm32` hosts.
 ;;;
-;;; Browser guests consume `"kit.window"` and `"kit.input"` directly via compiler-lowered Wasm
-;;; imports provided by `kit/examples/web-host/web_host.mjs`; this module provides portable
+;;; Browser guests consume `"grout.window"` and `"grout.input"` directly via compiler-lowered Wasm
+;;; imports provided by `grout/examples/web-host/web_host.mjs`; this module provides portable
 ;;; canvas configuration, DPR scaling, and DOM key-code translation helpers.
 
 wt = ~/window/types

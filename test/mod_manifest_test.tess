@@ -1,4 +1,4 @@
-;;; Freestanding unit tests for `/kit/mod` manifest schema (`ModManifestData`, `ModManifest`,
+;;; Freestanding unit tests for `/grout/mod` manifest schema (`ModManifestData`, `ModManifest`,
 ;;; `SemVer`, `VersionReq`, `/comptime/embedAsset` on `mod.data.tess`, and `tess.mod` Wasm custom section).
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
@@ -111,8 +111,8 @@ test embedded_mod_data_and_wasm_section_roundtrip = fun () -> () with [
         /testing/expectEqualStrings "src/combat.tess" (m.entrySlice ())
         /testing/expectEqual (USize 2) (m.deps.len ())
         /testing/expect. m.providesCapability "demo.combat.api"
-        /testing/expect. m.requestsCapability "kit.ecs"
-        /testing/expect. m.requestsCapability "kit.mod"
+        /testing/expect. m.requestsCapability "grout.ecs"
+        /testing/expect. m.requestsCapability "grout.mod"
         /testing/expectEqual (USize 1) (m.assets.len ())
 
         if m.findDep "demo.core" is val d0.

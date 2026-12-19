@@ -1,8 +1,8 @@
-;;; Dual native/`wasm32` trusted plugin facade unifying `/kit/ecs`, `/kit/gfx`, and `/kit/window`.
+;;; Dual native/`wasm32` trusted plugin facade unifying `/grout/ecs`, `/grout/gfx`, and `/grout/window`.
 ;;;
 ;;; Extensions written against `PluginEffects` compile identically to:
-;;; - Sandboxed `.wasm` guest mods (compiler-lowered `"kit.ecs"`, `"kit.gfx"`, `"kit.window"`,
-;;;   and `"kit.input"` Wasm imports + Schema v2 `tess.abi` + `tess.shaders` custom sections)
+;;; - Sandboxed `.wasm` guest mods (compiler-lowered `"grout.ecs"`, `"grout.gfx"`, `"grout.window"`,
+;;;   and `"grout.input"` Wasm imports + Schema v2 `tess.abi` + `tess.shaders` custom sections)
 ;;; - Statically linked trusted native plugins discharged with zero marshaling overhead via
 ;;;   nested `where` handlers (`runPluginHost`).
 
@@ -14,10 +14,10 @@ reload = ~/reload
 
 ;;; Canonical portable effect row available to both sandboxed Wasm mods and trusted native plugins.
 public PluginEffects : Row = [
-    ecs/KitEcs
-    gfx/KitGfx
-    win/KitWindow
-    win/KitInput
+    ecs/GroutEcs
+    gfx/GroutGfx
+    win/GroutWindow
+    win/GroutInput
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ]
@@ -56,11 +56,11 @@ public TrustedPluginCallbacks = struct {
 ;;; Host context bundle binding a Simulation World, `GfxRecorder`, and `WindowState` for trusted native execution.
 public TrustedHostContext = fun RM: Region, RSlab: Region, Rw: Region, Rg: Region, Rwin: Region -> Type.
     struct {
-        ;;; Active Simulation World discharging `KitEcs`.
+        ;;; Active Simulation World discharging `GroutEcs`.
         .world: ptr Rw (ecs/World RM RSlab)
-        ;;; Active GPU recorder/backend discharging `KitGfx`.
+        ;;; Active GPU recorder/backend discharging `GroutGfx`.
         .gfx: ptr Rg (gfx/GfxRecorder RM)
-        ;;; Active window and input state discharging `KitWindow` and `KitInput`.
+        ;;; Active window and input state discharging `GroutWindow` and `GroutInput`.
         .window: ptr Rwin win/WindowState
     }
 
@@ -76,7 +76,7 @@ public makeHostContext = fun
         .window = window
     }
 
-;;; Discharge `PluginEffects` (`KitEcs`, `KitGfx`, `KitWindow`, `KitInput`) natively via zero-overhead `where` handlers.
+;;; Discharge `PluginEffects` (`GroutEcs`, `GroutGfx`, `GroutWindow`, `GroutInput`) natively via zero-overhead `where` handlers.
 public runPluginHost = fun
     world: ptr $Rw (ecs/World $RM $RSlab)
     rec: ptr $Rg (gfx/GfxRecorder RM)
@@ -168,7 +168,7 @@ public invokeTrustedUnload = fun
     when plugin.on_unload is val f.
         runPluginHost ctx.world ctx.gfx ctx.window. fun (). f ()
 
-;;; Build a `/kit/reload/DualModeExtension RM` pairing a trusted native `NativeExtensionDesc RM`
+;;; Build a `/grout/reload/DualModeExtension RM` pairing a trusted native `NativeExtensionDesc RM`
 ;;; (used when `dev_mode == false`) with a hot-reloadable Wasm source entry (used when `dev_mode == true`).
 public makeDualModeExtension = fun
     RM: Region

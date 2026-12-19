@@ -1,4 +1,4 @@
-;;; Freestanding unit tests for Layer 2 `AssetServer` (`/kit/asset`):
+;;; Freestanding unit tests for Layer 2 `AssetServer` (`/grout/asset`):
 ;;; - Mounting embedded `'Constant` and heap-owned `.tesspack` bundles and single blobs
 ;;; - Resolving `"res://..."` paths, bare paths, `AssetId`, and typed `/asset/Handle T`
 ;;; - Priority shadowing across mounts and clean unmount fallback
@@ -175,7 +175,7 @@ test asset_server_hot_reload_invalidation_and_ecs_resource = fun () -> () with [
         defer (mw.deinit () catch ())
         wp = mw.worldPtr ()
 
-        r_srv = wp.registerHostResource (asset/AssetServer 'Shared) "kit.AssetServer"
+        r_srv = wp.registerHostResource (asset/AssetServer 'Shared) "grout.AssetServer"
         wp.insertHostResource r_srv ((asset/AssetServer 'Shared).init ())
 
         srv = wp.getHostResource r_srv orelse /ctrl/fail 'TestFailed "expected AssetServer host resource"

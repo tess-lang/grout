@@ -1,9 +1,9 @@
-;;; Opt-in Layer 2 native Wasmtime and `/tess/embed` host module (`/kit/host`).
+;;; Opt-in Layer 2 native Wasmtime and `/tess/embed` host module (`/grout/host`).
 ;;;
-;;; Intentionally excluded from freestanding `/kit` (`src/lib.tess`) so `--target=wasm32`
+;;; Intentionally excluded from freestanding `/grout` (`src/lib.tess`) so `--target=wasm32`
 ;;; mods and browser hosts incur zero Wasmtime/compiler dependency overhead.
 
-;;; Version tag of the `/kit/host` module contract.
+;;; Version tag of the `/grout/host` module contract.
 public module_version : U32 = 1
 
 public EmbedCompiler = ~/host/embed_compiler/EmbedCompiler
@@ -21,7 +21,7 @@ public GuestSlot = ~/host/wasmtime_host/GuestSlot
 public ModPolicyEntry = ~/host/wasmtime_host/ModPolicyEntry
 public WasmHostContext = ~/host/wasmtime_host/WasmHostContext
 public readCallerMem0 = ~/host/wasmtime_host/readCallerMem0
-public configureKitEnv = ~/host/wasmtime_host/configureKitEnv
+public configureGroutEnv = ~/host/wasmtime_host/configureGroutEnv
 public runModWasmBackend = ~/host/wasmtime_host/runModWasmBackend
 public runGuestSwapBackend = ~/host/wasmtime_host/runGuestSwapBackend
 public NativeHostRunner = ~/host/wasmtime_host/NativeHostRunner

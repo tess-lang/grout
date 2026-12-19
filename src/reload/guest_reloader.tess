@@ -266,7 +266,7 @@ private isCapabilityAllowedByPolicy = fun
     cap_name: ptr $Rc slice U8
     policy: ecs/PermissionPolicy
 -> Bool with [/mem/Read Rc].
-    when /str/eql cap_name "tess.hook" or /str/eql cap_name "kit.mod" or /str/eql cap_name "kit.time".
+    when /str/eql cap_name "tess.hook" or /str/eql cap_name "grout.mod" or /str/eql cap_name "grout.time".
         return true
     when /str/eql cap_name "fs.read" or /str/eql cap_name "tess.fs.read".
         return policy.allow_fs_read
@@ -274,9 +274,9 @@ private isCapabilityAllowedByPolicy = fun
         return policy.allow_fs_write
     when /str/eql cap_name "net" or /str/startsWith cap_name "net.".
         return policy.allow_net
-    when /str/eql cap_name "kit.ecs" or /str/eql cap_name "kit.ecs.slab" or /str/eql cap_name "kit.events" or /str/startsWith cap_name "ecs.".
+    when /str/eql cap_name "grout.ecs" or /str/eql cap_name "grout.ecs.slab" or /str/eql cap_name "grout.events" or /str/startsWith cap_name "ecs.".
         return policy.allow_ecs_write
-    when /str/eql cap_name "kit.gfx" or /str/startsWith cap_name "gpu." or /str/startsWith cap_name "gfx.".
+    when /str/eql cap_name "grout.gfx" or /str/startsWith cap_name "gpu." or /str/startsWith cap_name "gfx.".
         return policy.allow_gpu
     policy.default_policy != .deny
 

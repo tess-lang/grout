@@ -1,4 +1,4 @@
-;;; Direct C-ABI bindings to vendored GLFW 3.4 (`kit/deps/glfw/`).
+;;; Direct C-ABI bindings to vendored GLFW 3.4 (`grout/deps/glfw/`).
 ;;;
 ;;; Unused symbols are eliminated automatically by Tess DCE on `wasm32` and headless builds
 ;;; that do not link `libglfw.a`.
@@ -317,7 +317,7 @@ public glfwGetRequiredInstanceExtensions =
         fun count: opt ptr 'C U32 -> opt ptr 'C buffer (opt ptr 'C buffer [/attr/sentinel 0] U8)
         with [/host/Interop]
 
-;;; Create a Vulkan `VkSurfaceKHR` for `window` using opaque C pointers (avoids coupling `kit` to Vulkan headers).
+;;; Create a Vulkan `VkSurfaceKHR` for `window` using opaque C pointers (avoids coupling `grout` to Vulkan headers).
 public glfwCreateWindowSurface =
     external "c"/"glfwCreateWindowSurface"
         fun

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Minimal zero-dependency static HTTP server for `kit/tess-out/web-host/`.
+// Minimal zero-dependency static HTTP server for `grout/tess-out/web-host/`.
 
 import http from "node:http";
 import fs from "node:fs";
@@ -27,7 +27,7 @@ const port = portArgIdx >= 0 && process.argv[portArgIdx + 1]
 
 if (!fs.existsSync(path.join(rootDir, "demo_mod.wasm"))) {
   console.error(`Missing ${path.join(rootDir, "demo_mod.wasm")}.`);
-  console.error("Build first with: (cd kit && ../tess/tess-out/bin/tess build web-host --stdlib-root ../tess/std)");
+  console.error("Build first with: (cd grout && ../tess/tess-out/bin/tess build web-host --stdlib-root ../tess/std)");
   process.exit(1);
 }
 
@@ -56,6 +56,6 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(port, "127.0.0.1", () => {
-  console.log(`Tess Kit WebGPU Host serving ${rootDir}`);
+  console.log(`Tess Grout WebGPU Host serving ${rootDir}`);
   console.log(`Open http://127.0.0.1:${port}/ in a WebGPU-capable browser`);
 });

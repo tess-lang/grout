@@ -1,15 +1,15 @@
-;;; Layer 2 portable GPU shader and resource loader contract (`/kit/gfx`).
+;;; Layer 2 portable GPU shader and resource loader contract (`/grout/gfx`).
 ;;;
 ;;; Provides:
 ;;; - Portable GPU handle types and Vulkan/WebGPU-compatible resource/pass descriptors
-;;; - Compiler-lowered boundary effect `KitGfx` (`effect [/attr/abi "kit.gfx"]`)
-;;; - Freestanding `GfxRecorder RM` backend and `/kit/reload/ShaderPipelineSwapper` bridge
+;;; - Compiler-lowered boundary effect `GroutGfx` (`effect [/attr/abi "grout.gfx"]`)
+;;; - Freestanding `GfxRecorder RM` backend and `/grout/reload/ShaderPipelineSwapper` bridge
 ;;; - Dual native/`wasm32` trusted plugin facade (`PluginEffects`, `TrustedPluginCallbacks`, `runPluginHost`).
 
-;;; Version tag of the `/kit/gfx` module contract.
+;;; Version tag of the `/grout/gfx` module contract.
 public module_version : U32 = 1
 
-;;; Core portable GPU handles, descriptors, `KitGfx` boundary effect, and `GfxRecorder` submodule.
+;;; Core portable GPU handles, descriptors, `GroutGfx` boundary effect, and `GfxRecorder` submodule.
 public contract = ~/gfx/contract
 ;;; Dual-target native/`wasm32` trusted plugin callbacks and host runner submodule.
 public trusted_plugin = ~/gfx/trusted_plugin
@@ -48,7 +48,7 @@ public RenderPipelineDesc = ~/gfx/contract/RenderPipelineDesc
 public ComputePipelineDesc = ~/gfx/contract/ComputePipelineDesc
 public BindEntry = ~/gfx/contract/BindEntry
 public RenderPassDesc = ~/gfx/contract/RenderPassDesc
-public KitGfx = ~/gfx/contract/KitGfx
+public GroutGfx = ~/gfx/contract/GroutGfx
 public registerShaderBlob = ~/gfx/contract/registerShaderBlob
 public registerEmbeddedShader = ~/gfx/contract/registerEmbeddedShader
 public writeUniform = ~/gfx/contract/writeUniform

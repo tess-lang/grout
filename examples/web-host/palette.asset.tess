@@ -8,7 +8,7 @@ PaletteAsset = struct {
 }
 
 PaletteAsset{
-    .title = "Tess Kit WebGPU Wave Mod"
+    .title = "Tess Grout WebGPU Wave Mod"
     .initial_entities = 12
     .wave_speed = 1.35
     .clear_color = [0.03, 0.05, 0.10, 1.0]

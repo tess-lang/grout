@@ -1,8 +1,8 @@
-// Portable Browser WebGPU + Headless Node.js host for Layer 2 `kit` Wasm32 mods.
+// Portable Browser WebGPU + Headless Node.js host for Layer 2 `grout` Wasm32 mods.
 //
 // Wires `tess-runtime.mjs` (`EnvBuilder`, `HookRegistry`, `readAbiManifest`, `readShadersSection`)
-// and `NagaBridge` (`naga.wasm` SPIR-V 1.6 -> WGSL) to the `"kit.ecs"`, `"kit.gfx"`,
-// `"kit.window"`, and `"kit.input"` boundary effects.
+// and `NagaBridge` (`naga.wasm` SPIR-V 1.6 -> WGSL) to the `"grout.ecs"`, `"grout.gfx"`,
+// `"grout.window"`, and `"grout.input"` boundary effects.
 
 import {
   readAbiManifest,
@@ -77,7 +77,7 @@ function captureSliceBuffer(u8, onBuffer) {
 }
 
 /**
- * Lightweight JS implementation of the `"kit.ecs"` boundary capability.
+ * Lightweight JS implementation of the `"grout.ecs"` boundary capability.
  */
 export class JsEcsWorld {
   constructor(worldId = 1) {
@@ -295,7 +295,7 @@ export class JsEcsWorld {
 }
 
 /**
- * Browser `<canvas>` and DOM input host implementing `"kit.window"` and `"kit.input"`.
+ * Browser `<canvas>` and DOM input host implementing `"grout.window"` and `"grout.input"`.
  */
 export class BrowserWindowHost {
   constructor({ width = 960, height = 540, dpr = 1.0, canvas = null } = {}) {
@@ -305,7 +305,7 @@ export class BrowserWindowHost {
     this.dpr = dpr;
     this.fbWidth = Math.max(1, Math.round(width * dpr));
     this.fbHeight = Math.max(1, Math.round(height * dpr));
-    this.title = "Tess Kit WebGPU Host";
+    this.title = "Tess Grout WebGPU Host";
     this.shouldClose = false;
     this.pollCount = 0;
 
@@ -445,7 +445,7 @@ export class BrowserWindowHost {
 }
 
 /**
- * WebGPU + Headless implementation of the `"kit.gfx"` boundary capability.
+ * WebGPU + Headless implementation of the `"grout.gfx"` boundary capability.
  */
 export class WebGpuGfxHost {
   constructor({ naga, device = null, context = null, surfaceFormat = "bgra8unorm", windowHost = null } = {}) {
@@ -589,7 +589,7 @@ export class WebGpuGfxHost {
       return { binding: e.binding, resource: samp.gpuSampler };
     });
     bgRecord.gpuBindGroup = this.device.createBindGroup({
-      label: `kit_bg_${bgRecord.id}`,
+      label: `grout_bg_${bgRecord.id}`,
       layout,
       entries,
     });
@@ -645,7 +645,7 @@ export class WebGpuGfxHost {
         const id = this.nextBufferId++;
         const gpuBuffer = this.device
           ? this.device.createBuffer({
-              label: `kit_buf_${id}`,
+              label: `grout_buf_${id}`,
               size: alignedSize,
               usage: this._mapBufferUsage(usage >>> 0),
             })
@@ -696,7 +696,7 @@ export class WebGpuGfxHost {
         const format = this._resolveFormat(fmtCode);
         const gpuTexture = this.device
           ? this.device.createTexture({
-              label: `kit_tex_${id}`,
+              label: `grout_tex_${id}`,
               size: [Math.max(1, width), Math.max(1, height), 1],
               mipLevelCount: mipLevels,
               format,
@@ -773,7 +773,7 @@ export class WebGpuGfxHost {
 
         const gpuPipeline = this.device
           ? this.device.createRenderPipeline({
-              label: `kit_rpipe_${id}_${shader.name}`,
+              label: `grout_rpipe_${id}_${shader.name}`,
               layout: "auto",
               vertex: { module: shader.gpuModule, entryPoint: shader.vertEntry },
               fragment: {
@@ -806,7 +806,7 @@ export class WebGpuGfxHost {
         const id = this.nextPipelineId++;
         const gpuPipeline = this.device
           ? this.device.createComputePipeline({
-              label: `kit_cpipe_${id}_${shader.name}`,
+              label: `grout_cpipe_${id}_${shader.name}`,
               layout: "auto",
               compute: { module: shader.gpuModule, entryPoint: shader.compEntry },
             })
@@ -1019,10 +1019,10 @@ export class TessWebHost {
 
     const builder = new EnvBuilder().attachHooks(this.hooks);
     const caps = [
-      ["kit.ecs", this.ecs.capabilityHandlers(onBuffer)],
-      ["kit.gfx", this.gfx.capabilityHandlers(getBuffer, onBuffer)],
-      ["kit.window", this.window.windowHandlers(onBuffer)],
-      ["kit.input", this.window.inputHandlers()],
+      ["grout.ecs", this.ecs.capabilityHandlers(onBuffer)],
+      ["grout.gfx", this.gfx.capabilityHandlers(getBuffer, onBuffer)],
+      ["grout.window", this.window.windowHandlers(onBuffer)],
+      ["grout.input", this.window.inputHandlers()],
     ];
     for (const [name, handlers] of caps) {
       if (denySet.has(name)) {

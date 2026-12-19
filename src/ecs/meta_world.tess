@@ -221,18 +221,18 @@ public MetaWorld = fun RM: Region -> Type.
             w = local InnerWorld.initWithId WorldId.meta_world
             unwind defer (w.deinit () catch ())
 
-            c_ext = w.registerComponentWithDefault ExtensionMeta "kit.meta.ExtensionMeta" ExtensionMeta{}
-            c_win = w.registerComponentWithDefault WindowHandle "kit.meta.WindowHandle" WindowHandle{}
-            c_sim = w.registerComponentWithDefault SimWorldHandle "kit.meta.SimWorldHandle" SimWorldHandle{}
-            c_pol = w.registerComponentWithDefault PermissionPolicy "kit.meta.PermissionPolicy" PermissionPolicy{}
-            c_hook = w.registerComponentWithDefault RegisteredHook "kit.meta.RegisteredHook" RegisteredHook{}
-            c_pack = w.registerComponentWithDefault LoadedPack "kit.meta.LoadedPack" LoadedPack{}
-            c_areg = w.registerComponentWithDefault AssetRegistry "kit.meta.AssetRegistry" AssetRegistry{}
+            c_ext = w.registerComponentWithDefault ExtensionMeta "grout.meta.ExtensionMeta" ExtensionMeta{}
+            c_win = w.registerComponentWithDefault WindowHandle "grout.meta.WindowHandle" WindowHandle{}
+            c_sim = w.registerComponentWithDefault SimWorldHandle "grout.meta.SimWorldHandle" SimWorldHandle{}
+            c_pol = w.registerComponentWithDefault PermissionPolicy "grout.meta.PermissionPolicy" PermissionPolicy{}
+            c_hook = w.registerComponentWithDefault RegisteredHook "grout.meta.RegisteredHook" RegisteredHook{}
+            c_pack = w.registerComponentWithDefault LoadedPack "grout.meta.LoadedPack" LoadedPack{}
+            c_areg = w.registerComponentWithDefault AssetRegistry "grout.meta.AssetRegistry" AssetRegistry{}
 
-            r_dep = w.registerRelation "kit.meta.DependsOn" .multi
-            r_own = w.registerRelation "kit.meta.OwnedBy" .exclusive
-            r_ovr = w.registerRelation "kit.meta.OverridesHook" .multi
-            r_cap = w.registerRelation "kit.meta.ProvidesCap" .multi
+            r_dep = w.registerRelation "grout.meta.DependsOn" .multi
+            r_own = w.registerRelation "grout.meta.OwnedBy" .exclusive
+            r_ovr = w.registerRelation "grout.meta.OverridesHook" .multi
+            r_cap = w.registerRelation "grout.meta.ProvidesCap" .multi
 
             Self{
                 .world = w

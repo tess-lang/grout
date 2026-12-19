@@ -1,7 +1,7 @@
-;;; Public `/kit/app` facade exporting concrete realtime application schedules
-;;; (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`), `App RM RSlab`, and `FrameTime` / `KitTime`.
+;;; Public `/grout/app` facade exporting concrete realtime application schedules
+;;; (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`), `App RM RSlab`, and `FrameTime` / `GroutTime`.
 
-;;; Version tag of the `/kit/app` module contract.
+;;; Version tag of the `/grout/app` module contract.
 public module_version : U32 = 1
 
 public schedule_startup = ~/app/app/schedule_startup
@@ -24,7 +24,7 @@ public App = ~/app/app/App
 public HostApp = ~/app/app/HostApp
 
 public FrameTime = ~/app/time/FrameTime
-public KitTime = ~/app/time/KitTime
+public GroutTime = ~/app/time/GroutTime
 public deltaSeconds = ~/app/time/deltaSeconds
 public elapsedSeconds = ~/app/time/elapsedSeconds
 public frameNumber = ~/app/time/frameNumber

@@ -1,5 +1,5 @@
-// Node.js end-to-end smoke suite for `kit/examples/web-host/`:
-// - Embedded `tess.abi` Schema v2 validation (`kit.ecs`, `kit.gfx`, `kit.window`, `kit.input`, `tess.hook`)
+// Node.js end-to-end smoke suite for `grout/examples/web-host/`:
+// - Embedded `tess.abi` Schema v2 validation (`grout.ecs`, `grout.gfx`, `grout.window`, `grout.input`, `tess.hook`)
 // - Embedded `tess.shaders` (`TSSH` v1) extraction and real `naga.wasm` SPIR-V 1.6 -> WGSL translation
 //   (both vertex+fragment graphics shader and inline compute shader)
 // - `EnvBuilder` capability policies (`allow`, `deny`, `mock`, `attenuate`)
@@ -26,10 +26,10 @@ import {
 } from "../../tess-out/web-host/web_host.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const kitDir = path.resolve(__dirname, "../..");
-const repoRoot = path.resolve(kitDir, "..");
-const stdDir = path.join(repoRoot, "tess/std");
-const webOutDir = path.join(kitDir, "tess-out/web-host");
+const groutDir = path.resolve(__dirname, "../..");
+const repoRoot = path.resolve(groutDir, "..");
+const stdDir = path.join(repoRoot, "base");
+const webOutDir = path.join(groutDir, "tess-out/web-host");
 const demoWasmPath = path.join(webOutDir, "demo_mod.wasm");
 const nagaWasmPath = path.join(webOutDir, "naga.wasm");
 
@@ -51,7 +51,7 @@ test("demo_mod.wasm embeds Schema v2 tess.abi and tess.shaders translating clean
   assert.equal(abi.schema_version, 2);
 
   const capNames = new Set((abi.capabilities ?? []).map((c) => c.abi_name));
-  for (const required of ["kit.ecs", "kit.gfx", "kit.window", "kit.input", "tess.hook"]) {
+  for (const required of ["grout.ecs", "grout.gfx", "grout.window", "grout.input", "tess.hook"]) {
     assert.ok(capNames.has(required), `Expected tess.abi to declare capability '${required}'`);
   }
 
@@ -74,7 +74,7 @@ test("demo_mod.wasm embeds Schema v2 tess.abi and tess.shaders translating clean
   assert.match(res.wgsl, /var<uniform>/);
 });
 
-test("TessWebHost runs demo_mod.wasm end-to-end with EnvBuilder, Hook Chains, ECS, .asset.tess, and KitGfx parity", async () => {
+test("TessWebHost runs demo_mod.wasm end-to-end with EnvBuilder, Hook Chains, ECS, .asset.tess, and GroutGfx parity", async () => {
   const wasmBytes = fs.readFileSync(demoWasmPath);
   const nagaBytes = fs.readFileSync(nagaWasmPath);
 
@@ -87,9 +87,9 @@ test("TessWebHost runs demo_mod.wasm end-to-end with EnvBuilder, Hook Chains, EC
   await host.loadMod(wasmBytes, { ownerId: 101, depRank: 0 });
 
   // Embedded `.asset.tess` parity with native test (`palette.asset.tess`).
-  assert.equal(host.guest.exports.asset_title_len() >>> 0, 24);
+  assert.equal(host.guest.exports.asset_title_len() >>> 0, 26);
   assert.equal(host.guest.exports.asset_initial_entities() >>> 0, 12);
-  assert.equal(host.window.title, "Tess Kit WebGPU Wave Mod");
+  assert.equal(host.window.title, "Tess Grout WebGPU Wave Mod");
   assert.equal(host.ecs.entityCount(), 12);
 
   // GPU resource creation from `on_load` (inline shader translated to WGSL, 64B uniform buffer, bind group, pipeline).
@@ -170,23 +170,23 @@ test("EnvBuilder enforces deny and mock capability policies on demo_mod.wasm", a
   const wasmBytes = fs.readFileSync(demoWasmPath);
   const nagaBytes = fs.readFileSync(nagaWasmPath);
 
-  // Deny `kit.gfx` -> instantiation must reject with `denied_capability`.
+  // Deny `grout.gfx` -> instantiation must reject with `denied_capability`.
   const denyHost = await TessWebHost.create({ nagaUrlOrBytes: nagaBytes });
   await assert.rejects(
-    () => denyHost.loadMod(wasmBytes, { envOptions: { denyCaps: ["kit.gfx"] } }),
+    () => denyHost.loadMod(wasmBytes, { envOptions: { denyCaps: ["grout.gfx"] } }),
     /denied_capability/,
   );
 
-  // Mock `kit.gfx` -> instantiation succeeds and `on_load` runs with zero-returning GPU stubs.
+  // Mock `grout.gfx` -> instantiation succeeds and `on_load` runs with zero-returning GPU stubs.
   const mockHost = await TessWebHost.create({ nagaUrlOrBytes: nagaBytes });
-  await mockHost.loadMod(wasmBytes, { envOptions: { mockCaps: ["kit.gfx"] } });
+  await mockHost.loadMod(wasmBytes, { envOptions: { mockCaps: ["grout.gfx"] } });
   assert.equal(mockHost.ecs.entityCount(), 12);
   assert.equal(mockHost.gfx.shaders.size, 0);
   assert.equal(CapPolicy.MOCK, "mock");
 });
 
 test("Inline compute shader compiled to wasm32 translates via tess.shaders -> naga.wasm WGSL", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kit-web-comp-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "grout-web-comp-"));
   try {
     const srcPath = path.join(tmpDir, "comp_mod.tess");
     const outWasm = path.join(tmpDir, "comp_mod.wasm");
@@ -215,7 +215,7 @@ public gain_compute = shader.
         p: Params = params
         i = gid[0]
         when i < p.len.
-            data[i] <- /gpu/vec4 p.gain 1.0 0.5 1.0
+            data[i] <- /math/vec4 p.gain 1.0 0.5 1.0
 
 public shader_words = fun () -> U32.
     b: /gpu/ShaderBlob = gain_compute
@@ -227,7 +227,7 @@ public shader_words = fun () -> U32.
     execFileSync(
       resolveTessBin(),
       ["build", "--no-build-script", "--target=wasm32", "--stdlib-root", stdDir, "-o", outWasm, srcPath],
-      { cwd: kitDir, stdio: "pipe" },
+      { cwd: groutDir, stdio: "pipe" },
     );
 
     const compBytes = fs.readFileSync(outWasm);

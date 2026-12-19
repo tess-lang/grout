@@ -1,5 +1,5 @@
-;;; In-process Tess compiler adapter discharging both `/kit/reload/GuestCompiler 'C`
-;;; and `/kit/reload/AssetCompiler 'C` directly via Layer 1 `/tess/embed/Compiler`
+;;; In-process Tess compiler adapter discharging both `/grout/reload/GuestCompiler 'C`
+;;; and `/grout/reload/AssetCompiler 'C` directly via Layer 1 `/tess/embed/Compiler`
 ;;; (zero subprocesses, sub-second live hot reload).
 
 Emb = /tess/embed
@@ -112,7 +112,7 @@ public EmbedCompiler = newtype struct {
         self.compiler.setManifestPath (self.default_manifest.slice ())
         self.compiler.compileAssetPack entries
 
-    ;;; Discharge `/kit/reload/GuestCompiler 'C` using in-process `/tess/embed/Compiler`.
+    ;;; Discharge `/grout/reload/GuestCompiler 'C` using in-process `/tess/embed/Compiler`.
     runGuestCompiler = fun
         self: ptr $R Self
         body: fun () -> $Out with [Reload/GuestCompiler 'C, ...$Rest]
@@ -147,7 +147,7 @@ public EmbedCompiler = newtype struct {
                         .diagnostics = (/mem/ArrayList 'C U8).fromSlice (art.diagnostics.slice ())
                     }
 
-    ;;; Discharge `/kit/reload/AssetCompiler 'C` using in-process `/tess/embed/Compiler`.
+    ;;; Discharge `/grout/reload/AssetCompiler 'C` using in-process `/tess/embed/Compiler`.
     runAssetCompiler = fun
         self: ptr $R Self
         body: fun () -> $Out with [Reload/AssetCompiler 'C, ...$Rest]
@@ -186,7 +186,7 @@ public EmbedCompiler = newtype struct {
                         .diagnostics = (/mem/ArrayList 'C U8).fromSlice (art.diagnostics.slice ())
                     }
 
-    ;;; Convenience alias discharging `/kit/reload/GuestCompiler 'C`.
+    ;;; Convenience alias discharging `/grout/reload/GuestCompiler 'C`.
     run = fun
         self: ptr $R Self
         body: fun () -> $Out with [Reload/GuestCompiler 'C, ...$Rest]

@@ -1,4 +1,4 @@
-;;; Freestanding unit tests for `/kit/app` concrete realtime application lifecycle:
+;;; Freestanding unit tests for `/grout/app` concrete realtime application lifecycle:
 ;;; - Unified `addNativeExtension` and `addWasmMod` registration
 ;;; - All six canonical schedules (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`)
 ;;;   composed over Layer 1 Hook Chains ordered by `(dep_rank, priority, reg_seq)`

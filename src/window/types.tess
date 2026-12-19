@@ -1,4 +1,4 @@
-;;; Portable window configuration, platform selection, and input state types for `/kit/window`.
+;;; Portable window configuration, platform selection, and input state types for `/grout/window`.
 ;;;
 ;;; Freestanding fixed-width types shared across desktop GLFW (`native`), headless tests,
 ;;; and browser canvas hosts (`wasm32`).
@@ -209,7 +209,7 @@ public WindowStrings = struct {
 ;;; Portable window creation configuration for desktop GLFW and browser canvas hosts.
 public WindowConfig = struct {
     ;;; Initial window title or HTML document/canvas label.
-    .title: ptr 'Constant slice U8 = "Tess Kit Window"
+    .title: ptr 'Constant slice U8 = "Tess Grout Window"
     ;;; Initial logical width in screen coordinates / CSS pixels.
     .width: U32 = 1280
     ;;; Initial logical height in screen coordinates / CSS pixels.

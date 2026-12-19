@@ -1,10 +1,10 @@
-;;; Native integration smoke driver linking vendored `kit/tess-out/lib/libglfw.a` (GLFW 3.4).
+;;; Native integration smoke driver linking vendored `grout/tess-out/lib/libglfw.a` (GLFW 3.4).
 ;;;
 ;;; Verifies:
 ;;; - `/thread/onMainThread` discharging `/thread/Affinity 'Main`
 ;;; - `GlfwRuntime.version ()` == `(3, 4, 0)` and `platformSupported` (`dlopen` X11/Wayland/Null)
-;;; - Headless `GLFW_PLATFORM_NULL` initialization, window creation, `runGlfwWindow` (`KitWindow` +
-;;;   `KitInput`), Host `MetaWorld` sync, and clean teardown (passes in both headless CI and desktops).
+;;; - Headless `GLFW_PLATFORM_NULL` initialization, window creation, `runGlfwWindow` (`GroutWindow` +
+;;;   `GroutInput`), Host `MetaWorld` sync, and clean teardown (passes in both headless CI and desktops).
 
 ecs = ~/ecs
 win = ~/window
@@ -44,7 +44,7 @@ private runGlfwSmoke = fun () -> () with [
         "expected active platform to be .null_headless"
 
     cfg = win/WindowConfig{
-        .title = "Kit GLFW 3.4 Smoke"
+        .title = "Grout GLFW 3.4 Smoke"
         .width = 640
         .height = 360
         .flags = win/WindowFlags{ .visible = false }
@@ -57,19 +57,19 @@ private runGlfwSmoke = fun () -> () with [
 
     ws = local win/WindowState.fromConfig cfg
     win/runGlfwWindow @gw @ws. fun ().
-        w = win/KitWindow.width ()
-        h = win/KitWindow.height ()
+        w = win/GroutWindow.width ()
+        h = win/GroutWindow.height ()
         /ctrl/assert 'GlfwSizeMismatch (w == 640 and h == 360).
             "expected 640x360 GLFW null window dimensions"
-        win/KitWindow.setTitle "Kit GLFW Renamed"
-        win/KitWindow.pollEvents ()
-        /ctrl/assert 'GlfwShouldNotClose (not win/KitWindow.shouldClose ()).
+        win/GroutWindow.setTitle "Grout GLFW Renamed"
+        win/GroutWindow.pollEvents ()
+        /ctrl/assert 'GlfwShouldNotClose (not win/GroutWindow.shouldClose ()).
             "window should not be marked closed initially"
-        win/KitWindow.requestClose ()
-        /ctrl/assert 'GlfwShouldClose (win/KitWindow.shouldClose ()).
+        win/GroutWindow.requestClose ()
+        /ctrl/assert 'GlfwShouldClose (win/GroutWindow.shouldClose ()).
             "requestClose must set GLFW window close flag"
 
-    /ctrl/assert 'GlfwTitleSync (ws.title.eqlSlice "Kit GLFW Renamed").
+    /ctrl/assert 'GlfwTitleSync (ws.title.eqlSlice "Grout GLFW Renamed").
         "WindowState title did not sync"
     /ctrl/assert 'GlfwPollCount (ws.poll_count == 1).
         "WindowState poll_count expected 1"

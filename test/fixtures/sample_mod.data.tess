@@ -9,6 +9,6 @@ m/ModManifestData{
         m/ModDepData{ .id = "demo.audio", .version_req = ">=0.4.0, <1.0.0", .optional = true }
     ]
     .provides = ["demo.combat.api"]
-    .requested_caps = ["kit.ecs", "kit.mod", "app.log"]
+    .requested_caps = ["grout.ecs", "grout.mod", "app.log"]
     .assets = ["assets/combat.tesspack"]
 }
