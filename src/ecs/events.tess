@@ -1,12 +1,16 @@
-;;; Archetype-cached synchronous hierarchical `EventBus RM RSlab`.
+;;; Archetype-cached synchronous hierarchical `EventBus RM RSlab`, world-level global
+;;; event handlers, and double-buffered cursor-tracked `EventQueueStore RM`.
 ;;;
-;;; Handlers register against `(ComponentId, EventId, Priority)` with lower priority running
-;;; first and registration-order tie-breaking; per-archetype sorted `DispatchPlan`s compile
+;;; Component handlers register against `(ComponentId, EventId, Priority)` and global
+;;; handlers register against `(EventId, Priority)`, both with lower priority running
+;;; first and registration-order tie-breaking. Per-archetype sorted `DispatchPlan`s compile
 ;;; lazily before `fire`; traversal uses an owned `FixedBufferAllocator RM` with save/restore
 ;;; stack discipline so dispatch is re-entrant without heap allocations.
 
 EntityId = ~/ecs/types/EntityId
+WorldId = ~/ecs/types/WorldId
 ComponentId = ~/ecs/types/ComponentId
+ResourceId = ~/ecs/types/ResourceId
 EventId = ~/ecs/types/EventId
 RelationId = ~/ecs/types/RelationId
 ArchetypeId = ~/ecs/types/ArchetypeId
@@ -24,6 +28,7 @@ DispatchEntry = ~/ecs/archetype/DispatchEntry
 EntityAllocator = ~/ecs/commands/EntityAllocator
 CommandQueue = ~/ecs/commands/CommandQueue
 RelationStore = ~/ecs/relation/RelationStore
+ResourceStore = ~/ecs/resources/ResourceStore
 
 ;;; Maximum re-entrant event nesting depth.
 public max_event_nesting_depth : U32 = 32
@@ -31,6 +36,234 @@ public max_event_nesting_depth : U32 = 32
 public default_scratch_bytes : USize = 16384
 ;;; Default command staging scratch buffer size in bytes during event dispatch.
 public default_cmd_scratch_bytes : USize = 16384
+
+;;; Monotonic per-reader cursor tracking the next unread queued event sequence number.
+public EventCursor = newtype U64 with
+    ;;; Initial cursor positioned before the first queued event.
+    zero = Self 0
+
+    ;;; Return the underlying 64-bit sequence number.
+    raw = fun self: Self -> U64.
+        U64 self
+
+private QueuedEventMeta = struct {
+    .seq: U64 = 0
+    .offset: U32 = 0
+    .size: U32 = 0
+}
+
+private EventHalfBuf = fun RM: Region -> Type.
+    MetaList = /mem/ArrayList RM QueuedEventMeta
+    ByteList = /mem/ArrayList RM U8
+
+    newtype struct {
+        .metas: MetaList = MetaList.empty
+        .bytes: ByteList = ByteList.empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/Alloc RM].
+            self.metas.deinit ()
+            self.bytes.deinit ()
+
+        clear = fun self: ptr $R Self -> () with [/mem/ReadWrite R].
+            self.metas.clear ()
+            self.bytes.clear ()
+
+        push = fun self: ptr $R Self, seq: U64, payload: ptr $Rp slice U8 -> ()
+            with [/mem/ReadWrite R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                off = /instr/castWrap U32 (self.bytes.len ())
+                when payload.len > 0.
+                    self.bytes.appendSlice payload
+                self.metas.append QueuedEventMeta{
+                    .seq = seq
+                    .offset = off
+                    .size = /instr/castWrap U32 payload.len
+                }
+
+        countSince = fun self: ptr $R Self, since_seq: U64 -> U32 with [/mem/Read R, /mem/Read RM].
+            n = self.metas.len ()
+            cnt = local U32 0
+            i = local USize 0
+            while i < n.
+                m = self.metas.get i catch unreachable
+                when m.seq >= since_seq.
+                    cnt <- cnt + 1
+                i <- i + 1
+            cnt
+
+        readAtOffset = fun
+            self: ptr $R Self
+            since_seq: U64
+            target_idx: U32
+            out_buf: ptr $Ro slice U8
+        -> U64 with [/mem/Read R, /mem/Read RM, /mem/Write Ro, /ctrl/Err].
+            n = self.metas.len ()
+            seen = local U32 0
+            i = local USize 0
+            while i < n.
+                m = self.metas.get i catch unreachable
+                when m.seq >= since_seq.
+                    when seen == target_idx.
+                        sz = /instr/castWrap USize m.size
+                        when sz > 0.
+                            /ctrl/assert 'BufferTooSmall (out_buf.len >= sz). "queued event output buffer too small"
+                            off = /instr/castWrap USize m.offset
+                            src = (self.bytes.slice ())[off ..< off + sz]
+                            /mem/move out_buf[0 ..< sz] src
+                        return m.seq + 1
+                    seen <- seen + 1
+                i <- i + 1
+            0
+
+private EventChannel = fun RM: Region -> Type.
+    Half = EventHalfBuf RM
+
+    struct {
+        .event_id: EventId = EventId 0
+        .prev: Half = Half.empty
+        .curr: Half = Half.empty
+        .next_seq: U64 = 1
+    }
+
+;;; Double-buffered per-`EventId` queued event store with per-reader sequence cursors.
+;;;
+;;; Calling `swapAll` once per frame keeps events readable across a full two-frame window
+;;; (`prev` + `curr`) so every reader sees each event exactly once regardless of tick order.
+public EventQueueStore = fun RM: Region -> Type.
+    Chan = EventChannel RM
+    ChanList = /mem/ArrayList RM Chan
+    ChanIndexMap = /mem/HashMap RM EventId U32
+
+    newtype struct {
+        .channels: ChanList = ChanList.empty
+        .by_event: ChanIndexMap = ChanIndexMap.empty
+    } with
+        ;;; Empty queued event store.
+        empty = Self{}
+
+        ;;; Release all queued event buffers and channel indices.
+        deinit = fun self: ptr $R Self -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            n = self.channels.len ()
+            i = local USize 0
+            while i < n.
+                cp = self.channels.getPtr i catch unreachable
+                (@cp.prev).deinit ()
+                (@cp.curr).deinit ()
+                i <- i + 1
+            self.channels.deinit ()
+            self.by_event.deinit ()
+
+        ;;; Append raw event bytes for `event_id` to the current frame's buffer.
+        sendRaw = fun self: ptr $R Self, event_id: EventId, payload: ptr $Rp slice U8 -> ()
+            with [/mem/ReadWrite R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                match self.by_event.get event_id.
+                    val idx => do
+                        cp = self.channels.getPtr (/instr/castWrap USize idx) catch unreachable
+                        seq = cp.next_seq
+                        cp.next_seq <- seq + 1
+                        (@cp.curr).push seq payload
+                    null => do
+                        new_idx = /instr/castWrap U32 (self.channels.len ())
+                        self.channels.append Chan{ .event_id = event_id }
+                        self.by_event.put event_id new_idx
+                        cp = self.channels.getPtr (/instr/castWrap USize new_idx) catch unreachable
+                        seq = cp.next_seq
+                        cp.next_seq <- seq + 1
+                        (@cp.curr).push seq payload
+
+        ;;; Return the number of unread queued events for `event_id` with `seq >= since_seq`.
+        countSince = fun self: ptr $R Self, event_id: EventId, since_seq: U64 -> U32
+            with [/mem/Read R, /mem/Read RM].
+                idx = self.by_event.get event_id orelse return 0
+                cp = self.channels.getPtr (/instr/castWrap USize idx) catch unreachable
+                (@cp.prev).countSince since_seq + (@cp.curr).countSince since_seq
+
+        ;;; Copy the `idx`-th unread event (`seq >= since_seq`) into `out_buf`, returning `seq + 1` or `0`.
+        readAtSince = fun
+            self: ptr $R Self
+            event_id: EventId
+            since_seq: U64
+            idx: U32
+            out_buf: ptr $Ro slice U8
+        -> U64 with [/mem/Read R, /mem/Read RM, /mem/Write Ro, /ctrl/Err].
+            cidx = self.by_event.get event_id orelse return 0
+            cp = self.channels.getPtr (/instr/castWrap USize cidx) catch unreachable
+            prev_n = (@cp.prev).countSince since_seq
+            if idx < prev_n.
+                (@cp.prev).readAtOffset since_seq idx out_buf
+            else
+                (@cp.curr).readAtOffset since_seq (idx - prev_n) out_buf
+
+        ;;; Clear both buffers of `event_id` while keeping its monotonic sequence counter.
+        clear = fun self: ptr $R Self, event_id: EventId -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite RM
+        ].
+            when self.by_event.get event_id is val cidx.
+                cp = self.channels.getPtr (/instr/castWrap USize cidx) catch unreachable
+                (@cp.prev).clear ()
+                (@cp.curr).clear ()
+
+        ;;; Advance the double-buffer frame boundary for all event channels without freeing backing capacity.
+        swapAll = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/ReadWrite RM].
+            n = self.channels.len ()
+            i = local USize 0
+            while i < n.
+                cp = self.channels.getPtr i catch unreachable
+                (@cp.prev).clear ()
+                tmp = cp.prev
+                cp.prev <- cp.curr
+                cp.curr <- tmp
+                i <- i + 1
+
+private StagedSendItem = struct {
+    .event_id: EventId = EventId 0
+    .offset: U32 = 0
+    .size: U32 = 0
+}
+
+;;; Scratch-allocated queue of deferred `EventContext.send` entries flushed when synchronous dispatch returns.
+public StagedSendQueue = fun RM: Region -> Type.
+    ItemList = /mem/ArrayList RM StagedSendItem
+    ByteList = /mem/ArrayList RM U8
+
+    newtype struct {
+        .items: ItemList = ItemList.empty
+        .bytes: ByteList = ByteList.empty
+    } with
+        empty = Self{}
+
+        isEmpty = fun self: ptr $R Self -> Bool with [/mem/Read R].
+            self.items.len () == 0
+
+        push = fun self: ptr $R Self, event_id: EventId, payload: ptr $Rp slice U8 -> ()
+            with [/mem/ReadWrite R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                off = /instr/castWrap U32 (self.bytes.len ())
+                when payload.len > 0.
+                    self.bytes.appendSlice payload
+                self.items.append StagedSendItem{
+                    .event_id = event_id
+                    .offset = off
+                    .size = /instr/castWrap U32 payload.len
+                }
+
+        flushInto = fun self: ptr $R Self, dst: ptr $Rd (EventQueueStore RM) -> ()
+            with [/mem/Read R, /mem/ReadWrite Rd, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                n = self.items.len ()
+                raw = self.bytes.slice ()
+                i = local USize 0
+                while i < n.
+                    it = self.items.get i catch unreachable
+                    off = /instr/castWrap USize it.offset
+                    sz = /instr/castWrap USize it.size
+                    sl = if sz > 0. raw[off ..< off + sz] else /mem/emptySlice RM U8
+                    dst.sendRaw it.event_id sl
+                    i <- i + 1
 
 ;;; Internal thin function pointer used by `EventContext.fire` to re-enter `EventBus.fireRawWith`.
 public ErasedFireFn = fun RM: Region, RSlab: Region -> Type.
@@ -49,8 +282,23 @@ public ErasedFireFn = fun RM: Region, RSlab: Region -> Type.
         /ctrl/Err
     ])
 
-;;; Context passed to synchronous event handlers for zero-copy reads, relation queries,
-;;; deferred commands, and re-entrant nested event firing without ambient allocation.
+;;; Internal thin function pointer used by `EventContext.fireGlobal` to re-enter `EventBus.fireGlobalRawWith`.
+public ErasedGlobalFireFn = fun RM: Region, RSlab: Region -> Type.
+    ptr 'Constant (fun (
+        ctx_raw: ptr RM Opaque
+        event_id: EventId
+        payload_raw: ptr RM Opaque
+        depth: U32
+    ) -> EventResult with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite RM
+        /mem/ReadWrite RSlab
+        /host/Interop
+        /ctrl/Err
+    ])
+
+;;; Context passed to synchronous event handlers for zero-copy reads, resource/relation queries,
+;;; deferred commands, queued event emission, and re-entrant nested event firing without ambient allocation.
 public EventContext = fun RM: Region, RSlab: Region -> Type.
     ScratchAlloc = /mem/FixedBufferAllocator RM
     Slab = SlabAllocator RM RSlab
@@ -58,20 +306,29 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
     Ents = EntityAllocator RM
     Archs = ArchetypeStore RM RSlab
     Rels = RelationStore RM
+    Res = ResourceStore RM RSlab
     Cmds = CommandQueue RM
+    Queues = EventQueueStore RM
+    StagedSends = StagedSendQueue RM
     FireFn = ErasedFireFn RM RSlab
+    GlobalFireFn = ErasedGlobalFireFn RM RSlab
 
     newtype struct {
+        .world_id: WorldId
         .slab: ptr RM Slab
         .registry: ptr RM Reg
         .entities: ptr RM Ents
         .archetypes: ptr RM Archs
         .relations: ptr RM Rels
+        .resources: ptr RM Res
         .commands: ptr RM Cmds
+        .queues: ptr RM Queues
+        .staged_sends: ptr RM StagedSends
         .cmd_alloc: ptr RM ScratchAlloc
         .scratch: ptr RM ScratchAlloc
         .bus_raw: ptr RM Opaque
         .fire_fn: FireFn
+        .fire_global_fn: GlobalFireFn
         .origin: EntityId
         .current: EntityId
         .event_id: EventId
@@ -80,6 +337,10 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
         ;;; Return `true` when `e` is currently alive.
         isAlive = fun self: ptr $R Self, e: EntityId -> Bool with [/mem/Read R, /mem/Read RM].
             self.entities.isAlive e
+
+        ;;; Return the count of currently alive entities.
+        entityCount = fun self: ptr $R Self -> U32 with [/mem/Read R, /mem/Read RM].
+            self.entities.aliveCount ()
 
         ;;; Borrow a typed zero-copy component pointer in `RSlab` for an alive entity.
         get = fun self: ptr $R Self, e: EntityId, comp: Component $T -> opt ptr RSlab T
@@ -114,6 +375,30 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
                 when self.entities.getSlotPtr e is val sp, sp.state == .alive.
                     return (self.archetypes.getPtr sp.archetype_id).hasComponent comp_id
                 false
+
+        ;;; Return `true` when singleton resource `res_id` is present.
+        hasResource = fun self: ptr $R Self, res_id: ResourceId -> Bool with [
+            /mem/Read R
+            /mem/Read RM
+        ].
+            self.resources.hasById res_id
+
+        ;;; Return the 32-bit slab offset of portable resource `res_id` (`0` if absent or ZST).
+        getResourceOffset = fun self: ptr $R Self, res_id: ResourceId -> U32 with [
+            /mem/Read R
+            /mem/Read RM
+        ].
+            self.resources.getOffset res_id
+
+        ;;; Copy portable resource `res_id` bytes into `out_buf`, returning bytes copied (`0` if absent).
+        readResourceRaw = fun self: ptr $R Self, res_id: ResourceId, out_buf: ptr $Ro slice U8 -> U32
+            with [/mem/Read R, /mem/Read RM, /mem/Read RSlab, /mem/Write Ro, /ctrl/Err].
+                when self.resources.readRaw self.slab res_id is val src.
+                    when src.len == 0. return 0
+                    /ctrl/assert 'BufferTooSmall (out_buf.len >= src.len). "readResourceRaw output buffer too small"
+                    /mem/move out_buf[0 ..< src.len] src
+                    return /instr/castWrap U32 src.len
+                0
 
         ;;; Return all outgoing targets of `(src, rel)`.
         targetsOf = fun self: ptr $R Self, src: EntityId, rel: Relation -> ptr RM slice EntityId
@@ -195,6 +480,36 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
                 self.cmd_alloc.run. fun ().
                     self.commands.unlinkAll src rel
 
+        ;;; Stage emitting a raw queued event into the world's double-buffered `EventQueueStore`.
+        sendRaw = fun self: ptr $R Self, ev_id: EventId, payload: ptr $Rp slice U8 -> ()
+            with [/mem/Read R, /mem/Read Rp, /mem/ReadWrite RM, /ctrl/Err].
+                self.cmd_alloc.run. fun ().
+                    self.staged_sends.push ev_id payload
+
+        ;;; Stage emitting a typed queued event into the world's double-buffered `EventQueueStore`.
+        send = fun self: ptr $R Self, ev: Event $E, value: E -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                if /refl/sizeOf E == 0.
+                    self.sendRaw ev.id (/mem/emptySlice RM U8)
+                else
+                    loc = local value
+                    self.sendRaw ev.id (/unsafe/eraseAction (/mem/asBytes @loc))
+
+        ;;; Return the number of unread queued events for `ev_id` with `seq >= since_seq`.
+        readEventCount = fun self: ptr $R Self, ev_id: EventId, since_seq: U64 -> U32
+            with [/mem/Read R, /mem/Read RM].
+                self.queues.countSince ev_id since_seq
+
+        ;;; Read the `idx`-th unread queued event (`seq >= since_seq`) into `out_buf`, returning `seq + 1` or `0`.
+        readEventAt = fun
+            self: ptr $R Self
+            ev_id: EventId
+            since_seq: U64
+            idx: U32
+            out_buf: ptr $Ro slice U8
+        -> U64 with [/mem/Read R, /mem/Read RM, /mem/Write Ro, /ctrl/Err].
+            self.queues.readAtSince ev_id since_seq idx out_buf
+
         ;;; Fire a re-entrant nested sub-event against `target`, mutating `payload` in place.
         fire = fun
             self: ptr $R Self
@@ -262,6 +577,65 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
                 /mem/move payload_bytes staged
             res
 
+        ;;; Fire a re-entrant nested global (world-level) event, mutating `payload` in place.
+        fireGlobal = fun
+            self: ptr $R Self
+            ev: Event $E
+            payload: ptr $RP E
+        -> EventResult with [
+            /mem/Read R
+            /mem/ReadWrite RP
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /host/Interop
+            /ctrl/Err
+        ].
+            /ctrl/assert 'RecursionLimit (self.depth < max_event_nesting_depth).
+                "nested event dispatch exceeded max_event_nesting_depth"
+            mark = self.scratch.save ()
+            defer self.scratch.restore mark
+            staged = self.scratch.run. fun (). /mem/create RM E
+            staged.* <- payload.*
+            res = (self.fire_global_fn)
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) self))
+                ev.id
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged))
+                (self.depth + 1)
+            payload.* <- staged.*
+            res
+
+        ;;; Fire a re-entrant nested global (world-level) event from raw payload bytes, mutating them in place.
+        fireGlobalRaw = fun
+            self: ptr $R Self
+            ev_id: EventId
+            payload_bytes: ptr $RP slice U8
+        -> EventResult with [
+            /mem/Read R
+            /mem/ReadWrite RP
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /host/Interop
+            /ctrl/Err
+        ].
+            /ctrl/assert 'RecursionLimit (self.depth < max_event_nesting_depth).
+                "nested event dispatch exceeded max_event_nesting_depth"
+            mark = self.scratch.save ()
+            defer self.scratch.restore mark
+            nbytes : USize = if payload_bytes.len == 0. 1 else payload_bytes.len
+            staged = self.scratch.run. fun (). /mem/alloc RM U8 nbytes
+            when payload_bytes.len > 0.
+                /mem/move staged payload_bytes
+            res = (self.fire_global_fn)
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) self))
+                ev_id
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged.ptr))
+                (self.depth + 1)
+            when payload_bytes.len > 0.
+                /mem/move payload_bytes staged
+            res
+
 ;;; Type-erased thin function pointer stored per registered event handler.
 public ErasedHandlerFnFor = fun RM: Region, RSlab: Region, Ctx: Type -> Type.
     ptr 'Constant (fun (
@@ -307,6 +681,19 @@ public TagHandlerFnFor = fun RM: Region, RSlab: Region, Ctx: Type, EvT: Type -> 
         /ctrl/Err
     ])
 
+;;; Typed synchronous world-level (global) event handler callback.
+public GlobalHandlerFnFor = fun RM: Region, RSlab: Region, Ctx: Type, EvT: Type -> Type.
+    ptr 'Constant (fun (
+        ctx: ptr RM Ctx
+        ev_ptr: ptr RM EvT
+    ) -> EventResult with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite RM
+        /mem/ReadWrite RSlab
+        /host/Interop
+        /ctrl/Err
+    ])
+
 ;;; Shorthand erased handler pointer specialized for `EventContext RM RSlab`.
 public ErasedHandlerFn = fun RM: Region, RSlab: Region -> Type.
     ErasedHandlerFnFor RM RSlab (EventContext RM RSlab)
@@ -318,6 +705,10 @@ public TypedHandlerFn = fun RM: Region, RSlab: Region, CompT: Type, EvT: Type ->
 ;;; Shorthand tag handler pointer specialized for `EventContext RM RSlab`.
 public TagHandlerFn = fun RM: Region, RSlab: Region, EvT: Type -> Type.
     TagHandlerFnFor RM RSlab (EventContext RM RSlab) EvT
+
+;;; Shorthand global event handler pointer specialized for `EventContext RM RSlab`.
+public GlobalHandlerFn = fun RM: Region, RSlab: Region, EvT: Type -> Type.
+    GlobalHandlerFnFor RM RSlab (EventContext RM RSlab) EvT
 
 private QueueNode = struct {
     .entity: EntityId
@@ -352,7 +743,7 @@ private makeTagThunk = fun RM: Region, RSlab: Region, erase Ctx: Type, erase EvT
     fun
         ctx: ptr RM Ctx
         entity: EntityId
-        comp_raw: opt ptr RSlab Opaque
+        _comp_raw: opt ptr RSlab Opaque
         event_raw: ptr RM Opaque
         user_data: U64
     -> EventResult with [
@@ -366,7 +757,25 @@ private makeTagThunk = fun RM: Region, RSlab: Region, erase Ctx: Type, erase EvT
         fn_ptr : TagHandlerFnFor RM RSlab Ctx EvT = /unsafe/eraseAction (/refl/bitCast (/instr/castWrap USize user_data))
         fn_ptr ctx entity e_ptr
 
-;;; Archetype-cached synchronous hierarchical event bus parameterized over `RM` and `RSlab`.
+private makeGlobalThunk = fun RM: Region, RSlab: Region, erase Ctx: Type, erase EvT: Type -> ErasedHandlerFnFor RM RSlab Ctx.
+    fun
+        ctx: ptr RM Ctx
+        _entity: EntityId
+        _comp_raw: opt ptr RSlab Opaque
+        event_raw: ptr RM Opaque
+        user_data: U64
+    -> EventResult with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite RM
+        /mem/ReadWrite RSlab
+        /host/Interop
+        /ctrl/Err
+    ].
+        e_ptr : ptr RM EvT = /unsafe/eraseAction (/refl/bitCast event_raw)
+        fn_ptr : GlobalHandlerFnFor RM RSlab Ctx EvT = /unsafe/eraseAction (/refl/bitCast (/instr/castWrap USize user_data))
+        fn_ptr ctx e_ptr
+
+;;; Archetype-cached synchronous hierarchical event bus, global handlers, and queued channels.
 public EventBus = fun RM: Region, RSlab: Region -> Type.
     ScratchAlloc = /mem/FixedBufferAllocator RM
     Slab = SlabAllocator RM RSlab
@@ -374,9 +783,13 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
     Ents = EntityAllocator RM
     Archs = ArchetypeStore RM RSlab
     Rels = RelationStore RM
+    Res = ResourceStore RM RSlab
     Cmds = CommandQueue RM
+    Queues = EventQueueStore RM
+    StagedSends = StagedSendQueue RM
     Ctx = EventContext RM RSlab
     FireFn = ErasedFireFn RM RSlab
+    GlobalFireFn = ErasedGlobalFireFn RM RSlab
     HandlerFn = ErasedHandlerFnFor RM RSlab Ctx
     Entry = struct {
         .comp_id: ComponentId
@@ -401,6 +814,10 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
         .event_ids: EventIdList = EventIdList.empty
         .event_buckets: U32ListPool = U32ListPool.empty
         .by_event: EventHandlerIndexMap = EventHandlerIndexMap.empty
+        .global_handlers: HandlerList = HandlerList.empty
+        .global_buckets: U32ListPool = U32ListPool.empty
+        .global_by_event: EventHandlerIndexMap = EventHandlerIndexMap.empty
+        .queues: Queues = Queues.empty
         .version: U64 = 1
         .built_version: U64 = 0
         .built_arch_count: U32 = 0
@@ -411,11 +828,11 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
         .cmd_buf: ptr RM slice U8 = /mem/emptySlice RM U8
         .cmd_alloc: ScratchAlloc = ScratchAlloc.init (/mem/emptySlice RM U8)
     } with
-        ;;; Initialize an empty `EventBus` (scratch buffers allocate lazily on first `fireBus`).
+        ;;; Initialize an empty `EventBus` (scratch buffers allocate lazily on first dispatch).
         init = fun () -> Self.
             Self{}
 
-        ;;; Release all handler tables and scratch buffers.
+        ;;; Release all handler tables, queued event buffers, and scratch buffers.
         deinit = fun self: ptr $R Self -> () with [
             /mem/ReadWrite R
             /mem/ReadWrite RM
@@ -427,10 +844,20 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
                 bp = self.event_buckets.getPtr bi catch unreachable
                 bp.deinit ()
                 bi <- bi + 1
+            gbn = self.global_buckets.len ()
+            gbi = local USize 0
+            while gbi < gbn.
+                gbp = self.global_buckets.getPtr gbi catch unreachable
+                gbp.deinit ()
+                gbi <- gbi + 1
             self.handlers.deinit ()
             self.event_ids.deinit ()
             self.event_buckets.deinit ()
             self.by_event.deinit ()
+            self.global_handlers.deinit ()
+            self.global_buckets.deinit ()
+            self.global_by_event.deinit ()
+            self.queues.deinit ()
             when self.scratch_buf.len > 0.
                 /mem/free self.scratch_buf
                 self.scratch_buf <- /mem/emptySlice RM U8
@@ -438,11 +865,15 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
                 /mem/free self.cmd_buf
                 self.cmd_buf <- /mem/emptySlice RM U8
 
-        ;;; Return total registered handler slots.
+        ;;; Return total registered component handler slots.
         handlerCount = fun self: ptr $R Self -> U32 with [/mem/Read R].
             /instr/castWrap U32 (self.handlers.len ())
 
-        ;;; Register an erased handler tagged with `owner_id` (`0` = host, `> 0` = extension ID).
+        ;;; Return total registered global handler slots.
+        globalHandlerCount = fun self: ptr $R Self -> U32 with [/mem/Read R].
+            /instr/castWrap U32 (self.global_handlers.len ())
+
+        ;;; Register an erased component handler tagged with `owner_id` (`0` = host, `> 0` = extension ID).
         onEventRawOwned = fun
             self: ptr $R Self
             comp_id: ComponentId
@@ -476,7 +907,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
                     bp.append order
             self.version <- self.version + 1
 
-        ;;; Register an erased handler (`owner_id = 0`).
+        ;;; Register an erased component handler (`owner_id = 0`).
         onEventRaw = fun
             self: ptr $R Self
             comp_id: ComponentId
@@ -487,7 +918,58 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
         -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             self.onEventRawOwned comp_id event_id priority func user_data 0
 
-        ;;; Deactivate all handlers owned by `owner_id` and invalidate cached dispatch plans.
+        ;;; Register an erased world-level (global) handler tagged with `owner_id`, kept sorted by `(priority, order)`.
+        onGlobalEventRawOwned = fun
+            self: ptr $R Self
+            event_id: EventId
+            priority: Priority
+            func: HandlerFn
+            user_data: U64
+            owner_id: U32
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            order = /instr/castWrap U32 (self.global_handlers.len ())
+            self.global_handlers.append Entry{
+                .comp_id = ComponentId 0
+                .event_id = event_id
+                .priority = priority
+                .order = order
+                .func = func
+                .user_data = user_data
+                .owner_id = owner_id
+                .active = true
+            }
+            b_idx = match self.global_by_event.get event_id.
+                val existing => existing
+                null => do
+                    new_b = /instr/castWrap U32 (self.global_buckets.len ())
+                    self.global_buckets.append U32List.empty
+                    self.global_by_event.put event_id new_b
+                    new_b
+            bp = self.global_buckets.getPtr (/instr/castWrap USize b_idx) catch unreachable
+            bp.append order
+            ;; Maintain ascending `(priority, order)` insertion order inside the bucket.
+            sl = bp.slice ()
+            k = local sl.len - 1
+            while k > 0.
+                prev_idx = sl[k - 1]
+                prev_h = self.global_handlers.get (/instr/castWrap USize prev_idx) catch unreachable
+                if priority < prev_h.priority or (priority == prev_h.priority and order < prev_h.order).
+                    sl[k] <- prev_idx
+                    k <- k - 1
+                else break
+            sl[k] <- order
+
+        ;;; Register an erased global handler (`owner_id = 0`).
+        onGlobalEventRaw = fun
+            self: ptr $R Self
+            event_id: EventId
+            priority: Priority
+            func: HandlerFn
+            user_data: U64
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            self.onGlobalEventRawOwned event_id priority func user_data 0
+
+        ;;; Deactivate all component and global handlers owned by `owner_id` and invalidate cached dispatch plans.
         removeHandlersByOwner = fun self: ptr $R Self, owner_id: U32 -> U32
             with [/mem/ReadWrite R, /mem/ReadWrite RM].
                 n = self.handlers.len ()
@@ -501,6 +983,14 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
                     i <- i + 1
                 when removed > 0.
                     self.version <- self.version + 1
+                gn = self.global_handlers.len ()
+                gi = local USize 0
+                while gi < gn.
+                    gp = self.global_handlers.getPtr gi catch unreachable
+                    when gp.active, gp.owner_id == owner_id.
+                        gp.active <- false
+                        removed <- removed + 1
+                    gi <- gi + 1
                 removed
 
         ;;; Register a typed synchronous event handler for a non-tag component.
@@ -524,6 +1014,16 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
         -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             fn_bits = /instr/castWrap U64 (/unsafe/eraseAction (/refl/bitCast USize handler))
             self.onEventRaw comp.id ev.id priority (makeTagThunk RM RSlab Ctx EvT) fn_bits
+
+        ;;; Register a typed synchronous global (world-level) event handler.
+        onGlobalEvent = fun
+            self: ptr $R Self
+            ev: Event $EvT
+            priority: Priority
+            handler: GlobalHandlerFnFor RM RSlab Ctx EvT
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            fn_bits = /instr/castWrap U64 (/unsafe/eraseAction (/refl/bitCast USize handler))
+            self.onGlobalEventRaw ev.id priority (makeGlobalThunk RM RSlab Ctx EvT) fn_bits
 
         ;;; Lazily compile/refresh cached per-archetype dispatch plans when handlers or archetypes change.
         ensurePlans = fun self: ptr $R Self, archetypes: ptr RM Archs -> ()
@@ -580,12 +1080,15 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
 
         private dispatchOnEntity = fun
             self: ptr RM Self
+            world_id: WorldId
             slab: ptr RM Slab
             registry: ptr RM Reg
             entities: ptr RM Ents
             archetypes: ptr RM Archs
             relations: ptr RM Rels
+            resources: ptr RM Res
             commands: ptr RM Cmds
+            staged_sends: ptr RM StagedSends
             cmd_alloc: ptr RM ScratchAlloc
             event_id: EventId
             origin: EntityId
@@ -593,6 +1096,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
             payload_raw: ptr RM Opaque
             depth: U32
             fire_fn: FireFn
+            fire_global_fn: GlobalFireFn
         -> EventResult with [
             /mem/ReadWrite 'Shared
             /mem/ReadWrite RM
@@ -615,16 +1119,21 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
             defer self.scratch.restore mark
             ctx_ptr = (@self.scratch).run. fun (). /mem/create RM Ctx
             ctx_ptr.* <- Ctx{
+                .world_id = world_id
                 .slab = slab
                 .registry = registry
                 .entities = entities
                 .archetypes = archetypes
                 .relations = relations
+                .resources = resources
                 .commands = commands
+                .queues = @self.queues
+                .staged_sends = staged_sends
                 .cmd_alloc = cmd_alloc
                 .scratch = @self.scratch
                 .bus_raw = /unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) self)
                 .fire_fn = fire_fn
+                .fire_global_fn = fire_global_fn
                 .origin = origin
                 .current = entity
                 .event_id = event_id
@@ -647,12 +1156,15 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
         ;;; Cycle-safe, re-entrant BFS event propagation from `target` according to `prop`.
         fireRawWith = fun
             self: ptr RM Self
+            world_id: WorldId
             slab: ptr RM Slab
             registry: ptr RM Reg
             entities: ptr RM Ents
             archetypes: ptr RM Archs
             relations: ptr RM Rels
+            resources: ptr RM Res
             commands: ptr RM Cmds
+            staged_sends: ptr RM StagedSends
             cmd_alloc: ptr RM ScratchAlloc
             event_id: EventId
             target: EntityId
@@ -660,6 +1172,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
             prop: Propagation
             depth: U32
             fire_fn: FireFn
+            fire_global_fn: GlobalFireFn
         -> EventResult with [
             /mem/ReadWrite 'Shared
             /mem/ReadWrite RM
@@ -671,7 +1184,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
 
             when prop.kind == .self_only.
                 if prop.include_self.
-                    return self.dispatchOnEntity slab registry entities archetypes relations commands cmd_alloc event_id target target payload_raw depth fire_fn
+                    return self.dispatchOnEntity world_id slab registry entities archetypes relations resources commands staged_sends cmd_alloc event_id target target payload_raw depth fire_fn fire_global_fn
                 else return .continue
 
             mark = self.scratch.save ()
@@ -690,7 +1203,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
                     head <- head + 1
 
                     when node.depth > 0 or prop_loc.include_self.
-                        res = self.dispatchOnEntity slab registry entities archetypes relations commands cmd_alloc event_id target node.entity payload_raw depth fire_fn
+                        res = self.dispatchOnEntity world_id slab registry entities archetypes relations resources commands staged_sends cmd_alloc event_id target node.entity payload_raw depth fire_fn fire_global_fn
                         when res != .continue. return res
 
                     when node.depth < prop_loc.max_depth.
@@ -724,6 +1237,72 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
 
                 .continue
 
+        ;;; Re-entrant world-level (global) event dispatch in `(priority, order)` sequence.
+        fireGlobalRawWith = fun
+            self: ptr RM Self
+            world_id: WorldId
+            slab: ptr RM Slab
+            registry: ptr RM Reg
+            entities: ptr RM Ents
+            archetypes: ptr RM Archs
+            relations: ptr RM Rels
+            resources: ptr RM Res
+            commands: ptr RM Cmds
+            staged_sends: ptr RM StagedSends
+            cmd_alloc: ptr RM ScratchAlloc
+            event_id: EventId
+            payload_raw: ptr RM Opaque
+            depth: U32
+            fire_fn: FireFn
+            fire_global_fn: GlobalFireFn
+        -> EventResult with [
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /host/Interop
+            /ctrl/Err
+        ].
+            b_idx = self.global_by_event.get event_id orelse return .continue
+            bucket = self.global_buckets.getPtr (/instr/castWrap USize b_idx) catch unreachable
+            bn = bucket.len ()
+            when bn == 0. return .continue
+
+            mark = self.scratch.save ()
+            defer self.scratch.restore mark
+            ctx_ptr = (@self.scratch).run. fun (). /mem/create RM Ctx
+            ctx_ptr.* <- Ctx{
+                .world_id = world_id
+                .slab = slab
+                .registry = registry
+                .entities = entities
+                .archetypes = archetypes
+                .relations = relations
+                .resources = resources
+                .commands = commands
+                .queues = @self.queues
+                .staged_sends = staged_sends
+                .cmd_alloc = cmd_alloc
+                .scratch = @self.scratch
+                .bus_raw = /unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) self)
+                .fire_fn = fire_fn
+                .fire_global_fn = fire_global_fn
+                .origin = EntityId.null_entity
+                .current = EntityId.null_entity
+                .event_id = event_id
+                .depth = depth
+            }
+
+            bi = local USize 0
+            while bi < bn.
+                h_idx = bucket.get bi catch unreachable
+                h = self.global_handlers.get (/instr/castWrap USize h_idx) catch unreachable
+                when h.active.
+                    res = (h.func) ctx_ptr EntityId.null_entity null payload_raw h.user_data
+                    when res != .continue. return res
+                bi <- bi + 1
+
+            .continue
+
         private fireRawEntry : FireFn = fun
             ctx_raw: ptr RM Opaque
             event_id: EventId
@@ -741,12 +1320,15 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
             ctx : ptr RM Ctx = /unsafe/eraseAction (/refl/bitCast ctx_raw)
             bus : ptr RM Self = /unsafe/eraseAction (/refl/bitCast ctx.bus_raw)
             bus.fireRawWith
+                ctx.world_id
                 ctx.slab
                 ctx.registry
                 ctx.entities
                 ctx.archetypes
                 ctx.relations
+                ctx.resources
                 ctx.commands
+                ctx.staged_sends
                 ctx.cmd_alloc
                 event_id
                 target
@@ -754,15 +1336,60 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
                 prop
                 depth
                 ctx.fire_fn
+                ctx.fire_global_fn
+
+        private fireGlobalRawEntry : GlobalFireFn = fun
+            ctx_raw: ptr RM Opaque
+            event_id: EventId
+            payload_raw: ptr RM Opaque
+            depth: U32
+        -> EventResult with [
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /host/Interop
+            /ctrl/Err
+        ].
+            ctx : ptr RM Ctx = /unsafe/eraseAction (/refl/bitCast ctx_raw)
+            bus : ptr RM Self = /unsafe/eraseAction (/refl/bitCast ctx.bus_raw)
+            bus.fireGlobalRawWith
+                ctx.world_id
+                ctx.slab
+                ctx.registry
+                ctx.entities
+                ctx.archetypes
+                ctx.relations
+                ctx.resources
+                ctx.commands
+                ctx.staged_sends
+                ctx.cmd_alloc
+                event_id
+                payload_raw
+                depth
+                ctx.fire_fn
+                ctx.fire_global_fn
+
+        private ensureScratch = fun self: ptr RM Self -> ()
+            with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                when self.scratch_buf.len == 0.
+                    s_buf = /mem/alloc RM U8 default_scratch_bytes
+                    self.scratch_buf <- s_buf
+                    self.scratch <- ScratchAlloc.init s_buf
+                when self.cmd_buf.len == 0.
+                    c_buf = /mem/alloc RM U8 default_cmd_scratch_bytes
+                    self.cmd_buf <- c_buf
+                    self.cmd_alloc <- ScratchAlloc.init c_buf
 
         ;;; Top-level entry point called by `World.fire` / `World.fireRaw`.
         fireBus = fun
             self: ptr RM Self
+            world_id: WorldId
             slab: ptr RM Slab
             registry: ptr RM Reg
             entities: ptr RM Ents
             archetypes: ptr RM Archs
             relations: ptr RM Rels
+            resources: ptr RM Res
             commands: ptr RM Cmds
             event_id: EventId
             target: EntityId
@@ -777,16 +1404,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
             /host/Interop
             /ctrl/Err
         ].
-            ;; Lazily allocate traversal and command scratch buffers on first event dispatch.
-            when self.scratch_buf.len == 0.
-                s_buf = /mem/alloc RM U8 default_scratch_bytes
-                self.scratch_buf <- s_buf
-                self.scratch <- ScratchAlloc.init s_buf
-            when self.cmd_buf.len == 0.
-                c_buf = /mem/alloc RM U8 default_cmd_scratch_bytes
-                self.cmd_buf <- c_buf
-                self.cmd_alloc <- ScratchAlloc.init c_buf
-
+            self.ensureScratch ()
             self.ensurePlans archetypes
             entities.slots.ensureCapacity (entities.slots.len () + 256)
 
@@ -795,13 +1413,19 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
             staged_cmds = /mem/create RM Cmds
             defer /mem/destroy staged_cmds
             staged_cmds.* <- Cmds.empty
+            staged_sends = /mem/create RM StagedSends
+            defer /mem/destroy staged_sends
+            staged_sends.* <- StagedSends.empty
             res = self.fireRawWith
+                world_id
                 slab
                 registry
                 entities
                 archetypes
                 relations
+                resources
                 staged_cmds
+                staged_sends
                 @self.cmd_alloc
                 event_id
                 target
@@ -809,6 +1433,65 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
                 prop
                 depth
                 fireRawEntry
+                fireGlobalRawEntry
             unless staged_cmds.isEmpty ().
                 commands.appendFrom staged_cmds
+            unless staged_sends.isEmpty ().
+                staged_sends.flushInto @self.queues
+            res
+
+        ;;; Top-level entry point called by `World.fireGlobal` / `World.fireGlobalRaw`.
+        fireGlobalBus = fun
+            self: ptr RM Self
+            world_id: WorldId
+            slab: ptr RM Slab
+            registry: ptr RM Reg
+            entities: ptr RM Ents
+            archetypes: ptr RM Archs
+            relations: ptr RM Rels
+            resources: ptr RM Res
+            commands: ptr RM Cmds
+            event_id: EventId
+            payload_raw: ptr RM Opaque
+            depth: U32
+        -> EventResult with [
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /mem/Alloc RM
+            /host/Interop
+            /ctrl/Err
+        ].
+            self.ensureScratch ()
+            self.ensurePlans archetypes
+            entities.slots.ensureCapacity (entities.slots.len () + 256)
+
+            self.cmd_alloc.reset ()
+            defer self.cmd_alloc.reset ()
+            staged_cmds = /mem/create RM Cmds
+            defer /mem/destroy staged_cmds
+            staged_cmds.* <- Cmds.empty
+            staged_sends = /mem/create RM StagedSends
+            defer /mem/destroy staged_sends
+            staged_sends.* <- StagedSends.empty
+            res = self.fireGlobalRawWith
+                world_id
+                slab
+                registry
+                entities
+                archetypes
+                relations
+                resources
+                staged_cmds
+                staged_sends
+                @self.cmd_alloc
+                event_id
+                payload_raw
+                depth
+                fireRawEntry
+                fireGlobalRawEntry
+            unless staged_cmds.isEmpty ().
+                commands.appendFrom staged_cmds
+            unless staged_sends.isEmpty ().
+                staged_sends.flushInto @self.queues
             res

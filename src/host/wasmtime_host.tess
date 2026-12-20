@@ -805,6 +805,26 @@ private cbEventsOnEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, 
         ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize box_p)
         hctx.world.onEventRawOwned cid eid prio wasmEventTrampoline ud hctx.current_owner_id
 
+private cbEventsOnGlobalEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        eid = EventId (argU32 args 0)
+        prio = argI32 args 1
+        slot = argU32 args 2
+        ev_sz = argU32 args 3
+
+        box_p = /mem/create 'C WasmHandlerBox
+        box_p.* <- WasmHandlerBox{
+            .host_ctx = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) hctx
+            .guest_id = hctx.current_guest_id
+            .owner_id = hctx.current_owner_id
+            .guest_slot = slot
+            .comp_size = 0
+            .ev_size = ev_sz
+        }
+        hctx.wasm_handlers.append box_p
+        ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize box_p)
+        hctx.world.onGlobalEventRawOwned eid prio wasmEventTrampoline ud hctx.current_owner_id
+
 private cbEventsFireRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
     runCb env caller eb ec el. fun hctx.
         eid = EventId (argU32 args 0)
@@ -836,6 +856,59 @@ private cbEventsFireRaw : WT/TessHostCallback = fun env, caller, args, _na, res,
             /mem/move dst_pay (pay_copy.slice ())
 
         setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
+
+private cbEventsFireGlobalRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        eid = EventId (argU32 args 0)
+        pay_off = argU32 args 1
+        pay_len = argU32 args 2
+
+        pay_copy = local (/mem/ArrayList 'C U8).empty
+        defer pay_copy.deinit ()
+        when pay_len > 0.
+            src_pay = readCallerMem0 caller pay_off pay_len
+            pay_copy.appendSlice src_pay
+
+        ev_res = match hctx.activeEvCtx ().
+            val ctx => ctx.fireGlobalRaw eid (pay_copy.slice ())
+            null => hctx.world.fireGlobalRaw eid (pay_copy.slice ())
+
+        when pay_len > 0.
+            dst_pay = readCallerMem0 caller pay_off pay_len
+            /mem/move dst_pay (pay_copy.slice ())
+
+        setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
+
+private cbEventsSendRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        eid = EventId (argU32 args 0)
+        pay_off = argU32 args 1
+        pay_len = argU32 args 2
+        pay_sl = readCallerMem0 caller pay_off pay_len
+        hctx.world.sendRaw eid pay_sl
+
+private cbEventsReadCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        eid = EventId (argU32 args 0)
+        since_seq = argU64 args 1
+        cnt = hctx.world.readEventCount eid since_seq
+        setResAt res 0 (WRT/valU32 cnt)
+
+private cbEventsReadAt : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        eid = EventId (argU32 args 0)
+        since_seq = argU64 args 1
+        idx = argU32 args 2
+        out_off = argU32 args 3
+        out_len = argU32 args 4
+        out_sl = readCallerMem0 caller out_off out_len
+        next_seq = hctx.world.readEventAt eid since_seq idx out_sl
+        setResAt res 0 (WRT/valU64 next_seq)
+
+private cbEventsClearQueue : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        eid = EventId (argU32 args 0)
+        hctx.world.clearEventQueue eid
 
 ;; "grout.time" host callbacks
 
@@ -992,10 +1065,22 @@ public configureGroutEnv = fun
     ;; "grout.events"
     when isCapPermitted policy "grout.events".
         p_on = local [k_i32, k_i32, k_i32, k_i32, k_i32, k_i32]
+        p_on_glob = local [k_i32, k_i32, k_i32, k_i32]
         p_fire = local [k_i32, k_i64, k_i32, k_i32, k_i32, k_i32]
+        p_fire_glob = local [k_i32, k_i32, k_i32]
+        p_rcnt = local [k_i32, k_i64]
+        p_rat = local [k_i32, k_i64, k_i32, k_i32, k_i32]
+        p_u32 = local [k_i32]
         r_i32 = local [k_i32]
+        r_i64 = local [k_i64]
         env.provideFunc "grout.events" "onEvent" p_on[0 ..< 6] ek cbEventsOnEvent env_p
+        env.provideFunc "grout.events" "onGlobalEvent" p_on_glob[0 ..< 4] ek cbEventsOnGlobalEvent env_p
         env.provideFunc "grout.events" "fireRaw" p_fire[0 ..< 6] r_i32[0 ..< 1] cbEventsFireRaw env_p
+        env.provideFunc "grout.events" "fireGlobalRaw" p_fire_glob[0 ..< 3] r_i32[0 ..< 1] cbEventsFireGlobalRaw env_p
+        env.provideFunc "grout.events" "sendRaw" p_fire_glob[0 ..< 3] ek cbEventsSendRaw env_p
+        env.provideFunc "grout.events" "readCount" p_rcnt[0 ..< 2] r_i32[0 ..< 1] cbEventsReadCount env_p
+        env.provideFunc "grout.events" "readAt" p_rat[0 ..< 5] r_i64[0 ..< 1] cbEventsReadAt env_p
+        env.provideFunc "grout.events" "clearQueue" p_u32[0 ..< 1] ek cbEventsClearQueue env_p
 
     ;; "grout.time"
     when isCapPermitted policy "grout.time".
@@ -1643,10 +1728,11 @@ public WasmHost = newtype struct {
             self.ensureEcsHeadroom 65536
             (self.world ()).flush ()
 
-    ;;; Advance frame timing state for a new frame.
+    ;;; Advance frame timing state and swap double-buffered event queues for a new frame.
     advanceFrame = fun self: ptr $R Self, dt: F32, now_ns: I128 -> ()
         with [/mem/Read R, /mem/ReadWrite 'C, /ctrl/Err].
             (self.time ()).advance dt now_ns
+            (self.world ()).swapEventQueues ()
 
     ;;; Register a Wasm32 mod (auto-reading embedded `tess.mod` + `tess.abi` custom sections).
     registerWasmMod = fun

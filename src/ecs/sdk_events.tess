@@ -1,8 +1,7 @@
 ;;; Dual-target compiler-lowered `GroutEvents` boundary effect (`effect [/attr/abi "grout.events"]`)
-;;; for synchronous hierarchical ECS event handlers across both `--target=native` and `--target=wasm32`.
-;;;
-;;; Handlers take `(entity, comp: ptr 'Shared CompT, ev: ptr 'Shared EvT)` and directly invoke
-;;; `[GroutEcs, GroutEvents]` with zero manual wrapper boilerplate.
+;;; supporting synchronous hierarchical entity events, world-level global events, stateful
+;;; `onWith` handlers, and double-buffered cursor-tracked queued event channels across both
+;;; `--target=native` and `--target=wasm32`.
 
 EntityId = ~/ecs/types/EntityId
 WorldId = ~/ecs/types/WorldId
@@ -15,6 +14,7 @@ EventResult = ~/ecs/types/EventResult
 Priority = ~/ecs/types/Priority
 Propagation = ~/ecs/types/Propagation
 PropagationKind = ~/ecs/types/PropagationKind
+EventCursor = ~/ecs/events/EventCursor
 GroutEcs = ~/ecs/sdk/GroutEcs
 World = ~/ecs/world/World
 
@@ -90,13 +90,29 @@ public unpackPropagation = fun wp: WirePropagation -> Propagation with [/ctrl/Er
         i <- i + 1
     out
 
-;;; Compiler-lowered boundary effect (`"grout.events"`) for synchronous hierarchical ECS events.
+;;; Compiler-lowered boundary effect (`"grout.events"`) for synchronous hierarchical,
+;;; global, and double-buffered queued ECS events.
 public GroutEvents = effect [/attr/abi "grout.events"].
-    ;;; Bind handler table `slot` on `(comp_id, ev_id, prio)` with component size `comp_size` and event size `ev_size`.
+    ;;; Bind component handler table `slot` on `(comp_id, ev_id, prio)` with sizes `(comp_size, ev_size)`.
     onEvent : fun comp_id: ComponentId, ev_id: EventId, prio: Priority, slot: U32, comp_size: U32, ev_size: U32 -> ()
+    ;;; Bind world-level (global) handler table `slot` on `(ev_id, prio)` with payload size `ev_size`.
+    onGlobalEvent : fun ev_id: EventId, prio: Priority, slot: U32, ev_size: U32 -> ()
     ;;; Synchronously fire event `ev_id` on `target`, mutating `payload` bytes in place.
     fireRaw : fun ev_id: EventId, target: EntityId, payload: ptr $Rp slice U8, prop: ptr $Rq slice U8 -> U32
         with [/mem/ReadWrite Rp, /mem/Read Rq]
+    ;;; Synchronously fire global (world-level) event `ev_id`, mutating `payload` bytes in place.
+    fireGlobalRaw : fun ev_id: EventId, payload: ptr $Rp slice U8 -> U32
+        with [/mem/ReadWrite Rp]
+    ;;; Enqueue raw event bytes onto the double-buffered channel for `ev_id`.
+    sendRaw : fun ev_id: EventId, payload: ptr $Rp slice U8 -> ()
+        with [/mem/Read Rp]
+    ;;; Return the number of unread queued events for `ev_id` with `seq >= since_seq`.
+    readCount : fun ev_id: EventId, since_seq: U64 -> U32
+    ;;; Copy the `idx`-th unread queued event (`seq >= since_seq`) into `out_buf`, returning `seq + 1` or `0`.
+    readAt : fun ev_id: EventId, since_seq: U64, idx: U32, out_buf: ptr $Ro slice U8 -> U64
+        with [/mem/Write Ro]
+    ;;; Clear both buffers of the queued event channel for `ev_id`.
+    clearQueue : fun ev_id: EventId -> ()
 
 ;;; Typed callback signature for dual-target non-tag component event handlers.
 public SdkHandlerFn = fun CompT: Type, EvT: Type -> Type.
@@ -104,6 +120,20 @@ public SdkHandlerFn = fun CompT: Type, EvT: Type -> Type.
         entity: EntityId
         comp_ptr: ptr 'Shared CompT
         ev_ptr: ptr 'Shared EvT
+    ) -> EventResult with [
+        GroutEcs
+        GroutEvents
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ])
+
+;;; Typed callback signature for dual-target stateful non-tag component event handlers.
+public SdkStatefulHandlerFn = fun CompT: Type, EvT: Type, StateT: Type -> Type.
+    ptr 'Constant (fun (
+        entity: EntityId
+        comp_ptr: ptr 'Shared CompT
+        ev_ptr: ptr 'Shared EvT
+        state_ptr: ptr 'Shared StateT
     ) -> EventResult with [
         GroutEcs
         GroutEvents
@@ -123,12 +153,36 @@ public SdkTagHandlerFn = fun EvT: Type -> Type.
         /ctrl/Err
     ])
 
+;;; Typed callback signature for dual-target world-level (global) event handlers.
+public SdkGlobalHandlerFn = fun EvT: Type -> Type.
+    ptr 'Constant (fun (
+        ev_ptr: ptr 'Shared EvT
+    ) -> EventResult with [
+        GroutEcs
+        GroutEvents
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ])
+
+;;; Typed callback signature for dual-target stateful world-level (global) event handlers.
+public SdkStatefulGlobalHandlerFn = fun EvT: Type, StateT: Type -> Type.
+    ptr 'Constant (fun (
+        ev_ptr: ptr 'Shared EvT
+        state_ptr: ptr 'Shared StateT
+    ) -> EventResult with [
+        GroutEcs
+        GroutEvents
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ])
+
 ;;; Type-erased handler thunk stored in the per-module dispatch table.
 public SdkErasedHandlerFn = ptr 'Constant (fun (
     entity: EntityId
     comp_raw: opt ptr 'Shared Opaque
     ev_raw: ptr 'Shared Opaque
     user_data: U64
+    state_raw: opt ptr 'Shared Opaque
 ) -> EventResult with [
     GroutEcs
     GroutEvents
@@ -140,6 +194,7 @@ private HandlerSlot = struct {
     .active: Bool = false
     .thunk: opt SdkErasedHandlerFn = null
     .user_data: U64 = 0
+    .state_raw: opt ptr 'Shared Opaque = null
 }
 
 private max_handler_slots : USize = 128
@@ -150,26 +205,52 @@ private g_handler_count = shared U32 0
 public resetSdkHandlers = fun () -> () with [/mem/ReadWrite 'Shared].
     g_handler_count <- 0
 
-private allocSlot = fun thunk: SdkErasedHandlerFn, user_data: U64 -> U32
+private allocSlot = fun thunk: SdkErasedHandlerFn, user_data: U64, state_raw: opt ptr 'Shared Opaque -> U32
     with [/mem/ReadWrite 'Shared, /ctrl/Err].
         idx = /instr/castWrap USize g_handler_count
         /ctrl/assert 'OutOfMemory (idx < max_handler_slots). "GroutEvents handler table exceeded 128 slots"
-        g_handlers[idx] <- HandlerSlot{ .active = true, .thunk = thunk, .user_data = user_data }
+        g_handlers[idx] <- HandlerSlot{
+            .active = true
+            .thunk = thunk
+            .user_data = user_data
+            .state_raw = state_raw
+        }
         g_handler_count <- g_handler_count + 1
         /instr/castWrap U32 idx
 
 private typedThunk = fun CompT: Type, EvT: Type -> SdkErasedHandlerFn.
-    fun entity, comp_raw, ev_raw, user_data.
+    fun entity, comp_raw, ev_raw, user_data, _state_raw.
         fn_ptr: SdkHandlerFn CompT EvT = /unsafe/eraseAction. /refl/bitCast (/instr/castWrap USize user_data)
         cp: ptr 'Shared CompT = /unsafe/eraseAction. /refl/bitCast (comp_raw orelse unreachable)
         ep: ptr 'Shared EvT = /unsafe/eraseAction. /refl/bitCast ev_raw
         fn_ptr entity cp ep
 
+private statefulTypedThunk = fun CompT: Type, EvT: Type, StateT: Type -> SdkErasedHandlerFn.
+    fun entity, comp_raw, ev_raw, user_data, state_raw.
+        fn_ptr: SdkStatefulHandlerFn CompT EvT StateT = /unsafe/eraseAction. /refl/bitCast (/instr/castWrap USize user_data)
+        cp: ptr 'Shared CompT = /unsafe/eraseAction. /refl/bitCast (comp_raw orelse unreachable)
+        ep: ptr 'Shared EvT = /unsafe/eraseAction. /refl/bitCast ev_raw
+        sp: ptr 'Shared StateT = /unsafe/eraseAction. /refl/bitCast (state_raw orelse unreachable)
+        fn_ptr entity cp ep sp
+
 private tagThunk = fun EvT: Type -> SdkErasedHandlerFn.
-    fun entity, _comp_raw, ev_raw, user_data.
+    fun entity, _comp_raw, ev_raw, user_data, _state_raw.
         fn_ptr: SdkTagHandlerFn EvT = /unsafe/eraseAction. /refl/bitCast (/instr/castWrap USize user_data)
         ep: ptr 'Shared EvT = /unsafe/eraseAction. /refl/bitCast ev_raw
         fn_ptr entity ep
+
+private globalThunk = fun EvT: Type -> SdkErasedHandlerFn.
+    fun _entity, _comp_raw, ev_raw, user_data, _state_raw.
+        fn_ptr: SdkGlobalHandlerFn EvT = /unsafe/eraseAction. /refl/bitCast (/instr/castWrap USize user_data)
+        ep: ptr 'Shared EvT = /unsafe/eraseAction. /refl/bitCast ev_raw
+        fn_ptr ep
+
+private statefulGlobalThunk = fun EvT: Type, StateT: Type -> SdkErasedHandlerFn.
+    fun _entity, _comp_raw, ev_raw, user_data, state_raw.
+        fn_ptr: SdkStatefulGlobalHandlerFn EvT StateT = /unsafe/eraseAction. /refl/bitCast (/instr/castWrap USize user_data)
+        ep: ptr 'Shared EvT = /unsafe/eraseAction. /refl/bitCast ev_raw
+        sp: ptr 'Shared StateT = /unsafe/eraseAction. /refl/bitCast (state_raw orelse unreachable)
+        fn_ptr ep sp
 
 ;;; Register a typed non-tag component event handler through `GroutEvents`.
 public sdkOnEvent = fun
@@ -179,7 +260,22 @@ public sdkOnEvent = fun
     handler: SdkHandlerFn CompT EvT
 -> () with [GroutEvents, /mem/ReadWrite 'Shared, /ctrl/Err].
     ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize handler)
-    slot = allocSlot (typedThunk CompT EvT) ud
+    slot = allocSlot (typedThunk CompT EvT) ud null
+    comp_sz = /instr/castWrap U32 (/refl/sizeOf CompT)
+    ev_sz = /instr/castWrap U32 (/refl/sizeOf EvT)
+    GroutEvents.onEvent comp.id ev.id prio slot comp_sz ev_sz
+
+;;; Register a stateful typed component event handler passing `state_ptr` on every invocation.
+public sdkOnEventWith = fun
+    comp: Component $CompT
+    ev: Event $EvT
+    prio: Priority
+    state_ptr: ptr 'Shared $StateT
+    handler: SdkStatefulHandlerFn CompT EvT StateT
+-> () with [GroutEvents, /mem/ReadWrite 'Shared, /ctrl/Err].
+    ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize handler)
+    st_opaque : opt ptr 'Shared Opaque = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared Opaque) state_ptr
+    slot = allocSlot (statefulTypedThunk CompT EvT StateT) ud st_opaque
     comp_sz = /instr/castWrap U32 (/refl/sizeOf CompT)
     ev_sz = /instr/castWrap U32 (/refl/sizeOf EvT)
     GroutEvents.onEvent comp.id ev.id prio slot comp_sz ev_sz
@@ -192,9 +288,33 @@ public sdkOnTagEvent = fun
     handler: SdkTagHandlerFn EvT
 -> () with [GroutEvents, /mem/ReadWrite 'Shared, /ctrl/Err].
     ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize handler)
-    slot = allocSlot (tagThunk EvT) ud
+    slot = allocSlot (tagThunk EvT) ud null
     ev_sz = /instr/castWrap U32 (/refl/sizeOf EvT)
     GroutEvents.onEvent comp.id ev.id prio slot 0 ev_sz
+
+;;; Register a typed world-level (global) event handler through `GroutEvents`.
+public sdkOnGlobal = fun
+    ev: Event $EvT
+    prio: Priority
+    handler: SdkGlobalHandlerFn EvT
+-> () with [GroutEvents, /mem/ReadWrite 'Shared, /ctrl/Err].
+    ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize handler)
+    slot = allocSlot (globalThunk EvT) ud null
+    ev_sz = /instr/castWrap U32 (/refl/sizeOf EvT)
+    GroutEvents.onGlobalEvent ev.id prio slot ev_sz
+
+;;; Register a stateful world-level (global) event handler passing `state_ptr` on every invocation.
+public sdkOnGlobalWith = fun
+    ev: Event $EvT
+    prio: Priority
+    state_ptr: ptr 'Shared $StateT
+    handler: SdkStatefulGlobalHandlerFn EvT StateT
+-> () with [GroutEvents, /mem/ReadWrite 'Shared, /ctrl/Err].
+    ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize handler)
+    st_opaque : opt ptr 'Shared Opaque = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared Opaque) state_ptr
+    slot = allocSlot (statefulGlobalThunk EvT StateT) ud st_opaque
+    ev_sz = /instr/castWrap U32 (/refl/sizeOf EvT)
+    GroutEvents.onGlobalEvent ev.id prio slot ev_sz
 
 ;;; Synchronously fire a typed event `ev` on `target` with in-place payload mutation.
 public sdkFire = fun
@@ -207,6 +327,87 @@ public sdkFire = fun
     prop_sl = /unsafe/eraseAction (/mem/asBytes @wp)
     pay_sl = /unsafe/eraseAction (/mem/asBytes payload)
     eventResultFromU32 (GroutEvents.fireRaw ev.id target pay_sl prop_sl)
+
+;;; Synchronously fire a typed event `ev` on `target` only (`Propagation.selfOnly ()`).
+public sdkFireSelf = fun
+    ev: Event $E
+    target: EntityId
+    payload: ptr $RP E
+-> EventResult with [GroutEvents, /mem/ReadWrite RP].
+    sdkFire ev target payload (Propagation.selfOnly ())
+
+;;; Synchronously fire a typed world-level (global) event `ev` with in-place payload mutation.
+public sdkFireGlobal = fun
+    ev: Event $E
+    payload: ptr $RP E
+-> EventResult with [GroutEvents, /mem/ReadWrite RP].
+    pay_sl = /unsafe/eraseAction (/mem/asBytes payload)
+    eventResultFromU32 (GroutEvents.fireGlobalRaw ev.id pay_sl)
+
+;;; Enqueue a typed event `value` onto the double-buffered channel for `ev`.
+public sdkSend = fun ev: Event $E, value: E -> () with [GroutEvents].
+    if /refl/sizeOf E == 0.
+        dummy = local U8 0
+        GroutEvents.sendRaw ev.id (/unsafe/eraseAction (/mem/asBytes @dummy)[0 ..< 0])
+    else
+        loc = local value
+        GroutEvents.sendRaw ev.id (/unsafe/eraseAction (/mem/asBytes @loc))
+
+;;; Return the number of unread queued events for `ev` starting from `cursor`.
+public sdkQueuedCount = fun ev: Event $E, cursor: EventCursor -> U32 with [GroutEvents].
+    GroutEvents.readCount ev.id (cursor.raw ())
+
+;;; Iterate all unread queued events for `ev` starting from `cursor`, advancing `cursor` automatically.
+public sdkReadEvents = fun
+    ev: Event $E
+    cursor: ptr $Rc EventCursor
+    body: fun value: E -> () with [...$Rest]
+-> U32 with [GroutEvents, /mem/ReadWrite Rc, ...Rest].
+    since = cursor.raw ()
+    cnt = GroutEvents.readCount ev.id since
+    next_seq = local since
+    i = local U32 0
+    while i < cnt.
+        val_loc = local E undefined
+        ns = if /refl/sizeOf E == 0.
+            dummy = local U8 0
+            GroutEvents.readAt ev.id since i (/unsafe/eraseAction (/mem/asBytes @dummy)[0 ..< 0])
+        else
+            GroutEvents.readAt ev.id since i (/unsafe/eraseAction (/mem/asBytes @val_loc))
+        when ns > next_seq. next_seq <- ns
+        body val_loc
+        i <- i + 1
+    cursor.* <- EventCursor next_seq
+    cnt
+
+;;; Clear all queued events for `ev`.
+public sdkClearQueue = fun ev: Event $E -> () with [GroutEvents].
+    GroutEvents.clearQueue ev.id
+
+;;; Ergonomic per-reader cursor wrapper for consuming a typed queued event channel.
+public SdkEventReader = fun E: Type -> Type.
+    newtype struct {
+        ;;; Target event handle.
+        .event: Event E
+        ;;; Next unread sequence number.
+        .cursor: EventCursor = EventCursor.zero
+    } with
+        ;;; Create a reader positioned at the beginning of `ev`'s active buffer window.
+        init = fun ev: Event E -> Self.
+            Self{ .event = ev, .cursor = EventCursor.zero }
+
+        ;;; Return the number of currently unread events for this reader.
+        count = fun self: ptr $R Self -> U32 with [GroutEvents, /mem/Read R].
+            sdkQueuedCount self.event self.cursor
+
+        ;;; Iterate every unread event and advance the internal cursor; returns the count read.
+        read = fun self: ptr $R Self, body: fun value: E -> () with [...$Rest] -> U32
+            with [GroutEvents, /mem/ReadWrite R, ...Rest].
+                sdkReadEvents self.event @self.cursor body
+
+        ;;; Clear the underlying channel queue.
+        clear = fun self: ptr $R Self -> () with [GroutEvents, /mem/Read R].
+            sdkClearQueue self.event
 
 ;;; Direct pointer dispatch helper used by zero-copy native `where` runners.
 public dispatchEventRaw = fun
@@ -226,11 +427,11 @@ public dispatchEventRaw = fun
     entry = g_handlers[idx]
     unless entry.active. return 0
     thunk = entry.thunk orelse return 0
-    res = thunk (EntityId entity_raw) comp_raw ev_raw entry.user_data
+    res = thunk (EntityId entity_raw) comp_raw ev_raw entry.user_data entry.state_raw
     eventResultToU32 res
 
 ;;; Standard single-line export trampoline (`public grout_dispatch_event = /grout/ecs/dispatchEvent`)
-;;; invoked by Wasm hosts when firing a guest-registered ECS component event handler.
+;;; invoked by Wasm hosts when firing a guest-registered component or global ECS event handler.
 public dispatchEvent = fun
     slot: U32
     entity_raw: U64
@@ -257,7 +458,7 @@ private nativeEventTrampoline = fun RM: Region, RSlab: Region -> (World RM RSlab
         res_u32 = do
             dispatchEventRaw slot (entity.raw ()) comp_sh ev_sh
         where
-            GroutEcs.activeWorld () => WorldId.sim_first
+            GroutEcs.activeWorld () => ctx.world_id
             GroutEcs.registerComponent _n _lh _sz _al => /ctrl/fail 'InvalidState "cannot registerComponent inside event handler"
             GroutEcs.registerResource _n _lh _sz _al => /ctrl/fail 'InvalidState "cannot registerResource inside event handler"
             GroutEcs.registerEvent _n _lh _sz _al => /ctrl/fail 'InvalidState "cannot registerEvent inside event handler"
@@ -281,10 +482,10 @@ private nativeEventTrampoline = fun RM: Region, RSlab: Region -> (World RM RSlab
             GroutEcs.hasComp e cid => ctx.hasCompId e cid
             GroutEcs.getCompOffset e cid => ctx.getCompOffset e cid
             GroutEcs.insertResourceRaw _rid _data => /ctrl/fail 'InvalidState "cannot insertResource inside event handler"
-            GroutEcs.readResourceRaw _rid _out => 0
+            GroutEcs.readResourceRaw rid out_buf => ctx.readResourceRaw rid out_buf
             GroutEcs.removeResourceRaw _rid => false
-            GroutEcs.hasResource _rid => false
-            GroutEcs.getResourceOffset _rid => 0
+            GroutEcs.hasResource rid => ctx.hasResource rid
+            GroutEcs.getResourceOffset rid => ctx.getResourceOffset rid
             GroutEcs.link src rel dst => ctx.link src rel dst
             GroutEcs.unlink src rel dst => ctx.unlink src rel dst
             GroutEcs.unlinkAll src rel => ctx.unlinkAll src rel
@@ -292,16 +493,23 @@ private nativeEventTrampoline = fun RM: Region, RSlab: Region -> (World RM RSlab
             GroutEcs.hasEdge src rel dst => ctx.hasEdge src rel dst
             GroutEcs.flush () => ()
             GroutEcs.isAlive e => ctx.isAlive e
-            GroutEcs.entityCount () => 0
+            GroutEcs.entityCount () => ctx.entityCount ()
             GroutEcs.queryBegin _spec => 0
             GroutEcs.queryNext _qh => null
             GroutEcs.queryEnd _qh => ()
             GroutEvents.onEvent _c _e _p _s _cs _es => /ctrl/fail 'InvalidState "cannot register handler inside event callback"
+            GroutEvents.onGlobalEvent _e _p _s _es => /ctrl/fail 'InvalidState "cannot register handler inside event callback"
             GroutEvents.fireRaw ev_id target payload prop_bytes => do
                 wp = local WirePropagation{}
                 /unsafe/eraseAction. /mem/copyFromBytes @wp prop_bytes
                 prop = unpackPropagation wp
                 eventResultToU32 (ctx.fireRaw ev_id target payload prop)
+            GroutEvents.fireGlobalRaw ev_id payload =>
+                eventResultToU32 (ctx.fireGlobalRaw ev_id payload)
+            GroutEvents.sendRaw ev_id payload => ctx.sendRaw ev_id payload
+            GroutEvents.readCount ev_id since_seq => ctx.readEventCount ev_id since_seq
+            GroutEvents.readAt ev_id since_seq idx out_buf => ctx.readEventAt ev_id since_seq idx out_buf
+            GroutEvents.clearQueue _ev_id => ()
         eventResultFromU32 res_u32
 
 ;;; Discharge `GroutEvents` natively against `world` with handler ownership tagged by `owner_id`.
@@ -323,8 +531,16 @@ public runEventsWithWorld = fun
     do body () where
         GroutEvents.onEvent comp_id ev_id prio slot _comp_sz _ev_sz => do
             world.onEventRawOwned comp_id ev_id prio tramp (U64 slot) owner_id
+        GroutEvents.onGlobalEvent ev_id prio slot _ev_sz => do
+            world.onGlobalEventRawOwned ev_id prio tramp (U64 slot) owner_id
         GroutEvents.fireRaw ev_id target payload prop_bytes => do
             wp = local WirePropagation{}
             /unsafe/eraseAction. /mem/copyFromBytes @wp prop_bytes
             prop = unpackPropagation wp
             eventResultToU32 (world.fireRaw ev_id target payload prop)
+        GroutEvents.fireGlobalRaw ev_id payload =>
+            eventResultToU32 (world.fireGlobalRaw ev_id payload)
+        GroutEvents.sendRaw ev_id payload => world.sendRaw ev_id payload
+        GroutEvents.readCount ev_id since_seq => world.readEventCount ev_id since_seq
+        GroutEvents.readAt ev_id since_seq idx out_buf => world.readEventAt ev_id since_seq idx out_buf
+        GroutEvents.clearQueue ev_id => world.clearEventQueue ev_id

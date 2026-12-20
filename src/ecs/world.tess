@@ -34,9 +34,12 @@ CommandQueue = ~/ecs/commands/CommandQueue
 RelationStore = ~/ecs/relation/RelationStore
 EventContext = ~/ecs/events/EventContext
 EventBus = ~/ecs/events/EventBus
+EventCursor = ~/ecs/events/EventCursor
+EventQueueStore = ~/ecs/events/EventQueueStore
 ErasedHandlerFnFor = ~/ecs/events/ErasedHandlerFnFor
 TypedHandlerFnFor = ~/ecs/events/TypedHandlerFnFor
 TagHandlerFnFor = ~/ecs/events/TagHandlerFnFor
+GlobalHandlerFnFor = ~/ecs/events/GlobalHandlerFnFor
 QueryFilter = ~/ecs/query/QueryFilter
 ResourceStore = ~/ecs/resources/ResourceStore
 SnapshotHeader = ~/ecs/serialize/SnapshotHeader
@@ -728,6 +731,36 @@ public World = fun RM: Region, RSlab: Region -> Type.
         -> () with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             (self.statePtr ()).bus.onEventRawOwned comp_id event_id priority func user_data owner_id
 
+        ;;; Register a typed synchronous global (world-level) event handler.
+        onGlobalEvent = fun
+            self: ptr $R Self
+            ev: Event $EvT
+            priority: Priority
+            handler: GlobalHandlerFnFor RM RSlab Ctx EvT
+        -> () with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            (self.statePtr ()).bus.onGlobalEvent ev priority handler
+
+        ;;; Register an erased global event handler (`owner_id = 0`).
+        onGlobalEventRaw = fun
+            self: ptr $R Self
+            event_id: EventId
+            priority: Priority
+            func: HandlerFn
+            user_data: U64
+        -> () with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            (self.statePtr ()).bus.onGlobalEventRaw event_id priority func user_data
+
+        ;;; Register an erased global event handler tagged with `owner_id`.
+        onGlobalEventRawOwned = fun
+            self: ptr $R Self
+            event_id: EventId
+            priority: Priority
+            func: HandlerFn
+            user_data: U64
+            owner_id: U32
+        -> () with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            (self.statePtr ()).bus.onGlobalEventRawOwned event_id priority func user_data owner_id
+
         ;;; Deactivate all event handlers belonging to `owner_id`.
         removeHandlersByOwner = fun self: ptr $R Self, owner_id: U32 -> U32
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
@@ -757,11 +790,13 @@ public World = fun RM: Region, RSlab: Region -> Type.
             when payload_bytes.len > 0.
                 /mem/move staged payload_bytes
             res = (@st.bus).fireBus
+                st.world_id
                 st.slab
                 @st.registry
                 @st.entities
                 @st.archetypes
                 @st.relations
+                @st.resources
                 @st.commands
                 ev_id
                 target
@@ -794,11 +829,13 @@ public World = fun RM: Region, RSlab: Region -> Type.
             defer /mem/destroy staged
             staged.* <- payload.*
             res = (@st.bus).fireBus
+                st.world_id
                 st.slab
                 @st.registry
                 @st.entities
                 @st.archetypes
                 @st.relations
+                @st.resources
                 @st.commands
                 ev.id
                 target
@@ -807,6 +844,140 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 0
             payload.* <- staged.*
             res
+
+        ;;; Fire a raw world-level (global) event synchronously, mutating `payload_bytes` in place.
+        fireGlobalRaw = fun
+            self: ptr $R Self
+            ev_id: EventId
+            payload_bytes: ptr $RP slice U8
+        -> EventResult with [
+            /mem/Read R
+            /mem/ReadWrite RP
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /mem/Alloc RM
+            /host/Interop
+            /ctrl/Err
+        ].
+            st = self.statePtr ()
+            nbytes : USize = if payload_bytes.len == 0. 1 else payload_bytes.len
+            staged = /mem/alloc RM U8 nbytes
+            defer /mem/free staged
+            when payload_bytes.len > 0.
+                /mem/move staged payload_bytes
+            res = (@st.bus).fireGlobalBus
+                st.world_id
+                st.slab
+                @st.registry
+                @st.entities
+                @st.archetypes
+                @st.relations
+                @st.resources
+                @st.commands
+                ev_id
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged.ptr))
+                0
+            when payload_bytes.len > 0.
+                /mem/move payload_bytes staged
+            res
+
+        ;;; Fire a typed world-level (global) event synchronously, mutating `payload` in place.
+        fireGlobal = fun
+            self: ptr $R Self
+            ev: Event $E
+            payload: ptr $RP E
+        -> EventResult with [
+            /mem/Read R
+            /mem/ReadWrite RP
+            /mem/ReadWrite 'Shared
+            /mem/ReadWrite RM
+            /mem/ReadWrite RSlab
+            /mem/Alloc RM
+            /host/Interop
+            /ctrl/Err
+        ].
+            st = self.statePtr ()
+            staged = /mem/create RM E
+            defer /mem/destroy staged
+            staged.* <- payload.*
+            res = (@st.bus).fireGlobalBus
+                st.world_id
+                st.slab
+                @st.registry
+                @st.entities
+                @st.archetypes
+                @st.relations
+                @st.resources
+                @st.commands
+                ev.id
+                (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged))
+                0
+            payload.* <- staged.*
+            res
+
+        ;;; Enqueue raw event bytes onto the double-buffered channel for `ev_id`.
+        sendRaw = fun self: ptr $R Self, ev_id: EventId, payload: ptr $Rp slice U8 -> ()
+            with [/mem/Read R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                (@(self.statePtr ()).bus.queues).sendRaw ev_id payload
+
+        ;;; Enqueue a typed event value onto the double-buffered channel for `ev`.
+        send = fun self: ptr $R Self, ev: Event $E, value: E -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                if /refl/sizeOf E == 0.
+                    self.sendRaw ev.id (/mem/emptySlice RM U8)
+                else
+                    loc = local value
+                    self.sendRaw ev.id (/unsafe/eraseAction (/mem/asBytes @loc))
+
+        ;;; Return the number of unread queued events for `ev_id` with `seq >= since_seq`.
+        readEventCount = fun self: ptr $R Self, ev_id: EventId, since_seq: U64 -> U32
+            with [/mem/Read R, /mem/Read RM, /ctrl/Err].
+                (@(self.statePtr ()).bus.queues).countSince ev_id since_seq
+
+        ;;; Copy the `idx`-th unread queued event (`seq >= since_seq`) into `out_buf`, returning `seq + 1` or `0`.
+        readEventAt = fun
+            self: ptr $R Self
+            ev_id: EventId
+            since_seq: U64
+            idx: U32
+            out_buf: ptr $Ro slice U8
+        -> U64 with [/mem/Read R, /mem/Read RM, /mem/Write Ro, /ctrl/Err].
+            (@(self.statePtr ()).bus.queues).readAtSince ev_id since_seq idx out_buf
+
+        ;;; Iterate all unread queued events for `ev` starting at `cursor`, advancing `cursor` automatically.
+        readEvents = fun
+            self: ptr $R Self
+            ev: Event $E
+            cursor: ptr $Rc EventCursor
+            body: fun value: E -> () with [...$Rest]
+        -> U32 with [/mem/Read R, /mem/ReadWrite Rc, /mem/Read RM, /ctrl/Err, ...Rest].
+            since = cursor.raw ()
+            cnt = self.readEventCount ev.id since
+            next_seq = local since
+            i = local U32 0
+            while i < cnt.
+                val_loc = local E undefined
+                ns = if /refl/sizeOf E == 0.
+                    dummy = local U8 0
+                    self.readEventAt ev.id since i (/unsafe/eraseAction (/mem/asBytes @dummy)[0 ..< 0])
+                else
+                    self.readEventAt ev.id since i (/unsafe/eraseAction (/mem/asBytes @val_loc))
+                when ns > next_seq. next_seq <- ns
+                body val_loc
+                i <- i + 1
+            cursor.* <- EventCursor next_seq
+            cnt
+
+        ;;; Clear both buffers of the queued event channel for `ev_id`.
+        clearEventQueue = fun self: ptr $R Self, ev_id: EventId -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                (@(self.statePtr ()).bus.queues).clear ev_id
+
+        ;;; Advance the double-buffer frame boundary for all queued event channels.
+        swapEventQueues = fun self: ptr $R Self -> ()
+            with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
+                (@(self.statePtr ()).bus.queues).swapAll ()
 
         ;;; Iterate all non-empty archetypes matching `filter`, yielding dense `entities` slices.
         queryFiltered = fun

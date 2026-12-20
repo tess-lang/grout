@@ -298,3 +298,136 @@ test asset_reloader_debounce_reload_and_rollback = fun () -> () with [
                 defer ev_bad.deinit ()
                 /testing/expect. ev_bad.outcome == .reload_failed
                 /testing/expectEqual (U32 25) ((srv.getTyped ItemCfg "res://cfg.asset.tess").read ()).power
+
+private GlobalEv = struct {
+    .value: I32 = 0
+    .trace: I32 = 0
+}
+
+private QueuedNote = struct {
+    .code: U32 = 0
+    .amount: I32 = 0
+}
+
+private HandlerCtxState = struct {
+    .bonus: I32 = 0
+    .note_ev: ecs/Event QueuedNote = (ecs/Event QueuedNote).fromId (ecs/EventId 0)
+    .cfg_res: ecs/Resource ItemCfg = (ecs/Resource ItemCfg).fromId (ecs/ResourceId 0)
+}
+
+private g_handler_state = shared HandlerCtxState{}
+
+private statefulArmorHandler : ecs/SdkStatefulHandlerFn Armor DamageEv HandlerCtxState = fun _e, armor, ev, st.
+    ;; Verify nativeEventTrampoline supports reading resources and sending queued events inside callbacks.
+    cfg_bonus : I32 = match ecs/sdkReadResource st.cfg_res.
+        val cfg => /instr/castWrap I32 cfg.power
+        null => 0
+    ev.amount <- ev.amount - (armor.defense + st.bonus + cfg_bonus)
+    ecs/sdkSend st.note_ev QueuedNote{ .code = 7, .amount = ev.amount }
+    .continue
+
+private globalEarlyHandler : ecs/SdkGlobalHandlerFn GlobalEv = fun ev.
+    ev.trace <- ev.trace * 10 + 1
+    ev.value <- ev.value + 10
+    .continue
+
+private globalStatefulHandler : ecs/SdkStatefulGlobalHandlerFn GlobalEv HandlerCtxState = fun ev, st.
+    ev.trace <- ev.trace * 10 + 2
+    ev.value <- ev.value + st.bonus
+    if ev.value >= 100. .veto else .continue
+
+test sdk_global_stateful_and_queued_events = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withHeap. fun ().
+        w = local (ecs/World 'Shared 'Shared).initWithCapacity ecs/WorldId.sim_first 8192
+        defer (w.deinit () catch ())
+
+        ecs/resetSdkHandlers ()
+        ecs/runWithWorldAndSlab @w. fun ().
+            ecs/runEventsWithWorld @w 42. fun ().
+                c_arm = ecs/sdkRegisterComponent Armor "grout_test.Armor2"
+                r_cfg = ecs/sdkRegisterResource ItemCfg "grout_test.ItemCfgRes"
+                ev_dmg = ecs/sdkRegisterEvent DamageEv "grout_test.Damage2"
+                ev_glob = ecs/sdkRegisterEvent GlobalEv "grout_test.GlobalEv"
+                ev_note = ecs/sdkRegisterEvent QueuedNote "grout_test.QueuedNote"
+
+                ecs/sdkInsertResource r_cfg ItemCfg{ .id = 1, .power = 5 }
+                g_handler_state <- HandlerCtxState{
+                    .bonus = 3
+                    .note_ev = ev_note
+                    .cfg_res = r_cfg
+                }
+
+                ;; Stateful component handler reads resource and enqueues a QueuedNote.
+                ecs/sdkOnEventWith c_arm ev_dmg ecs/priority_normal @g_handler_state statefulArmorHandler
+
+                ;; Global handlers execute in priority order and support stateful context + veto.
+                ecs/sdkOnGlobalWith ev_glob ecs/priority_normal @g_handler_state globalStatefulHandler
+                ecs/sdkOnGlobal ev_glob ecs/priority_early globalEarlyHandler
+
+                e = ecs/sdkSpawn ()
+                ecs/sdkAdd e c_arm Armor{ .defense = 4 }
+                ecs/sdkFlush ()
+
+                dmg = local DamageEv{ .amount = 30, .trace = 0 }
+                res_d = ecs/sdkFireSelf ev_dmg e @dmg
+                /testing/expect. res_d == .continue
+                ;; 30 - (4 + 3 + 5) = 18
+                /testing/expectEqual (I32 18) dmg.amount
+
+                g1 = local GlobalEv{ .value = 5, .trace = 0 }
+                rg1 = ecs/sdkFireGlobal ev_glob @g1
+                /testing/expect. rg1 == .continue
+                /testing/expectEqual (I32 18) g1.value
+                /testing/expectEqual (I32 12) g1.trace
+
+                g2 = local GlobalEv{ .value = 95, .trace = 0 }
+                rg2 = ecs/sdkFireGlobal ev_glob @g2
+                /testing/expect. rg2 == .veto
+                /testing/expectEqual (I32 108) g2.value
+
+                ;; Two independent readers consume the same queued channel without stealing events.
+                r1 = local (ecs/SdkEventReader QueuedNote).init ev_note
+                r2 = local (ecs/SdkEventReader QueuedNote).init ev_note
+                ecs/sdkSend ev_note QueuedNote{ .code = 9, .amount = 42 }
+
+                /testing/expectEqual (U32 2) (r1.count ())
+                sum1 = local I32 0
+                c1 = r1.read. fun n.
+                    sum1 <- sum1 + n.amount
+                /testing/expectEqual (U32 2) c1
+                /testing/expectEqual (I32 60) sum1
+                /testing/expectEqual (U32 0) (r1.count ())
+
+                ;; Advance frame boundary once: prev buffer still holds the 2 events for reader 2.
+                w.swapEventQueues ()
+                ecs/sdkSend ev_note QueuedNote{ .code = 10, .amount = 100 }
+                sum2 = local I32 0
+                c2 = r2.read. fun n.
+                    sum2 <- sum2 + n.amount
+                /testing/expectEqual (U32 3) c2
+                /testing/expectEqual (I32 160) sum2
+
+                ;; Reader 1 only sees the newly sent frame-2 event (not duplicates).
+                sum1b = local I32 0
+                c1b = r1.read. fun n.
+                    sum1b <- sum1b + n.amount
+                /testing/expectEqual (U32 1) c1b
+                /testing/expectEqual (I32 100) sum1b
+
+                ;; Two swaps drop old events cleanly.
+                w.swapEventQueues ()
+                w.swapEventQueues ()
+                r3 = local (ecs/SdkEventReader QueuedNote).init ev_note
+                /testing/expectEqual (U32 0) (r3.count ())
+
+                ;; Owner removal deactivates both component and global handlers.
+                removed = w.removeHandlersByOwner 42
+                /testing/expectEqual (U32 3) removed
+                g3 = local GlobalEv{ .value = 5, .trace = 0 }
+                _ = ecs/sdkFireGlobal ev_glob @g3
+                /testing/expectEqual (I32 5) g3.value
+                /testing/expectEqual (I32 0) g3.trace
