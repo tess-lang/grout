@@ -6,6 +6,7 @@
     .build = "build.tess"
     .target = "native"
     .deps = {
+        .slate = "../slate"
         .tess = "../tess"
     }
 }

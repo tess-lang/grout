@@ -1,0 +1,375 @@
+;;; Dual-target portable Slate UI WebGPU demo mod (`ui_demo_mod.tess`).
+;;;
+;;; Compiles identically to a standalone `.wasm` guest (run on WebGPU via `tess-runtime.mjs` +
+;;; `naga.wasm`) and to a native trusted plugin verified against `GfxRecorder`. Exercises:
+;;; - `/grout/ui` portable `.spirv32` SDF UI quad shader (`ui_shader`)
+;;; - Dark/Light `StyleSheet` toggling, LTR/RTL layout toggling, flex & flex-wrap, rich inline flow
+;;; - Starter widgets: buttons, checkbox, slider, `scrollView` (hardware scissor clipping), BiDi `textInput`,
+;;;   and floating `dropdown` overlays.
+
+ecs = ~/ecs
+gfx = ~/gfx
+win = ~/window
+gui = ~/ui
+sc = /slate/core
+st = /slate/text
+sw = /slate/widgets
+
+;; 4 MiB internal freestanding heap shared identically on `native` and `wasm32`.
+private g_heap_mem = shared (array 4194304 U8) undefined
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+
+private g_ui_ctx = shared (sc/UiContext 'Shared) undefined
+private g_renderer = shared (gui/GroutUiRenderer 'Shared) undefined
+private g_bridge = shared gui/GroutUiInputBridge undefined
+private g_input = shared sc/FrameInput undefined
+private g_initialized = shared false
+private g_ui_font = shared st/FontId.default
+private g_font_staging = shared (opt ptr 'Shared slice U8) null
+
+;; Interactive demo state.
+private g_dark_theme = shared true
+private g_rtl = shared false
+private g_clicks = shared U32 0
+private g_checked = shared true
+private g_slider_val = shared F32 0.65
+private g_dd_sel = shared USize 0
+private g_dd_opts : array 3 (ptr 'Constant slice U8) = ["Alpha", "Beta", "Gamma"]
+private g_text = shared (/mem/ArrayList 'Shared U8) undefined
+private g_last_stats = shared gui/UiRenderStats undefined
+
+private withModHeap = fun
+    body: fun () -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[0 ..< 4194304]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize ui_demo_mod heap"
+        g_heap_ready <- true
+    g_heap_alloc.run body
+
+;;; Allocate a temporary staging buffer in guest memory so the WebGPU host can copy `.ttf` bytes in.
+public ui_alloc_font_buf = fun len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    when not g_initialized or len == 0. return 0
+    do
+        withModHeap. fun ().
+            when g_font_staging is val prev.
+                /mem/free prev
+                g_font_staging <- null
+            buf = /mem/allocZeroed 'Shared U8 (USize len)
+            g_font_staging <- buf
+            /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize buf.ptr))
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Parse the `.ttf`/`.otf` bytes previously copied into `ui_alloc_font_buf` and activate the font.
+public ui_load_ttf_font = fun len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    when not g_initialized or len == 0. return 0
+    do
+        withModHeap. fun ().
+            buf = g_font_staging orelse return 0
+            defer do
+                /mem/free buf
+                g_font_staging <- null
+            n = /math/min (USize len) buf.len
+            fid = g_renderer.loadTtfBytes buf[0 ..< n]
+            g_ui_font <- fid
+            fid.raw ()
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Return the quad count emitted during the most recent rendered frame.
+public ui_quad_count = fun () -> U32 with [/mem/Read 'Shared].
+    g_last_stats.quad_count
+
+;;; Return the scissor/texture draw batch count from the most recent rendered frame.
+public ui_batch_count = fun () -> U32 with [/mem/Read 'Shared].
+    g_last_stats.batch_count
+
+;;; Return the glyph atlas upload count from the most recent rendered frame.
+public ui_atlas_uploads = fun () -> U32 with [/mem/Read 'Shared].
+    g_last_stats.atlas_uploads
+
+;;; Return the total primary button clicks recorded in the interactive UI.
+public ui_click_count = fun () -> U32 with [/mem/Read 'Shared].
+    g_clicks
+
+;;; Return the current UTF-8 byte length of the editable `textInput` buffer.
+public ui_text_len = fun () -> U32 with [/mem/Read 'Shared].
+    /instr/castWrap U32 (g_text.len ())
+
+private buildShowcaseUi = fun () -> () with [
+    sc/Ui
+    /mem/ReadWrite 'Shared
+    /mem/Alloc 'Shared
+    /ctrl/Err
+].
+    sheet = if g_dark_theme. sc/StyleSheetId.default else sc/StyleSheetId.light
+    dir : sc/Direction = if g_rtl. .rtl else .ltr
+    sc/withStyleSheet sheet. fun ().
+        sc/withDirection dir. fun ().
+            sc/withTextStyle sc/TextStylePatch{ .font_id = g_ui_font }. fun ().
+                sc/col sc/BoxDesc{
+                    .class = sc/class_panel
+                    .sizing = sc/grow2 ()
+                    .style = sc/StylePatch{
+                        .padding = sc/pad 16.0
+                        .gap = 12.0
+                    }
+                }. fun ().
+                    ;; Header toolbar with theme, direction, and counter controls.
+                    sc/row sc/BoxDesc{
+                        .class = sc/class_card
+                        .sizing = sc/growW ()
+                        .align_items = .center
+                        .justify = .space_between
+                        .style = sc/StylePatch{ .padding = sc/padXY 14.0 10.0, .gap = 10.0 }
+                    }. fun ().
+                        _ = sw/label "Slate WebGPU UI Demo" sw/LabelDesc{ .class = sc/class_heading }
+                        sc/row sc/BoxDesc{ .style = sc/StylePatch{ .gap = 8.0 } }. fun ().
+                            btn_theme = sw/button (if g_dark_theme. "Theme: Dark" else "Theme: Light") sw/ButtonDesc{ .id = "btn_theme" }
+                            when btn_theme.clicked.
+                                g_dark_theme <- not g_dark_theme
+                            btn_dir = sw/button (if g_rtl. "Dir: RTL" else "Dir: LTR") sw/ButtonDesc{ .id = "btn_dir" }
+                            when btn_dir.clicked.
+                                g_rtl <- not g_rtl
+                            btn_inc = sw/button "Increment" sw/ButtonDesc{ .id = "btn_inc", .class = sc/class_button_primary }
+                            when btn_inc.clicked.
+                                g_clicks <- g_clicks + 1
+
+                    ;; Main two-column split: controls card + scrollable list card.
+                    sc/row sc/BoxDesc{
+                        .sizing = sc/grow2 ()
+                        .style = sc/StylePatch{ .gap = 12.0 }
+                    }. fun ().
+                        ;; Left controls panel.
+                        sc/col sc/BoxDesc{
+                            .class = sc/class_card
+                            .sizing = sc/sizing (sc/growWeight 1.2) (sc/grow ())
+                            .style = sc/StylePatch{ .padding = sc/pad 14.0, .gap = 10.0 }
+                        }. fun ().
+                            sc/flow sc/BoxDesc{ .sizing = sc/growW () }. fun ().
+                                _ = sc/span "Portable " sc/SpanDesc{}
+                                sc/inlineBox sc/BoxDesc{
+                                    .class = sc/class_badge_ok
+                                    .style = sc/StylePatch{ .padding = sc/padXY 6.0 2.0 }
+                                }. fun ().
+                                    _ = sc/text "SDF" sc/SpanDesc{}
+                                _ = sc/span " UI running over GroutGfx + WebGPU." sc/SpanDesc{}
+
+                            chk = local g_checked
+                            _ = sw/checkbox "Enable live SDF shadows" @chk sw/CheckDesc{ .id = "chk_shadows" }
+                            g_checked <- chk
+
+                            slv = local g_slider_val
+                            _ = sw/slider @slv sw/SliderDesc{
+                                .id = "sl_intensity"
+                                .min_val = 0.0
+                                .max_val = 1.0
+                                .sizing = sc/sizing (sc/grow ()) (sc/fixed 24.0)
+                            }
+                            g_slider_val <- slv
+                            sw/progressBar g_slider_val sw/ProgressBarDesc{
+                                .sizing = sc/sizing (sc/grow ()) (sc/fixed 10.0)
+                            }
+
+                            _ = sw/textInput @g_text sw/TextInputDesc{
+                                .id = "ti_demo"
+                                .placeholder = "Type text..."
+                                .sizing = sc/growW ()
+                            }
+
+                            dd_sel = local g_dd_sel
+                            _ = sw/dropdown g_dd_opts[0 ..< 3] @dd_sel sw/DropdownDesc{ .id = "dd_mode" }
+                            g_dd_sel <- dd_sel
+
+                        ;; Right scrollable list panel exercising hardware scissor clipping.
+                        sc/col sc/BoxDesc{
+                            .class = sc/class_card
+                            .sizing = sc/grow2 ()
+                            .style = sc/StylePatch{ .padding = sc/pad 12.0, .gap = 8.0 }
+                        }. fun ().
+                            _ = sw/label "Scrollable Scissor List" sw/LabelDesc{}
+                            _ = sw/scrollView sw/ScrollViewDesc{
+                                .id = "sv_items"
+                                .sizing = sc/sizing (sc/grow ()) (sc/fixed 160.0)
+                                .style = sc/StylePatch{ .gap = 6.0 }
+                            }. fun ().
+                                i = local U32 0
+                                while i < 12.
+                                    sc/idScope (U64 i). fun ().
+                                        sc/row sc/BoxDesc{
+                                            .class = sc/class_panel
+                                            .sizing = sc/growW ()
+                                            .style = sc/StylePatch{ .padding = sc/padXY 10.0 6.0 }
+                                        }. fun ().
+                                            _ = sw/label "Scrollable Row Item" sw/LabelDesc{}
+                                    i <- i + 1
+
+;;; Initialize the Slate UI context, portable `.spirv32` SDF renderer, and demo state.
+public on_load = fun () -> () with [
+    ecs/GroutEcs
+    gfx/GroutGfx
+    win/GroutWindow
+    win/GroutInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    win/GroutWindow.setTitle "Tess Slate — WebGPU SDF UI Demo"
+    g_dark_theme <- true
+    g_rtl <- false
+    g_clicks <- 0
+    g_checked <- true
+    g_slider_val <- 0.65
+    g_dd_sel <- 0
+    g_bridge <- gui/GroutUiInputBridge.init ()
+    g_input <- sc/FrameInput{}
+    g_last_stats <- gui/UiRenderStats{}
+    g_ui_font <- st/FontId.default
+    g_font_staging <- null
+
+    withModHeap. fun ().
+        g_text <- (/mem/ArrayList 'Shared U8).empty
+        g_text.appendSlice "Hello Slate"
+        g_ui_ctx <- (sc/UiContext 'Shared).init ()
+        g_renderer <- (gui/GroutUiRenderer 'Shared).init 2048
+        g_initialized <- true
+
+;;; Poll input, run one immediate-mode Slate layout frame, and upload prepared GPU quad buffers.
+public on_frame = fun dt: F32 -> U32 with [
+    ecs/GroutEcs
+    gfx/GroutGfx
+    win/GroutWindow
+    win/GroutInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when not g_initialized. return 0
+    g_bridge.pollFrameInput dt @g_input
+    withModHeap. fun ().
+        g_renderer.runTextShaper. fun ().
+            g_ui_ctx.runFrame @g_input. fun ().
+                buildShowcaseUi ()
+        out_p = local g_ui_ctx.frameOutput ()
+        g_bridge.applyFrameOutput @out_p
+        stats = g_renderer.uploadAndPrepare
+            g_input.viewport_w
+            g_input.viewport_h
+            g_input.scale_factor
+            (g_ui_ctx.commands ())
+            (g_ui_ctx.shapedGlyphs ())
+        g_last_stats <- stats
+        stats.quad_count
+
+;;; Execute the WebGPU/Vulkan render pass drawing all prepared SDF UI scissor batches.
+public on_render = fun _time_s: F32 -> () with [
+    ecs/GroutEcs
+    gfx/GroutGfx
+    win/GroutWindow
+    win/GroutInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when not g_initialized. return
+    pass = gfx/RenderPassDesc{
+        .target = gfx/TextureHandle.swapchain
+        .load_op = .clear
+        .store_op = .store
+        .clear_r = if g_dark_theme. 0.055 else 0.94
+        .clear_g = if g_dark_theme. 0.065 else 0.95
+        .clear_b = if g_dark_theme. 0.095 else 0.97
+        .clear_a = 1.0
+    }
+    withModHeap. fun ().
+        gfx/withRenderPass pass. fun ().
+            g_renderer.drawPrepared ()
+
+;;; Release GPU and Slate UI resources on clean unload.
+public on_unload = fun () -> () with [
+    ecs/GroutEcs
+    gfx/GroutGfx
+    win/GroutWindow
+    win/GroutInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when g_initialized.
+        withModHeap. fun ().
+            when g_font_staging is val buf.
+                /mem/free buf
+                g_font_staging <- null
+            g_renderer.deinit ()
+            g_ui_ctx.deinit ()
+            g_text.deinit ()
+        g_initialized <- false
+
+;;; Trusted native plugin callback table sharing the exact same lifecycle functions.
+protected trustedCallbacks = fun () -> gfx/TrustedPluginCallbacks.
+    gfx/TrustedPluginCallbacks{
+        .id = "grout.demo.slate_ui"
+        .on_load = @on_load
+        .on_frame = @on_frame
+        .on_render = @on_render
+        .on_unload = @on_unload
+    }
+
+test ui_demo_mod_trusted_native_plugin_parity = fun () -> () with [
+    /mem/ReadWrite 'C
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    /c/c_allocator.run. fun () -> () with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /mem/ReadWrite 'Shared
+        /host/Interop
+        /ctrl/Err
+    ].
+        world = local (ecs/World 'C 'C).initWithId (ecs/WorldId 1)
+        defer (world.deinit () catch ())
+        rec = local (gfx/GfxRecorder 'C).init 960 540
+        defer rec.deinit ()
+        wstate = local win/WindowState.fromConfig win/WindowConfig{
+            .title = "initial"
+            .width = 960
+            .height = 540
+            .platform = .null_headless
+        }
+
+        ctx = gfx/makeHostContext @world @rec @wstate
+        cbs = trustedCallbacks ()
+
+        gfx/invokeTrustedLoad ctx cbs
+        /testing/expect. wstate.title.eqlSlice "Tess Slate — WebGPU SDF UI Demo"
+        /testing/expectEqual (U32 1) (rec.aliveShaderCount ())
+
+        ;; Warmup frame 1 rasterizes glyphs and uploads dirty atlas sub-rect once.
+        q1 = gfx/invokeTrustedFrame ctx cbs 0.016
+        /testing/expect. q1 > 10
+        /testing/expectEqual (U32 1) (ui_atlas_uploads ())
+        /testing/expect. ui_batch_count () >= 2
+
+        gfx/invokeTrustedRender ctx cbs 0.016
+        /testing/expect. rec.draw_count >= 2
+        /testing/expect. rec.scissor_count >= 2
+
+        ;; Frame 2 stabilizes previous-frame scrollView scrollbar bounds with zero GPU atlas uploads.
+        rec.clearCommands ()
+        q2 = gfx/invokeTrustedFrame ctx cbs 0.016
+        /testing/expect. q2 >= q1
+        /testing/expectEqual (U32 0) (ui_atlas_uploads ())
+        gfx/invokeTrustedRender ctx cbs 0.016
+        /testing/expectEqual (U32 0) rec.texture_region_writes
+
+        ;; Frame 3 steady state emits the exact same quad count with zero atlas uploads.
+        rec.clearCommands ()
+        q3 = gfx/invokeTrustedFrame ctx cbs 0.016
+        /testing/expectEqual q2 q3
+        /testing/expectEqual (U32 0) (ui_atlas_uploads ())
+        gfx/invokeTrustedRender ctx cbs 0.016
+        /testing/expectEqual (U32 0) rec.texture_region_writes
+
+        gfx/invokeTrustedUnload ctx cbs
+        /testing/expectEqual (U32 0) (rec.aliveShaderCount ())

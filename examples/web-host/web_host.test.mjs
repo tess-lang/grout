@@ -31,6 +31,7 @@ const repoRoot = path.resolve(groutDir, "..");
 const stdDir = path.join(repoRoot, "base");
 const webOutDir = path.join(groutDir, "tess-out/web-host");
 const demoWasmPath = path.join(webOutDir, "demo_mod.wasm");
+const uiDemoWasmPath = path.join(webOutDir, "ui_demo_mod.wasm");
 const nagaWasmPath = path.join(webOutDir, "naga.wasm");
 
 function resolveTessBin() {
@@ -244,4 +245,95 @@ public shader_words = fun () -> U32.
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("ui_demo_mod.wasm translates portable .spirv32 SDF UI shader to WGSL and runs interactively on TessWebHost", async () => {
+  assert.ok(fs.existsSync(uiDemoWasmPath), `Expected ${uiDemoWasmPath} to exist (run tess build web-host first)`);
+  const wasmBytes = fs.readFileSync(uiDemoWasmPath);
+  const nagaBytes = fs.readFileSync(nagaWasmPath);
+
+  const shaders = readShadersSection(wasmBytes);
+  assert.ok(shaders.length >= 1, "Expected ui_demo_mod.wasm to embed ui_shader");
+  const uiShader = shaders.find((s) => s.name === "ui_shader");
+  assert.ok(uiShader, "Expected embedded shader named 'ui_shader'");
+  assert.equal(uiShader.target, "spirv32");
+
+  const naga = await NagaBridge.load(nagaBytes);
+  const wgslRes = naga.spvToWgsl(uiShader.spirvBytes);
+  assert.equal(wgslRes.ok, true, `naga spvToWgsl failed for ui_shader: ${wgslRes.error}`);
+  assert.match(wgslRes.wgsl, /@vertex/);
+  assert.match(wgslRes.wgsl, /@fragment/);
+  assert.match(wgslRes.wgsl, /var<uniform>/);
+  assert.match(wgslRes.wgsl, /var<storage(?:,\s*read)?>/);
+  assert.match(wgslRes.wgsl, /texture_2d<f32>/);
+  assert.match(wgslRes.wgsl, /sampler/);
+  assert.match(wgslRes.wgsl, /textureSample/);
+
+  const host = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    width: 960,
+    height: 540,
+  });
+  await host.loadMod(wasmBytes, { ownerId: 202, depRank: 0 });
+  assert.equal(host.window.title, "Tess Slate — WebGPU SDF UI Demo");
+
+  // Frame 1: warmup rasterizes glyphs, uploads dirty R8 region once, emits >= 2 scissor batches.
+  const q1 = host.stepFrame(0.016, 0.016);
+  assert.ok(q1 > 10, `Expected >10 UI quads, got ${q1}`);
+  assert.equal(host.guest.exports.ui_atlas_uploads() >>> 0, 1);
+  assert.ok((host.guest.exports.ui_batch_count() >>> 0) >= 2, "Expected >=2 scissor batches from scrollView");
+  assert.ok(host.gfx.scissorCount >= 2, "Expected >=2 WebGPU setScissorRect calls");
+  assert.equal(host.gfx.textureRegionWrites, 1);
+
+  // Frame 2: stabilizes scrollView scrollbar with zero GPU texture uploads.
+  host.gfx.clearRecordedCommands();
+  const q2 = host.stepFrame(0.016, 0.032);
+  assert.ok(q2 >= q1, `Expected frame 2 quads (${q2}) >= frame 1 (${q1})`);
+  assert.equal(host.guest.exports.ui_atlas_uploads() >>> 0, 0);
+  assert.equal(host.gfx.textureRegionWrites, 0);
+
+  // Frame 3: exact steady-state quad count and zero GPU texture uploads.
+  host.gfx.clearRecordedCommands();
+  const q3 = host.stepFrame(0.016, 0.048);
+  assert.equal(q3, q2);
+  assert.equal(host.guest.exports.ui_atlas_uploads() >>> 0, 0);
+  assert.equal(host.gfx.textureRegionWrites, 0);
+
+  // Verify Tab cycling emits a visible focus ring on every focusable widget (including checkbox).
+  const countFocusRings = () => {
+    const buf = host.gfx.lastBufferWrite;
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let rings = 0;
+    for (let o = 0; o + 96 <= buf.byteLength; o += 96) {
+      const bw = dv.getFloat32(o + 80, true);
+      const kind = dv.getFloat32(o + 92, true);
+      const fillA = dv.getFloat32(o + 44, true);
+      if (kind === 0 && bw >= 1.9 && fillA < 0.01) rings += 1;
+    }
+    return rings;
+  };
+  for (let step = 0; step < 7; step += 1) {
+    host.window.setKey(9, true);
+    host.stepFrame(0.016, 0.064 + step * 0.016);
+    host.window.setKey(9, false);
+    assert.ok(countFocusRings() >= 1, `Expected visible focus ring after Tab #${step + 1}`);
+  }
+
+  // Verify optional runtime TTF upload via `ui_alloc_font_buf` + `ui_load_ttf_font` using `exports.memory`.
+  const stagedFontPath = path.join(webOutDir, "ui-font.ttf");
+  if (fs.existsSync(stagedFontPath)) {
+    const ttfBytes = fs.readFileSync(stagedFontPath);
+    const ptr = host.guest.exports.ui_alloc_font_buf(ttfBytes.byteLength) >>> 0;
+    assert.ok(ptr > 0, "Expected non-zero guest staging pointer for TTF font");
+    const mem = host.guest.defaultMemory || host.guest.exports.memory;
+    assert.ok(mem, "Expected accessible guest WebAssembly.Memory");
+    new Uint8Array(mem.buffer, ptr, ttfBytes.byteLength).set(ttfBytes);
+    const fid = host.guest.exports.ui_load_ttf_font(ttfBytes.byteLength) >>> 0;
+    assert.ok(fid > 0, `Expected registered TTF FontId > 0, got ${fid}`);
+    const qTtf = host.stepFrame(0.016, 0.25);
+    assert.ok(qTtf > 10);
+    assert.equal(host.guest.exports.ui_atlas_uploads() >>> 0, 1);
+  }
+
+  host.unload();
 });

@@ -36,6 +36,8 @@ public MouseButton = U8
 
 ;;; Unknown or unmapped keyboard key.
 public key_unknown : KeyCode = 0
+;;; Backspace key.
+public key_backspace : KeyCode = 8
 ;;; Tab key.
 public key_tab : KeyCode = 9
 ;;; Enter / Return key.
@@ -116,6 +118,8 @@ public key_x : KeyCode = 88
 public key_y : KeyCode = 89
 ;;; Letter `Z` key.
 public key_z : KeyCode = 90
+;;; Delete key.
+public key_delete : KeyCode = 127
 ;;; Up arrow key.
 public key_up : KeyCode = 128
 ;;; Down arrow key.
@@ -130,6 +134,36 @@ public key_shift : KeyCode = 132
 public key_ctrl : KeyCode = 133
 ;;; Alt modifier key.
 public key_alt : KeyCode = 134
+;;; Home navigation key.
+public key_home : KeyCode = 135
+;;; End navigation key.
+public key_end : KeyCode = 136
+;;; Page Up navigation key.
+public key_page_up : KeyCode = 137
+;;; Page Down navigation key.
+public key_page_down : KeyCode = 138
+;;; Super / Command / Meta modifier key.
+public key_super : KeyCode = 139
+
+;;; Platform pointer cursor shape hint shared with UI frameworks.
+public CursorShape = enum [/attr/backing U8] {
+    ;;; Standard arrow pointer.
+    .default = 0
+    ;;; Interactive hand/link pointer.
+    .pointer = 1
+    ;;; Text I-beam selection cursor.
+    .text = 2
+    ;;; Horizontal resize cursor.
+    .resize_ew = 3
+    ;;; Vertical resize cursor.
+    .resize_ns = 4
+    ;;; Open-hand grab cursor.
+    .grab = 5
+    ;;; Closed-hand active drag cursor.
+    .grabbing = 6
+    ;;; Disabled or forbidden action cursor.
+    .not_allowed = 7
+}
 
 ;;; Primary (left) mouse button.
 public mouse_left : MouseButton = 0
@@ -232,6 +266,8 @@ public InputState = newtype struct {
     .keys_down: array 256 U8 = [U8 0] ** 256
     ;;; Edge-triggered key transitions (`1` = pressed on the current frame).
     .keys_pressed: array 256 U8 = [U8 0] ** 256
+    ;;; Edge-triggered key-repeat events (`1` = OS repeat fired on the current frame).
+    .keys_repeated: array 256 U8 = [U8 0] ** 256
     ;;; Pointer horizontal position in logical window coordinates.
     .mouse_x: F32 = 0.0
     ;;; Pointer vertical position in logical window coordinates.
@@ -242,18 +278,30 @@ public InputState = newtype struct {
     .scroll_y: F32 = 0.0
     ;;; Bitmask of currently pressed mouse buttons (bit `btn`).
     .mouse_buttons: U8 = 0
+    ;;; Bitmask of mouse buttons freshly pressed on the current frame.
+    .mouse_buttons_pressed: U8 = 0
+    ;;; Bitmask of mouse buttons freshly released on the current frame.
+    .mouse_buttons_released: U8 = 0
+    ;;; Per-frame ring of typed UTF-32 Unicode scalar values.
+    .chars: array 32 U32 = [U32 0] ** 32
+    ;;; Number of populated UTF-32 codepoints in `chars`.
+    .char_count: U8 = 0
 } with
     ;;; Empty initial input state with no pressed keys or buttons.
     empty = Self{}
 
-    ;;; Clear per-frame edge transitions (`keys_pressed` and scroll deltas) before polling new input.
+    ;;; Clear per-frame edge transitions (`keys_pressed`, `keys_repeated`, mouse edges, scroll deltas, and typed chars).
     clearFrameTransitions = fun self: ptr $R Self -> () with [/mem/Write R].
         i = local USize 0
         while i < 256.
             self.keys_pressed[i] <- 0
+            self.keys_repeated[i] <- 0
             i <- i + 1
+        self.mouse_buttons_pressed <- 0
+        self.mouse_buttons_released <- 0
         self.scroll_x <- 0.0
         self.scroll_y <- 0.0
+        self.char_count <- 0
 
     ;;; Update the level state of `key` and record a fresh press edge on `false -> true`.
     setKey = fun self: ptr $R Self, key: KeyCode, down: Bool -> () with [/mem/ReadWrite R].
@@ -263,6 +311,12 @@ public InputState = newtype struct {
             self.keys_down[idx] <- if down. 1 else 0
             when down, not was_down.
                 self.keys_pressed[idx] <- 1
+
+    ;;; Record a discrete OS key-repeat event for `key` on the current frame.
+    setKeyRepeat = fun self: ptr $R Self, key: KeyCode -> () with [/mem/ReadWrite R].
+        idx = /instr/castWrap USize key
+        when idx < 256.
+            self.keys_repeated[idx] <- 1
 
     ;;; Return `true` while `key` is held down.
     isKeyDown = fun self: ptr $R Self, key: KeyCode -> Bool with [/mem/Read R].
@@ -276,6 +330,27 @@ public InputState = newtype struct {
         when idx >= 256. return false
         self.keys_pressed[idx] != 0
 
+    ;;; Return `true` on the frame `key` generated an OS key-repeat event.
+    isKeyRepeated = fun self: ptr $R Self, key: KeyCode -> Bool with [/mem/Read R].
+        idx = /instr/castWrap USize key
+        when idx >= 256. return false
+        self.keys_repeated[idx] != 0
+
+    ;;; Append a typed UTF-32 Unicode scalar value to this frame's character queue.
+    pushChar = fun self: ptr $R Self, cp: U32 -> () with [/mem/ReadWrite R].
+        when cp != 0, self.char_count < 32.
+            self.chars[USize self.char_count] <- cp
+            self.char_count <- self.char_count + 1
+
+    ;;; Return the number of typed UTF-32 characters queued for the current frame.
+    charCount = fun self: ptr $R Self -> U32 with [/mem/Read R].
+        U32 self.char_count
+
+    ;;; Return the `index`-th typed UTF-32 character queued for this frame (`0` if out of bounds).
+    charAt = fun self: ptr $R Self, index: U32 -> U32 with [/mem/Read R].
+        when index >= U32 self.char_count. return 0
+        self.chars[USize index]
+
     ;;; Update the pointer coordinates `(x, y)`.
     setMousePos = fun self: ptr $R Self, x: F32, y: F32 -> () with [/mem/Write R].
         self.mouse_x <- x
@@ -285,22 +360,39 @@ public InputState = newtype struct {
     mousePos = fun self: ptr $R Self -> /math/Vec2 with [/mem/Read R].
         [self.mouse_x, self.mouse_y]
 
-    ;;; Update whether mouse button `btn` is pressed.
+    ;;; Update whether mouse button `btn` is pressed and record press/release edges.
     setMouseButton = fun self: ptr $R Self, btn: MouseButton, down: Bool -> () with [
         /mem/ReadWrite R
     ].
         when btn < 8.
             bit = U8 1 bshl btn
+            was_down = self.mouse_buttons band bit != 0
             if down.
                 self.mouse_buttons <- self.mouse_buttons bor bit
+                when not was_down.
+                    self.mouse_buttons_pressed <- self.mouse_buttons_pressed bor bit
             else
                 self.mouse_buttons <- self.mouse_buttons band bnot bit
+                when was_down.
+                    self.mouse_buttons_released <- self.mouse_buttons_released bor bit
 
     ;;; Return `true` while mouse button `btn` is held down.
     isMouseDown = fun self: ptr $R Self, btn: MouseButton -> Bool with [/mem/Read R].
         when btn >= 8. return false
         bit = U8 1 bshl btn
         self.mouse_buttons band bit != 0
+
+    ;;; Return `true` when mouse button `btn` transitioned from up to down on this frame.
+    isMousePressed = fun self: ptr $R Self, btn: MouseButton -> Bool with [/mem/Read R].
+        when btn >= 8. return false
+        bit = U8 1 bshl btn
+        self.mouse_buttons_pressed band bit != 0
+
+    ;;; Return `true` when mouse button `btn` transitioned from down to up on this frame.
+    isMouseReleased = fun self: ptr $R Self, btn: MouseButton -> Bool with [/mem/Read R].
+        when btn >= 8. return false
+        bit = U8 1 bshl btn
+        self.mouse_buttons_released band bit != 0
 
     ;;; Accumulate a scroll wheel delta `(dx, dy)` for the current frame.
     addScroll = fun self: ptr $R Self, dx: F32, dy: F32 -> () with [/mem/ReadWrite R].
@@ -337,6 +429,12 @@ public WindowState = newtype struct {
     .title: ecs/ShortName = ecs/ShortName.empty
     ;;; Current keyboard and pointer input state.
     .input: InputState = InputState.empty
+    ;;; Current requested pointer cursor shape hint.
+    .cursor_shape: CursorShape = .default
+    ;;; In-memory clipboard buffer used by headless tests and state-backed hosts.
+    .clipboard: array 256 U8 = [U8 0] ** 256
+    ;;; Byte length of `clipboard`.
+    .clipboard_len: U16 = 0
     ;;; Number of times `pollEvents` has been invoked on this window.
     .poll_count: U64 = 0
 } with
@@ -373,6 +471,30 @@ public WindowState = newtype struct {
         /mem/Read Rt
     ].
         self.title <- ecs/ShortName.fromSlice title
+
+    ;;; Update the stored clipboard text (truncated to 256 UTF-8 bytes).
+    setClipboardText = fun self: ptr $R Self, text: ptr $Rt slice U8 -> () with [
+        /mem/Write R
+        /mem/Read Rt
+    ].
+        n = /math/min text.len (USize 256)
+        i = local USize 0
+        while i < n.
+            self.clipboard[i] <- text[i]
+            i <- i + 1
+        self.clipboard_len <- /instr/castWrap U16 n
+
+    ;;; Copy stored clipboard bytes into `dst`, returning the number of bytes written.
+    readClipboardText = fun self: ptr $R Self, dst: ptr $Rd slice U8 -> U32 with [
+        /mem/Read R
+        /mem/Write Rd
+    ].
+        n = /math/min (USize self.clipboard_len) dst.len
+        i = local USize 0
+        while i < n.
+            dst[i] <- self.clipboard[i]
+            i <- i + 1
+        /instr/castWrap U32 n
 
     ;;; Project this window state into a Host Meta-World `ecs/WindowHandle` component.
     toMetaWindowHandle = fun self: ptr $R Self -> ecs/WindowHandle with [/mem/Read R].

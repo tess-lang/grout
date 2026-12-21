@@ -1,0 +1,25 @@
+;;; Layer 2 portable SDF UI backend (`/grout/ui`) bridging Slate (`slate/`) to `/grout/gfx`
+;;; and `/grout/window` across native hosts and browser WebGPU hosts (`wasm32` + `naga.wasm`).
+
+;;; Version tag of the `/grout/ui` module contract.
+public module_version : U32 = 1
+
+;;; Shared CPU/GPU quad instance, frame uniform, batch, and telemetry types submodule.
+public types = ~/ui/types
+;;; Portable inline `.spirv32` SDF UI quad shader submodule.
+public quad_shader = ~/ui/shader
+;;; Portable `GroutUiRenderer` and `GroutUiInputBridge` submodule.
+public renderer = ~/ui/renderer
+
+public kind_rect = ~/ui/types/kind_rect
+public kind_image = ~/ui/types/kind_image
+public kind_alpha_glyph = ~/ui/types/kind_alpha_glyph
+public kind_sdf_glyph = ~/ui/types/kind_sdf_glyph
+public kind_shadow = ~/ui/types/kind_shadow
+public UiQuadInstance = ~/ui/types/UiQuadInstance
+public UiFrameUniforms = ~/ui/types/UiFrameUniforms
+public UiBatch = ~/ui/types/UiBatch
+public UiRenderStats = ~/ui/types/UiRenderStats
+public ui_shader = ~/ui/shader/ui_shader
+public GroutUiInputBridge = ~/ui/renderer/GroutUiInputBridge
+public GroutUiRenderer = ~/ui/renderer/GroutUiRenderer

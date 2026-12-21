@@ -940,6 +940,11 @@ private cbInputKeyPressed : WT/TessHostCallback = fun env, caller, args, _na, re
         ok = hctx.input.isKeyPressed (/instr/castWrap U16 (argU32 args 0))
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
+private cbInputKeyRepeated : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        ok = hctx.input.isKeyRepeated (/instr/castWrap U16 (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
 private cbInputMouseX : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
     runCb env caller eb ec el. fun hctx.
         setResAt res 0 (WRT/valF32 hctx.input.mouse_x)
@@ -953,9 +958,21 @@ private cbInputMouseDown : WT/TessHostCallback = fun env, caller, args, _na, res
         ok = hctx.input.isMouseDown (/instr/castWrap U8 (argU32 args 0))
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
+private cbInputScrollX : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.input.scroll_x)
+
 private cbInputScrollY : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
     runCb env caller eb ec el. fun hctx.
         setResAt res 0 (WRT/valF32 hctx.input.scroll_y)
+
+private cbInputCharCount : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valU32 (hctx.input.charCount ()))
+
+private cbInputCharAt : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el. fun hctx.
+        setResAt res 0 (WRT/valU32 (hctx.input.charAt (argU32 args 0)))
 
 private resolvePolicySpec = fun
     hctx: ptr 'C WasmHostContext
@@ -1098,10 +1115,14 @@ public configureGroutEnv = fun
         r_f32 = local [k_f32]
         env.provideFunc "grout.input" "isKeyDown" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputKeyDown env_p
         env.provideFunc "grout.input" "isKeyPressed" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputKeyPressed env_p
+        env.provideFunc "grout.input" "isKeyRepeated" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputKeyRepeated env_p
         env.provideFunc "grout.input" "mouseX" ek r_f32[0 ..< 1] cbInputMouseX env_p
         env.provideFunc "grout.input" "mouseY" ek r_f32[0 ..< 1] cbInputMouseY env_p
         env.provideFunc "grout.input" "isMouseDown" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputMouseDown env_p
+        env.provideFunc "grout.input" "scrollX" ek r_f32[0 ..< 1] cbInputScrollX env_p
         env.provideFunc "grout.input" "scrollY" ek r_f32[0 ..< 1] cbInputScrollY env_p
+        env.provideFunc "grout.input" "charCount" ek p_i32[0 ..< 1] cbInputCharCount env_p
+        env.provideFunc "grout.input" "charAt" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputCharAt env_p
 
     ;; Optional Layer 3 engine capabilities (e.g. Mosaic's `"mosaic.render"`).
     when hctx.extra_env_fn is val hook_fn.

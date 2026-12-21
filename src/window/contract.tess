@@ -21,6 +21,12 @@ public GroutWindow = effect [/attr/abi "grout.window"].
     requestClose : fun () -> ()
     ;;; Update the window title (or HTML document title in browser hosts).
     setTitle : fun title: ptr $R slice U8 -> () with [/mem/Read R]
+    ;;; Request an OS/browser pointer cursor shape hint for the window surface.
+    setCursorShape : fun shape: wt/CursorShape -> ()
+    ;;; Write UTF-8 `text` to the platform clipboard.
+    setClipboardText : fun text: ptr $R slice U8 -> () with [/mem/Read R]
+    ;;; Read UTF-8 text from the platform clipboard into `dst`, returning the number of bytes written.
+    clipboardText : fun dst: ptr $R slice U8 -> U32 with [/mem/Write R]
     ;;; Poll pending OS or browser window/input events.
     pollEvents : fun () -> ()
 
@@ -30,14 +36,22 @@ public GroutInput = effect [/attr/abi "grout.input"].
     isKeyDown : fun key: wt/KeyCode -> Bool
     ;;; Return `true` on the frame `key` transitioned from released to pressed.
     isKeyPressed : fun key: wt/KeyCode -> Bool
+    ;;; Return `true` on the frame `key` generated an OS key-repeat event.
+    isKeyRepeated : fun key: wt/KeyCode -> Bool
     ;;; Return the pointer horizontal position in logical window coordinates.
     mouseX : fun () -> F32
     ;;; Return the pointer vertical position in logical window coordinates.
     mouseY : fun () -> F32
     ;;; Return `true` while mouse button `btn` is held down.
     isMouseDown : fun btn: wt/MouseButton -> Bool
+    ;;; Return the accumulated horizontal scroll wheel delta for the current frame.
+    scrollX : fun () -> F32
     ;;; Return the accumulated vertical scroll wheel delta for the current frame.
     scrollY : fun () -> F32
+    ;;; Return the number of typed UTF-32 Unicode scalar values queued for this frame.
+    charCount : fun () -> U32
+    ;;; Return the `index`-th typed UTF-32 character queued for this frame (`0` if out of bounds).
+    charAt : fun index: U32 -> U32
 
 ;;; Return the logical window dimensions `[width, height]` via `GroutWindow`.
 public windowSize = fun () -> /math/UVec2 with [GroutWindow].
@@ -59,13 +73,41 @@ public isKeyDown = fun key: wt/KeyCode -> Bool with [GroutInput].
 public isKeyPressed = fun key: wt/KeyCode -> Bool with [GroutInput].
     GroutInput.isKeyPressed key
 
+;;; Return `true` on the frame `key` generated a repeat event via `GroutInput`.
+public isKeyRepeated = fun key: wt/KeyCode -> Bool with [GroutInput].
+    GroutInput.isKeyRepeated key
+
 ;;; Return `true` while mouse button `btn` is held down via `GroutInput`.
 public isMouseDown = fun btn: wt/MouseButton -> Bool with [GroutInput].
     GroutInput.isMouseDown btn
 
+;;; Return the accumulated horizontal scroll wheel delta for the current frame via `GroutInput`.
+public scrollX = fun () -> F32 with [GroutInput].
+    GroutInput.scrollX ()
+
 ;;; Return the accumulated vertical scroll wheel delta for the current frame via `GroutInput`.
 public scrollY = fun () -> F32 with [GroutInput].
     GroutInput.scrollY ()
+
+;;; Return the number of typed UTF-32 characters queued for the current frame via `GroutInput`.
+public charCount = fun () -> U32 with [GroutInput].
+    GroutInput.charCount ()
+
+;;; Return the `index`-th typed UTF-32 character queued for this frame via `GroutInput`.
+public charAt = fun index: U32 -> U32 with [GroutInput].
+    GroutInput.charAt index
+
+;;; Request a pointer cursor shape hint via `GroutWindow`.
+public setCursorShape = fun shape: wt/CursorShape -> () with [GroutWindow].
+    GroutWindow.setCursorShape shape
+
+;;; Write UTF-8 `text` to the platform clipboard via `GroutWindow`.
+public setClipboardText = fun text: ptr $R slice U8 -> () with [GroutWindow, /mem/Read R].
+    GroutWindow.setClipboardText text
+
+;;; Read UTF-8 text from the platform clipboard into `dst` via `GroutWindow`.
+public clipboardText = fun dst: ptr $R slice U8 -> U32 with [GroutWindow, /mem/Write R].
+    GroutWindow.clipboardText dst
 
 ;;; Discharge `GroutInput` directly against a freestanding `InputState`.
 public runWithInputState = fun
@@ -75,10 +117,14 @@ public runWithInputState = fun
     do body () where
         GroutInput.isKeyDown key => input.isKeyDown key
         GroutInput.isKeyPressed key => input.isKeyPressed key
+        GroutInput.isKeyRepeated key => input.isKeyRepeated key
         GroutInput.mouseX () => input.mouse_x
         GroutInput.mouseY () => input.mouse_y
         GroutInput.isMouseDown btn => input.isMouseDown btn
+        GroutInput.scrollX () => input.scroll_x
         GroutInput.scrollY () => input.scroll_y
+        GroutInput.charCount () => input.charCount ()
+        GroutInput.charAt idx => input.charAt idx
 
 ;;; Discharge both `GroutWindow` and `GroutInput` against a freestanding `WindowState`.
 public runWithWindowState = fun
@@ -96,14 +142,23 @@ public runWithWindowState = fun
             state.should_close <- true
         GroutWindow.setTitle title => do
             state.setTitle title
+        GroutWindow.setCursorShape shape => do
+            state.cursor_shape <- shape
+        GroutWindow.setClipboardText text => do
+            state.setClipboardText text
+        GroutWindow.clipboardText dst => state.readClipboardText dst
         GroutWindow.pollEvents () => do
             state.poll_count <- state.poll_count + 1
         GroutInput.isKeyDown key => state.input.isKeyDown key
         GroutInput.isKeyPressed key => state.input.isKeyPressed key
+        GroutInput.isKeyRepeated key => state.input.isKeyRepeated key
         GroutInput.mouseX () => state.input.mouse_x
         GroutInput.mouseY () => state.input.mouse_y
         GroutInput.isMouseDown btn => state.input.isMouseDown btn
+        GroutInput.scrollX () => state.input.scroll_x
         GroutInput.scrollY () => state.input.scroll_y
+        GroutInput.charCount () => state.input.charCount ()
+        GroutInput.charAt idx => state.input.charAt idx
 
 ;;; Run a windowing operation requiring `/thread/Affinity 'Main`, enforcing main-thread execution at compile time.
 public runWindowOnMainThread = fun

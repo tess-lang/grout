@@ -1,0 +1,143 @@
+;;; Freestanding unit tests for `/grout/ui` (`GroutUiRenderer`, `GroutUiInputBridge`,
+;;; portable `.spirv32` SDF UI shader registration, scissor batching, incremental glyph-atlas
+;;; uploads, and cursor/clipboard bridging).
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+gfx = ~/gfx
+win = ~/window
+gui = ~/ui
+sc = /slate/core
+sw = /slate/widgets
+
+private test_heap = shared (array 2097152 U8) undefined
+private test_ctx = shared (sc/UiContext 'Shared) undefined
+private test_ren = shared (gui/GroutUiRenderer 'Shared) undefined
+private test_inp = shared sc/FrameInput undefined
+private test_ws = shared win/WindowState undefined
+private test_bridge = shared gui/GroutUiInputBridge undefined
+
+private withHeap = fun
+    body: fun () -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+    ]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[0 ..< 2097152]
+    fl.run body
+
+test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        rec = local (gfx/GfxRecorder 'Shared).init 800 600
+        defer rec.deinit ()
+
+        test_ws <- win/WindowState.fromConfig win/WindowConfig{
+            .title = "UI Backend Test"
+            .width = 800
+            .height = 600
+            .platform = .null_headless
+        }
+        test_ws.input.setMousePos 40.0 30.0
+        test_ws.input.pushChar 0x48
+        test_ws.input.pushChar 0x69
+        test_ws.setClipboardText "pasted"
+        test_bridge <- gui/GroutUiInputBridge.init ()
+        test_inp <- sc/FrameInput{}
+
+        gfx/runWithGfxRecorder @rec. fun ().
+            test_ctx <- (sc/UiContext 'Shared).init ()
+            defer test_ctx.deinit ()
+            test_ren <- (gui/GroutUiRenderer 'Shared).init 512
+            defer test_ren.deinit ()
+
+            /testing/expectEqual (U32 1) (rec.aliveShaderCount ())
+            /testing/expectEqual (U32 1) rec.textures_created
+
+            ;; Frame 1: poll input, build card + scrollView (scissor clip) + cursor/clipboard hints, render.
+            win/runWithWindowState @test_ws. fun ().
+                test_bridge.pollFrameInput 0.016 @test_inp
+            /testing/expectEqual (U8 2) test_inp.char_count
+            /testing/expectEqual (U32 0x48) test_inp.chars[0]
+            /testing/expectEqual (U32 0x69) test_inp.chars[1]
+
+            test_ren.runTextShaper. fun ().
+                test_ctx.runFrame @test_inp. fun ().
+                    sc/col sc/BoxDesc{
+                        .class = sc/class_card
+                        .sizing = sc/fixed2 320.0 240.0
+                        .style = sc/StylePatch{
+                            .padding = sc/pad 12.0
+                            .gap = 8.0
+                            .shadow = sc/ShadowDesc{
+                                .color = sc/rgba 0.0 0.0 0.0 0.35
+                                .offset = [0.0, 4.0]
+                                .blur = 8.0
+                            }
+                        }
+                    }. fun ().
+                        _ = sw/label "Hello Grout UI" sw/LabelDesc{}
+                        _ = sw/scrollView sw/ScrollViewDesc{
+                            .id = "sv_test"
+                            .sizing = sc/fixed2 280.0 100.0
+                        }. fun ().
+                            _ = sw/label "Clipped Row A" sw/LabelDesc{}
+                            _ = sw/label "Clipped Row B" sw/LabelDesc{}
+                        sc/Ui.setCursor .pointer
+                        sc/Ui.copyToClipboard "copied-ui"
+
+            out1 = local test_ctx.frameOutput ()
+            win/runWithWindowState @test_ws. fun ().
+                test_bridge.applyFrameOutput @out1
+            /testing/expect. test_ws.cursor_shape == .pointer
+            cbuf = local [U8 0] ** 32
+            clen = test_ws.readClipboardText cbuf[0 ..< 32]
+            /testing/expectEqual (U32 9) clen
+            /testing/expect. /str/eql cbuf[0 ..< 9] "copied-ui"
+
+            pass = gfx/RenderPassDesc{ .clear_r = 0.05, .clear_g = 0.06, .clear_b = 0.09, .clear_a = 1.0 }
+            st1 = test_ren.renderFrame
+                pass
+                800.0
+                600.0
+                1.0
+                (test_ctx.commands ())
+                (test_ctx.shapedGlyphs ())
+            /testing/expect. st1.quad_count > 10
+            /testing/expect. st1.glyph_quads > 10
+            /testing/expect. st1.batch_count >= 2
+            /testing/expectEqual (U32 1) st1.atlas_uploads
+            /testing/expectEqual (U32 1) rec.texture_region_writes
+            /testing/expect. rec.scissor_count >= 2
+            /testing/expect. rec.draw_count >= 2
+
+            ;; Frame 2 (steady state with identical glyphs): zero atlas uploads.
+            rec.clearCommands ()
+            test_ren.runTextShaper. fun ().
+                test_ctx.runFrame @test_inp. fun ().
+                    sc/col sc/BoxDesc{
+                        .class = sc/class_card
+                        .sizing = sc/fixed2 320.0 240.0
+                        .style = sc/StylePatch{ .padding = sc/pad 12.0, .gap = 8.0 }
+                    }. fun ().
+                        _ = sw/label "Hello Grout UI" sw/LabelDesc{}
+                        _ = sw/scrollView sw/ScrollViewDesc{
+                            .id = "sv_test"
+                            .sizing = sc/fixed2 280.0 100.0
+                        }. fun ().
+                            _ = sw/label "Clipped Row A" sw/LabelDesc{}
+                            _ = sw/label "Clipped Row B" sw/LabelDesc{}
+
+            st2 = test_ren.renderFrame
+                pass
+                800.0
+                600.0
+                1.0
+                (test_ctx.commands ())
+                (test_ctx.shapedGlyphs ())
+            /testing/expectEqual (U32 0) st2.atlas_uploads
+            /testing/expectEqual (U32 0) rec.texture_region_writes

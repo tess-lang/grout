@@ -270,6 +270,11 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
         cmd.arg "--no-build-script"
         cmd.arg "--atomic"
         cmd.arg "--target=wasm32"
+        cmd.arg "--mode"
+        if ctx.option "mode" is val m.
+            cmd.arg m
+        else
+            cmd.arg "release-safe"
         cmd.arg "--manifest"
         cmd.arg (man_p.slice ())
         ctx.addStdlibFlag @cmd
@@ -279,6 +284,80 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
         cmd.arg (mod_src.slice ())
         cmd.setCwd (ctx.rootDir ())
         ctx.runChecked @cmd "failed to compile examples/web-host/demo_mod.tess to wasm32"
+
+    ;; Compile portable Slate WebGPU UI demo (`ui_demo_mod.tess` -> `ui_demo_mod.wasm`).
+    ui_mod_src = local ctx.path "examples/web-host/ui_demo_mod.tess"
+    defer ui_mod_src.deinit ()
+    ui_ren_src = local ctx.path "src/ui/renderer.tess"
+    defer ui_ren_src.deinit ()
+    ui_shd_src = local ctx.path "src/ui/shader.tess"
+    defer ui_shd_src.deinit ()
+    sl_style_src = local ctx.path "../slate/src/core/style.tess"
+    defer sl_style_src.deinit ()
+    sl_inp_src = local ctx.path "../slate/src/core/input.tess"
+    defer sl_inp_src.deinit ()
+    sl_ui_src = local ctx.path "../slate/src/core/ui_effect.tess"
+    defer sl_ui_src.deinit ()
+    sl_inline_src = local ctx.path "../slate/src/core/inline.tess"
+    defer sl_inline_src.deinit ()
+    sl_layout_src = local ctx.path "../slate/src/core/layout.tess"
+    defer sl_layout_src.deinit ()
+    sl_shape_src = local ctx.path "../slate/src/text/shaper.tess"
+    defer sl_shape_src.deinit ()
+    sl_ctrl_src = local ctx.path "../slate/src/widgets/controls.tess"
+    defer sl_ctrl_src.deinit ()
+    sl_ov_src = local ctx.path "../slate/src/widgets/overlays.tess"
+    defer sl_ov_src.deinit ()
+    sl_ti_src = local ctx.path "../slate/src/widgets/text_input.tess"
+    defer sl_ti_src.deinit ()
+    ui_out_wasm = local ctx.outPath "web-host/ui_demo_mod.wasm"
+    defer ui_out_wasm.deinit ()
+    ui_out_abi = local ctx.outPath "web-host/ui_demo_mod.tess-abi.json"
+    defer ui_out_abi.deinit ()
+
+    ui_ins = local [
+        ui_mod_src.slice ()
+        ui_ren_src.slice ()
+        ui_shd_src.slice ()
+        sl_style_src.slice ()
+        sl_inp_src.slice ()
+        sl_ui_src.slice ()
+        sl_inline_src.slice ()
+        sl_layout_src.slice ()
+        sl_shape_src.slice ()
+        sl_ctrl_src.slice ()
+        sl_ov_src.slice ()
+        sl_ti_src.slice ()
+        gfx_src.slice ()
+        win_src.slice ()
+        ctx.compiler ()
+    ]
+    when not /fs/exists R (ui_out_abi.slice ()) or ctx.isStaleOne (ui_out_wasm.slice ()) ui_ins[0 ..< 15].
+        ef2 = local (OwnedStr R).empty
+        defer ef2.deinit ()
+        ef2.appendSlice "--emit-abi="
+        ef2.appendSlice (ui_out_abi.slice ())
+
+        cmd2 = local ctx.tessCmd ()
+        defer cmd2.deinit ()
+        cmd2.arg "build"
+        cmd2.arg "--no-build-script"
+        cmd2.arg "--atomic"
+        cmd2.arg "--target=wasm32"
+        cmd2.arg "--mode"
+        if ctx.option "mode" is val m.
+            cmd2.arg m
+        else
+            cmd2.arg "release-safe"
+        cmd2.arg "--manifest"
+        cmd2.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd2
+        cmd2.arg (ef2.slice ())
+        cmd2.arg "-o"
+        cmd2.arg (ui_out_wasm.slice ())
+        cmd2.arg (ui_mod_src.slice ())
+        cmd2.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd2 "failed to compile examples/web-host/ui_demo_mod.tess to wasm32"
 
     ;; Stage JS runtime SDK, naga.wasm, and browser demo assets.
     rt_src = local ctx.path "../tess/host/js/tess-runtime.mjs"
@@ -324,6 +403,22 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
     defer d_idx.deinit ()
     copyIfStale ctx (s_idx.slice ()) (d_idx.slice ())
 
+    ;; Stage an optional system TrueType font for crisp WebGPU UI text rendering.
+    font_candidates = local (array 4 (ptr 'Constant slice U8)) [
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+        "/System/Library/Fonts/Supplemental/Arial.ttf"
+    ]
+    d_font = local ctx.outPath "web-host/ui-font.ttf"
+    defer d_font.deinit ()
+    fi = local USize 0
+    while fi < 4.
+        when /fs/exists R font_candidates[fi].
+            copyIfStale ctx font_candidates[fi] (d_font.slice ())
+            break
+        fi <- fi + 1
+
 private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
     ctx.log "Running native trusted-plugin parity test directly on examples/web-host/demo_mod.tess"
     man_p = local ctx.path "package.tess"
@@ -341,6 +436,20 @@ private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     ct.arg (mod_src.slice ())
     ct.setCwd (ctx.rootDir ())
     ctx.runChecked @ct "native trusted-plugin demo_mod parity test failed"
+
+    ctx.log "Running native trusted-plugin parity test directly on examples/web-host/ui_demo_mod.tess"
+    ui_mod_src = local ctx.path "examples/web-host/ui_demo_mod.tess"
+    defer ui_mod_src.deinit ()
+    ct2 = local ctx.tessCmd ()
+    defer ct2.deinit ()
+    ct2.arg "test"
+    ct2.arg "--target=native"
+    ct2.arg "--manifest"
+    ct2.arg (man_p.slice ())
+    ctx.addStdlibFlag @ct2
+    ct2.arg (ui_mod_src.slice ())
+    ct2.setCwd (ctx.rootDir ())
+    ctx.runChecked @ct2 "native trusted-plugin ui_demo_mod parity test failed"
 
     ctx.log "Running WebGPU host Node.js smoke tests (tess.abi + tess.shaders -> naga-wasm WGSL + EnvBuilder/Hooks)"
     test_p = local ctx.path "examples/web-host/web_host.test.mjs"
@@ -456,6 +565,7 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.arg "src"
     cmd.arg "test"
     cmd.arg "examples/web-host/demo_mod.tess"
+    cmd.arg "examples/web-host/ui_demo_mod.tess"
     cmd.arg "examples/web-host/palette.asset.tess"
     cmd.arg "build.tess"
     cmd.arg "package.tess"

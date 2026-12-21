@@ -15,6 +15,18 @@ import {
 import { NagaBridge } from "./naga-bridge.mjs";
 
 const TEXT_DECODER = new TextDecoder("utf-8");
+const TEXT_ENCODER = new TextEncoder();
+
+const CURSOR_CSS = [
+  "default",
+  "pointer",
+  "text",
+  "ew-resize",
+  "ns-resize",
+  "grab",
+  "grabbing",
+  "not-allowed",
+];
 
 const TEXTURE_FORMATS = [
   "rgba8unorm",
@@ -35,10 +47,12 @@ const FILTER_MODES = ["nearest", "linear"];
 const ADDRESS_MODES = ["clamp-to-edge", "repeat", "mirror-repeat"];
 
 const DOM_CODE_MAP = Object.freeze({
-  Space: 32,
+  Backspace: 8,
+  Tab: 9,
   Enter: 13,
   Escape: 27,
-  Tab: 9,
+  Space: 32,
+  Delete: 127,
   ArrowUp: 128,
   ArrowDown: 129,
   ArrowLeft: 130,
@@ -49,6 +63,12 @@ const DOM_CODE_MAP = Object.freeze({
   ControlRight: 133,
   AltLeft: 134,
   AltRight: 134,
+  Home: 135,
+  End: 136,
+  PageUp: 137,
+  PageDown: 138,
+  MetaLeft: 139,
+  MetaRight: 139,
 });
 
 export function domCodeToKeyCode(code) {
@@ -311,10 +331,16 @@ export class BrowserWindowHost {
 
     this.keysDown = new Uint8Array(256);
     this.keysPressed = new Uint8Array(256);
+    this.keysRepeated = new Uint8Array(256);
     this.mouseX = width * 0.5;
     this.mouseY = height * 0.5;
     this.mouseButtons = 0;
+    this.scrollX = 0;
     this.scrollY = 0;
+    this.chars = new Uint32Array(32);
+    this.charCount = 0;
+    this.cursorShape = 0;
+    this.clipboardText = "";
 
     this._listeners = [];
     if (canvas) {
@@ -357,14 +383,30 @@ export class BrowserWindowHost {
       }
     };
     const onWheel = (e) => {
-      this.scrollY += e.deltaY;
+      this.scrollX += e.deltaX / 32.0;
+      this.scrollY += e.deltaY / 32.0;
     };
     const onKeyDown = (e) => {
       const kc = domCodeToKeyCode(e.code);
       if (kc > 0 && kc < 256) {
-        if (!this.keysDown[kc]) this.keysPressed[kc] = 1;
+        if (e.repeat) {
+          this.keysRepeated[kc] = 1;
+        } else if (!this.keysDown[kc]) {
+          this.keysPressed[kc] = 1;
+        }
         this.keysDown[kc] = 1;
-        if (e.code === "Space") e.preventDefault();
+        if (e.code === "Space" || e.code === "Tab" || e.code === "Backspace") {
+          e.preventDefault();
+        }
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && typeof e.key === "string") {
+        const cps = Array.from(e.key);
+        if (cps.length === 1) {
+          const cp = cps[0].codePointAt(0);
+          if (cp >= 0x20 && this.charCount < 32) {
+            this.chars[this.charCount++] = cp;
+          }
+        }
       }
     };
     const onKeyUp = (e) => {
@@ -373,18 +415,31 @@ export class BrowserWindowHost {
         this.keysDown[kc] = 0;
       }
     };
+    const onPaste = (e) => {
+      const text = e.clipboardData?.getData("text/plain");
+      if (typeof text === "string") {
+        this.clipboardText = text;
+      }
+    };
+
+    const onBlur = () => {
+      this.keysDown.fill(0);
+      this.mouseButtons = 0;
+    };
 
     const add = (target, ev, fn, opts) => {
       target.addEventListener(ev, fn, opts);
       this._listeners.push(() => target.removeEventListener(ev, fn, opts));
     };
     add(globalThis, "resize", syncSize);
+    add(globalThis, "blur", onBlur);
     add(canvas, "pointermove", onPointerMove);
     add(canvas, "pointerdown", onPointerDown);
     add(globalThis, "pointerup", onPointerUp);
     add(canvas, "wheel", onWheel, { passive: true });
     add(globalThis, "keydown", onKeyDown);
     add(globalThis, "keyup", onKeyUp);
+    add(globalThis, "paste", onPaste);
   }
 
   detach() {
@@ -392,10 +447,33 @@ export class BrowserWindowHost {
     this._listeners.length = 0;
   }
 
-  setKey(keyCode, down) {
+  setKey(keyCode, down, repeat = false) {
     const idx = keyCode & 0xff;
-    if (down && !this.keysDown[idx]) this.keysPressed[idx] = 1;
+    if (repeat) {
+      this.keysRepeated[idx] = 1;
+    } else if (down && !this.keysDown[idx]) {
+      this.keysPressed[idx] = 1;
+    }
     this.keysDown[idx] = down ? 1 : 0;
+  }
+
+  pushChar(cp) {
+    if (cp > 0 && this.charCount < 32) {
+      this.chars[this.charCount++] = cp >>> 0;
+    }
+  }
+
+  pushText(str) {
+    for (const ch of str) {
+      this.pushChar(ch.codePointAt(0));
+    }
+  }
+
+  setMouseButton(btn, down) {
+    if (btn >= 0 && btn < 8) {
+      if (down) this.mouseButtons |= 1 << btn;
+      else this.mouseButtons &= ~(1 << btn);
+    }
   }
 
   setMousePos(x, y) {
@@ -405,7 +483,10 @@ export class BrowserWindowHost {
 
   endFrameTransitions() {
     this.keysPressed.fill(0);
+    this.keysRepeated.fill(0);
+    this.scrollX = 0;
     this.scrollY = 0;
+    this.charCount = 0;
   }
 
   windowHandlers(onBuffer) {
@@ -426,6 +507,27 @@ export class BrowserWindowHost {
           globalThis.document.title = this.title;
         }
       },
+      setCursorShape: (shape) => {
+        this.cursorShape = shape >>> 0;
+        if (this.canvas) {
+          this.canvas.style.cursor = CURSOR_CSS[this.cursorShape] ?? "default";
+        }
+      },
+      setClipboardText: (textU8) => {
+        captureSliceBuffer(textU8, onBuffer);
+        this.clipboardText = decodeUtf8(textU8);
+        if (typeof globalThis.navigator !== "undefined" && globalThis.navigator.clipboard?.writeText) {
+          globalThis.navigator.clipboard.writeText(this.clipboardText).catch(() => {});
+        }
+      },
+      clipboardText: (outU8) => {
+        captureSliceBuffer(outU8, onBuffer);
+        if (!outU8 || outU8.byteLength === 0 || !this.clipboardText) return 0;
+        const encoded = TEXT_ENCODER.encode(this.clipboardText);
+        const n = Math.min(outU8.byteLength, encoded.byteLength);
+        outU8.set(encoded.subarray(0, n));
+        return n >>> 0;
+      },
       pollEvents: () => {
         this.pollCount += 1;
       },
@@ -436,10 +538,14 @@ export class BrowserWindowHost {
     return {
       isKeyDown: (kc) => (kc >= 0 && kc < 256 && this.keysDown[kc] ? 1 : 0),
       isKeyPressed: (kc) => (kc >= 0 && kc < 256 && this.keysPressed[kc] ? 1 : 0),
+      isKeyRepeated: (kc) => (kc >= 0 && kc < 256 && this.keysRepeated[kc] ? 1 : 0),
       mouseX: () => this.mouseX,
       mouseY: () => this.mouseY,
       isMouseDown: (btn) => (btn >= 0 && btn < 8 && (this.mouseButtons & (1 << btn)) !== 0 ? 1 : 0),
+      scrollX: () => this.scrollX,
       scrollY: () => this.scrollY,
+      charCount: () => this.charCount >>> 0,
+      charAt: (idx) => (idx >= 0 && idx < this.charCount ? this.chars[idx] >>> 0 : 0),
     };
   }
 }
@@ -472,6 +578,8 @@ export class WebGpuGfxHost {
     this.recordedCommands = [];
     this.drawCount = 0;
     this.dispatchCount = 0;
+    this.scissorCount = 0;
+    this.textureRegionWrites = 0;
     this.lastClearColor = [0, 0, 0, 1];
     this.lastBufferWrite = new Uint8Array(0);
 
@@ -521,6 +629,12 @@ export class WebGpuGfxHost {
       return {
         color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
         alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      };
+    }
+    if (blendCode === 3) {
+      return {
+        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
       };
     }
     return undefined;
@@ -600,6 +714,8 @@ export class WebGpuGfxHost {
     this.recordedCommands.length = 0;
     this.drawCount = 0;
     this.dispatchCount = 0;
+    this.scissorCount = 0;
+    this.textureRegionWrites = 0;
   }
 
   capabilityHandlers(getBuffer, onBuffer) {
@@ -667,12 +783,13 @@ export class WebGpuGfxHost {
         captureSliceBuffer(dataU8, onBuffer);
         const buf = this.buffers.get(handle >>> 0);
         if (!buf || !buf.alive) return;
-        const data = dataU8.slice();
+        const len = dataU8.byteLength;
         buf.writeCount += 1;
-        buf.bytesWritten += data.byteLength;
-        this.lastBufferWrite = data;
-        if (this.device && buf.gpuBuffer && data.byteLength > 0) {
-          this.device.queue.writeBuffer(buf.gpuBuffer, offset >>> 0, data);
+        buf.bytesWritten += len;
+        if (this.device && buf.gpuBuffer && len > 0) {
+          this.device.queue.writeBuffer(buf.gpuBuffer, offset >>> 0, dataU8);
+        } else if (!this.device) {
+          this.lastBufferWrite = dataU8.slice();
         }
       },
 
@@ -711,12 +828,41 @@ export class WebGpuGfxHost {
         captureSliceBuffer(pixelsU8, onBuffer);
         const tex = this.textures.get(handle >>> 0);
         if (!tex || !tex.alive) return;
-        const pixels = pixelsU8.slice();
-        if (this.device && tex.gpuTexture && pixels.byteLength > 0) {
+        const bpp = tex.format === "r8unorm" ? 1 : 4;
+        if (this.device && tex.gpuTexture && pixelsU8.byteLength > 0) {
           this.device.queue.writeTexture(
             { texture: tex.gpuTexture },
-            pixels,
-            { bytesPerRow: (width >>> 0) * 4 },
+            pixelsU8,
+            { bytesPerRow: (width >>> 0) * bpp },
+            [width >>> 0, height >>> 0, 1],
+          );
+        }
+      },
+
+      writeTextureRegion: (handle, x, y, width, height, bytesPerRow, pixelsU8) => {
+        captureSliceBuffer(pixelsU8, onBuffer);
+        const tex = this.textures.get(handle >>> 0);
+        if (!tex || !tex.alive) return;
+        this.textureRegionWrites += 1;
+        if (!this.device) {
+          this.recordedCommands.push({
+            kind: "write_texture_region",
+            handle: handle >>> 0,
+            x: x >>> 0,
+            y: y >>> 0,
+            width: width >>> 0,
+            height: height >>> 0,
+            bytesPerRow: bytesPerRow >>> 0,
+            byteLength: pixelsU8.byteLength,
+          });
+        }
+        if (this.device && tex.gpuTexture && pixelsU8.byteLength > 0 && width > 0 && height > 0) {
+          const bpp = tex.format === "r8unorm" ? 1 : 4;
+          const bpr = (bytesPerRow >>> 0) || (width >>> 0) * bpp;
+          this.device.queue.writeTexture(
+            { texture: tex.gpuTexture, origin: [x >>> 0, y >>> 0, 0] },
+            pixelsU8,
+            { bytesPerRow: bpr },
             [width >>> 0, height >>> 0, 1],
           );
         }
@@ -863,7 +1009,9 @@ export class WebGpuGfxHost {
         const b = dv.getFloat32(16, true);
         const a = dv.getFloat32(20, true);
         this.lastClearColor = [r, g, b, a];
-        this.recordedCommands.push({ kind: "begin_render_pass", target, loadOp, storeOp, clear: [r, g, b, a] });
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "begin_render_pass", target, loadOp, storeOp, clear: [r, g, b, a] });
+        }
 
         if (this.device && this.context) {
           const view =
@@ -888,7 +1036,9 @@ export class WebGpuGfxHost {
 
       setPipeline: (pipeId) => {
         this._activePipelineId = pipeId >>> 0;
-        this.recordedCommands.push({ kind: "set_pipeline", pipeId: this._activePipelineId });
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "set_pipeline", pipeId: this._activePipelineId });
+        }
         const pipe = this.pipelines.get(this._activePipelineId);
         if (pipe?.gpuPipeline) {
           if (this._renderPass && !pipe.isCompute) this._renderPass.setPipeline(pipe.gpuPipeline);
@@ -898,7 +1048,9 @@ export class WebGpuGfxHost {
 
       setBindGroup: (setIndex, bgId) => {
         const id = bgId >>> 0;
-        this.recordedCommands.push({ kind: "set_bind_group", setIndex: setIndex >>> 0, bgId: id });
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "set_bind_group", setIndex: setIndex >>> 0, bgId: id });
+        }
         const bg = this.bindGroups.get(id);
         const pipe = this.pipelines.get(this._activePipelineId);
         if (bg && pipe && this.device) {
@@ -912,33 +1064,63 @@ export class WebGpuGfxHost {
 
       setPushConstants: (offset, dataU8) => {
         captureSliceBuffer(dataU8, onBuffer);
-        this.recordedCommands.push({ kind: "set_push_constants", offset: offset >>> 0, len: dataU8.byteLength });
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "set_push_constants", offset: offset >>> 0, len: dataU8.byteLength });
+        }
       },
 
       setVertexBuffer: (slot, bufId, offset) => {
-        this.recordedCommands.push({ kind: "set_vertex_buffer", slot: slot >>> 0, bufId: bufId >>> 0, offset: offset >>> 0 });
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "set_vertex_buffer", slot: slot >>> 0, bufId: bufId >>> 0, offset: offset >>> 0 });
+        }
         const buf = this.buffers.get(bufId >>> 0);
         if (this._renderPass && buf?.gpuBuffer) {
           this._renderPass.setVertexBuffer(slot >>> 0, buf.gpuBuffer, offset >>> 0);
         }
       },
 
+      setScissorRect: (x, y, width, height) => {
+        const sx = x >>> 0;
+        const sy = y >>> 0;
+        const sw = width >>> 0;
+        const sh = height >>> 0;
+        this.scissorCount += 1;
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "set_scissor_rect", x: sx, y: sy, width: sw, height: sh });
+        }
+        if (this._renderPass) {
+          const fbW = this.windowHost ? this.windowHost.fbWidth : 960;
+          const fbH = this.windowHost ? this.windowHost.fbHeight : 540;
+          const cx = Math.min(sx, fbW);
+          const cy = Math.min(sy, fbH);
+          const cw = Math.min(sw, Math.max(0, fbW - cx));
+          const ch = Math.min(sh, Math.max(0, fbH - cy));
+          if (cw > 0 && ch > 0) {
+            this._renderPass.setScissorRect(cx, cy, cw, ch);
+          }
+        }
+      },
+
       draw: (vc, ic, fv, fi) => {
         this.drawCount += 1;
-        this.recordedCommands.push({
-          kind: "draw",
-          vertexCount: vc >>> 0,
-          instanceCount: ic >>> 0,
-          firstVertex: fv >>> 0,
-          firstInstance: fi >>> 0,
-        });
+        if (!this.device) {
+          this.recordedCommands.push({
+            kind: "draw",
+            vertexCount: vc >>> 0,
+            instanceCount: ic >>> 0,
+            firstVertex: fv >>> 0,
+            firstInstance: fi >>> 0,
+          });
+        }
         if (this._renderPass) {
           this._renderPass.draw(vc >>> 0, ic >>> 0, fv >>> 0, fi >>> 0);
         }
       },
 
       endRenderPass: () => {
-        this.recordedCommands.push({ kind: "end_render_pass" });
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "end_render_pass" });
+        }
         if (this._renderPass) {
           this._renderPass.end();
           this._renderPass = null;
@@ -950,7 +1132,9 @@ export class WebGpuGfxHost {
       },
 
       beginComputePass: () => {
-        this.recordedCommands.push({ kind: "begin_compute_pass" });
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "begin_compute_pass" });
+        }
         if (this.device) {
           this._encoder = this.device.createCommandEncoder();
           this._computePass = this._encoder.beginComputePass();
@@ -959,14 +1143,18 @@ export class WebGpuGfxHost {
 
       dispatch: (wx, wy, wz) => {
         this.dispatchCount += 1;
-        this.recordedCommands.push({ kind: "dispatch", wx: wx >>> 0, wy: wy >>> 0, wz: wz >>> 0 });
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "dispatch", wx: wx >>> 0, wy: wy >>> 0, wz: wz >>> 0 });
+        }
         if (this._computePass) {
           this._computePass.dispatchWorkgroups(wx >>> 0, wy >>> 0, wz >>> 0);
         }
       },
 
       endComputePass: () => {
-        this.recordedCommands.push({ kind: "end_compute_pass" });
+        if (!this.device) {
+          this.recordedCommands.push({ kind: "end_compute_pass" });
+        }
         if (this._computePass) {
           this._computePass.end();
           this._computePass = null;

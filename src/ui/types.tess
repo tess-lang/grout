@@ -1,0 +1,68 @@
+;;; Shared CPU, Wasm32, SPIR-V, and WGSL data structures for the portable `/grout/ui` SDF UI backend.
+
+;;; Quad kind value for solid, rounded, and bordered rectangles.
+public kind_rect : F32 = 0.0
+;;; Quad kind value for rounded textured images.
+public kind_image : F32 = 1.0
+;;; Quad kind value for single-channel R8 alpha-coverage glyphs.
+public kind_alpha_glyph : F32 = 2.0
+;;; Quad kind value for single-channel R8 signed-distance-field glyphs.
+public kind_sdf_glyph : F32 = 3.0
+;;; Quad kind value for analytical Gaussian-like rounded-box drop shadows.
+public kind_shadow : F32 = 4.0
+
+;;; 96-byte `std140`-compatible per-instance UI quad uploaded to the shader read-only storage buffer.
+public UiQuadInstance = struct [/attr/std140] {
+    ;;; Screen-space quad bounds `[x, y, w, h]` in logical pixels.
+    .rect: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
+    ;;; Normalized UVs `[u0, v0, u1, v1]` (or inner box `[x, y, w, h]` when `kind == kind_shadow`).
+    .uv: vec 4 F32 = [0.0, 0.0, 1.0, 1.0]
+    ;;; Fill, tint, glyph foreground, or shadow RGBA color.
+    .fill: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
+    ;;; Uniform SDF border RGBA color.
+    .border_color: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
+    ;;; Per-corner rounding radii `[top_left, top_right, bottom_right, bottom_left]` in logical pixels.
+    .corner_radii: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
+    ;;; Shader parameters `[border_width, shadow_blur, sdf_softness, kind_flags]`.
+    .params: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
+}
+
+;;; 16-byte `std140` per-frame viewport and coordinate-system uniform block.
+public UiFrameUniforms = struct [/attr/std140] {
+    ;;; Logical viewport dimensions `[width, height]`.
+    .viewport_size: vec 2 F32 = [800.0, 600.0]
+    ;;; Analytical anti-aliasing half-width in logical pixels (`0.75 / max(scale_factor, 1.0)`).
+    .aa_px: F32 = 0.75
+    ;;; NDC vertical orientation (`-1.0` for WebGPU Y-up, `+1.0` for Vulkan Y-down).
+    .y_flip: F32 = -1.0
+}
+
+;;; Single instanced draw batch sharing one hardware scissor rectangle and bound texture.
+public UiBatch = struct {
+    ;;; Physical scissor rectangle left X coordinate in pixels.
+    .scissor_x: U32 = 0
+    ;;; Physical scissor rectangle top Y coordinate in pixels.
+    .scissor_y: U32 = 0
+    ;;; Physical scissor rectangle width in pixels.
+    .scissor_w: U32 = 0
+    ;;; Physical scissor rectangle height in pixels.
+    .scissor_h: U32 = 0
+    ;;; Bound texture handle raw ID (`0` selects the internal `GlyphAtlas` texture).
+    .texture_id: U32 = 0
+    ;;; Starting instance index inside the uploaded `UiQuadInstance` storage buffer.
+    .first_instance: U32 = 0
+    ;;; Number of quad instances rendered in this draw batch.
+    .instance_count: U32 = 0
+}
+
+;;; Per-frame rendering and atlas upload telemetry emitted by `GroutUiRenderer`.
+public UiRenderStats = struct {
+    ;;; Total `UiQuadInstance` records emitted this frame.
+    .quad_count: U32 = 0
+    ;;; Number of instanced draw batches submitted this frame.
+    .batch_count: U32 = 0
+    ;;; Number of glyph quads emitted from `GlyphRunCmd`s.
+    .glyph_quads: U32 = 0
+    ;;; Number of incremental or full `GlyphAtlas` GPU uploads performed this frame.
+    .atlas_uploads: U32 = 0
+}

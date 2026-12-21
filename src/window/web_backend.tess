@@ -75,6 +75,12 @@ public domCodeToKeyCode = fun code: ptr $R slice U8 -> wt/KeyCode with [/mem/Rea
     when /str/eql code "Enter". return wt/key_enter
     when /str/eql code "Escape". return wt/key_escape
     when /str/eql code "Tab". return wt/key_tab
+    when /str/eql code "Backspace". return wt/key_backspace
+    when /str/eql code "Delete". return wt/key_delete
+    when /str/eql code "Home". return wt/key_home
+    when /str/eql code "End". return wt/key_end
+    when /str/eql code "PageUp". return wt/key_page_up
+    when /str/eql code "PageDown". return wt/key_page_down
     when /str/eql code "ArrowUp". return wt/key_up
     when /str/eql code "ArrowDown". return wt/key_down
     when /str/eql code "ArrowLeft". return wt/key_left
@@ -82,6 +88,7 @@ public domCodeToKeyCode = fun code: ptr $R slice U8 -> wt/KeyCode with [/mem/Rea
     when /str/eql code "ShiftLeft" or /str/eql code "ShiftRight". return wt/key_shift
     when /str/eql code "ControlLeft" or /str/eql code "ControlRight". return wt/key_ctrl
     when /str/eql code "AltLeft" or /str/eql code "AltRight". return wt/key_alt
+    when /str/eql code "MetaLeft" or /str/eql code "MetaRight". return wt/key_super
     when code.len == 4, /str/startsWith code "Key".
         ch = code[3]
         when ch >= 'A', ch <= 'Z'. return wt/KeyCode ch

@@ -45,7 +45,12 @@ test window_state_input_transitions_and_effects = fun () -> () with [/ctrl/Err].
 
     ws.input.setMousePos 320.0 180.0
     ws.input.setMouseButton win/mouse_left true
-    ws.input.addScroll 0.0 -3.5
+    ws.input.addScroll 1.25 -3.5
+    ws.input.setKeyRepeat win/key_backspace
+    ws.input.pushChar 0x41
+    ws.input.pushChar 0x0645
+    /testing/expect. ws.input.isMousePressed win/mouse_left
+    /testing/expect. not ws.input.isMouseReleased win/mouse_left
 
     win/runWithWindowState @ws. fun ().
         sz = win/windowSize ()
@@ -57,18 +62,31 @@ test window_state_input_transitions_and_effects = fun () -> () with [/ctrl/Err].
         /testing/expectEqual (U32 1200) fb[1]
         /testing/expect. win/GroutWindow.contentScale () == 2.0
         /testing/expect. win/isKeyDown win/key_space
+        /testing/expect. win/isKeyRepeated win/key_backspace
         /testing/expect. win/isMouseDown win/mouse_left
         /testing/expect. not win/isMouseDown win/mouse_right
         /testing/expect. mp[0] == 320.0 and mp[1] == 180.0
+        /testing/expect. win/scrollX () == 1.25
         /testing/expect. win/scrollY () == -3.5
+        /testing/expectEqual (U32 2) (win/charCount ())
+        /testing/expectEqual (U32 0x41) (win/charAt 0)
+        /testing/expectEqual (U32 0x0645) (win/charAt 1)
 
         win/GroutWindow.setTitle "Updated Title"
+        win/setCursorShape .text
+        win/setClipboardText "Slate Clip"
+        cbuf = local [U8 0] ** 32
+        clen = win/clipboardText cbuf[0 ..< 32]
+        /testing/expectEqual (U32 10) clen
+        /testing/expect. /str/eql cbuf[0 ..< 10] "Slate Clip"
+
         win/GroutWindow.pollEvents ()
         /testing/expect. not win/GroutWindow.shouldClose ()
         win/GroutWindow.requestClose ()
         /testing/expect. win/GroutWindow.shouldClose ()
 
     /testing/expect. ws.title.eqlSlice "Updated Title"
+    /testing/expect. ws.cursor_shape == .text
     /testing/expectEqual (U64 1) ws.poll_count
     /testing/expect. ws.should_close
 
@@ -91,6 +109,13 @@ test window_meta_world_sync_and_web_canvas_helpers = fun () -> () with [
 
         /testing/expectEqual win/key_w (win/domCodeToKeyCode "KeyW")
         /testing/expectEqual win/key_space (win/domCodeToKeyCode "Space")
+        /testing/expectEqual win/key_backspace (win/domCodeToKeyCode "Backspace")
+        /testing/expectEqual win/key_delete (win/domCodeToKeyCode "Delete")
+        /testing/expectEqual win/key_home (win/domCodeToKeyCode "Home")
+        /testing/expectEqual win/key_end (win/domCodeToKeyCode "End")
+        /testing/expectEqual win/key_page_up (win/domCodeToKeyCode "PageUp")
+        /testing/expectEqual win/key_page_down (win/domCodeToKeyCode "PageDown")
+        /testing/expectEqual win/key_super (win/domCodeToKeyCode "MetaLeft")
         /testing/expectEqual win/key_up (win/domCodeToKeyCode "ArrowUp")
         /testing/expectEqual win/key_3 (win/domCodeToKeyCode "Digit3")
         /testing/expectEqual win/key_unknown (win/domCodeToKeyCode "UnknownKey")

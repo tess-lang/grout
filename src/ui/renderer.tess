@@ -1,0 +1,768 @@
+;;; Freestanding portable Slate UI renderer (`GroutUiRenderer`) and `/grout/window` input bridge
+;;; (`GroutUiInputBridge`) implemented over Layer 2 `GroutGfx`, `GroutWindow`, and `GroutInput`.
+;;;
+;;; Runs identically on `native` hosts (including `GfxRecorder` and `VulkanGfxBackend`) and
+;;; `wasm32` browser hosts (`WebGpuGfxHost` + `naga.wasm` -> WGSL).
+
+gfx = ~/gfx
+win = ~/window
+ut = ~/ui/types
+ush = ~/ui/shader
+sc = /slate/core
+st = /slate/text
+sf = /slate/font
+
+private ColorVec = fun c: sc/Color -> vec 4 F32.
+    [c[0], c[1], c[2], c[3]]
+
+private mapCursorToGrout = fun c: sc/CursorShape -> win/CursorShape.
+    match c.
+        .default => .default
+        .pointer => .pointer
+        .text => .text
+        .resize_ew => .resize_ew
+        .resize_ns => .resize_ns
+        .grab => .grab
+        .grabbing => .grabbing
+        .not_allowed => .not_allowed
+
+private CachedTexBindGroup = struct {
+    .texture_id: U32 = 0
+    .bind_group: gfx/BindGroupHandle = gfx/BindGroupHandle.invalid
+}
+
+private OwnedFontBytes = fun R: Region -> Type. /mem/ArrayList R U8
+
+;;; Input bridge translating `GroutWindow` + `GroutInput` into `/slate/core/FrameInput` and applying `FrameOutput`.
+public GroutUiInputBridge = newtype struct {
+    ;;; Previous frame's mouse button bitmask for edge-triggered press/release synthesis.
+    .prev_mouse_buttons: U8 = 0
+    ;;; Last requested cursor shape to avoid redundant host cursor calls.
+    .last_cursor: sc/CursorShape = .default
+    ;;; `true` when the previous frame requested incoming clipboard paste bytes.
+    .pending_paste: Bool = false
+    ;;; Logical pixel multiplier applied to wheel scroll deltas.
+    .scroll_scale: F32 = 32.0
+} with
+    ;;; Create a new `GroutUiInputBridge` with default desktop/web scroll scaling (`32 px/step`).
+    init = fun () -> Self. Self{}
+
+    ;;; Populate `out` with the current frame's viewport, pointer, scroll, key, char, and clipboard state.
+    pollFrameInput = fun
+        self: ptr $Rs Self
+        dt: F32
+        out: ptr $Ro sc/FrameInput
+    -> () with [
+        win/GroutWindow
+        win/GroutInput
+        /mem/ReadWrite Rs
+        /mem/ReadWrite Ro
+    ].
+        out.nextFrame dt
+        w = win/GroutWindow.width ()
+        h = win/GroutWindow.height ()
+        out.viewport_w <- if w > 0. /refl/convert F32 w else 1.0
+        out.viewport_h <- if h > 0. /refl/convert F32 h else 1.0
+        sc_f = win/GroutWindow.contentScale ()
+        out.scale_factor <- if sc_f > 0.0. sc_f else 1.0
+
+        mx = win/GroutInput.mouseX ()
+        my = win/GroutInput.mouseY ()
+        out.setPointer mx my
+
+        cur_mb = local U8 0
+        bi = local U8 0
+        while bi < 3.
+            down = win/GroutInput.isMouseDown bi
+            bit = U8 1 bshl bi
+            when down. cur_mb <- cur_mb bor bit
+            was_down = self.prev_mouse_buttons band bit != 0
+            when down, not was_down. out.pressMouse bi
+            when not down, was_down. out.releaseMouse bi
+            bi <- bi + 1
+        out.mouse_down <- cur_mb
+        self.prev_mouse_buttons <- cur_mb
+
+        sx = win/GroutInput.scrollX ()
+        sy = win/GroutInput.scrollY ()
+        out.scroll_dx <- sx * self.scroll_scale
+        out.scroll_dy <- sy * self.scroll_scale
+
+        mods = local sc/Modifiers.none
+        when win/GroutInput.isKeyDown win/key_shift.
+            mods <- mods.withBit sc/Modifiers.bit_shift
+        when win/GroutInput.isKeyDown win/key_ctrl.
+            mods <- mods.withBit sc/Modifiers.bit_ctrl
+        when win/GroutInput.isKeyDown win/key_alt.
+            mods <- mods.withBit sc/Modifiers.bit_alt
+        when win/GroutInput.isKeyDown win/key_super.
+            mods <- mods.withBit sc/Modifiers.bit_super
+        out.modifiers <- mods
+
+        ;; Forward freshly pressed and OS-repeated navigation, editing, and shortcut keys.
+        ui_keys = local (array 18 U16) [
+            win/key_backspace
+            win/key_tab
+            win/key_enter
+            win/key_escape
+            win/key_space
+            win/key_a
+            win/key_c
+            win/key_v
+            win/key_x
+            win/key_delete
+            win/key_up
+            win/key_down
+            win/key_left
+            win/key_right
+            win/key_home
+            win/key_end
+            win/key_page_up
+            win/key_page_down
+        ]
+        ki = local USize 0
+        while ki < 18.
+            k = ui_keys[ki]
+            pressed = win/GroutInput.isKeyPressed k
+            repeated = win/GroutInput.isKeyRepeated k
+            when pressed or repeated.
+                out.pushKey k true (repeated and not pressed) mods
+            ki <- ki + 1
+
+        ;; Forward queued typed UTF-32 Unicode scalar values.
+        cc = win/GroutInput.charCount ()
+        ci = local U32 0
+        while ci < cc.
+            cp = win/GroutInput.charAt ci
+            when cp != 0. out.pushChar cp
+            ci <- ci + 1
+
+        ;; Populate clipboard paste buffer on `Ctrl+V` or explicit widget paste request.
+        ctrl_v = mods.ctrl () and win/GroutInput.isKeyPressed win/key_v
+        when self.pending_paste or ctrl_v.
+            self.pending_paste <- false
+            clip_buf = local [U8 0] ** 256
+            got = win/GroutWindow.clipboardText clip_buf[0 ..< 256]
+            when got > 0.
+                n = /math/min (USize got) (USize 256)
+                out.setPasteText clip_buf[0 ..< n]
+
+    ;;; Apply Slate's `FrameOutput` cursor shape, clipboard copy, and paste request hints via `GroutWindow`.
+    applyFrameOutput = fun
+        self: ptr $Rs Self
+        output: ptr $Ro sc/FrameOutput
+    -> () with [
+        win/GroutWindow
+        /mem/ReadWrite Rs
+        /mem/Read Ro
+    ].
+        when output.cursor_shape != self.last_cursor.
+            self.last_cursor <- output.cursor_shape
+            win/GroutWindow.setCursorShape (mapCursorToGrout output.cursor_shape)
+        when output.clipboard_copy_len > 0.
+            win/GroutWindow.setClipboardText (output.clipboardCopySlice ())
+        when output.request_clipboard_paste.
+            self.pending_paste <- true
+
+;;; Portable Slate UI renderer over Layer 2 `GroutGfx` supporting WebGPU and Vulkan hosts.
+public GroutUiRenderer = fun R: Region -> Type. newtype struct {
+    ;;; Compiled `.spirv32` SDF UI shader handle.
+    .shader: gfx/ShaderHandle = gfx/ShaderHandle.invalid
+    ;;; Active render pipeline handle.
+    .pipeline: gfx/PipelineHandle = gfx/PipelineHandle.invalid
+    ;;; 16-byte `UiFrameUniforms` uniform buffer handle.
+    .uniform_buf: gfx/BufferHandle = gfx/BufferHandle.invalid
+    ;;; Growable storage buffer holding per-frame `UiQuadInstance` records.
+    .quad_buf: gfx/BufferHandle = gfx/BufferHandle.invalid
+    ;;; Current capacity of `quad_buf` in `UiQuadInstance` elements.
+    .quad_cap: U32 = 0
+    ;;; Single-channel `r8_unorm` GPU glyph atlas texture handle.
+    .atlas_tex: gfx/TextureHandle = gfx/TextureHandle.invalid
+    ;;; Linear clamp-to-edge sampler used for SDF glyphs and custom image quads.
+    .linear_samp: gfx/SamplerHandle = gfx/SamplerHandle.invalid
+    ;;; Nearest clamp-to-edge sampler used for crisp 1:1 coverage glyphs and 8x8 fallback.
+    .nearest_samp: gfx/SamplerHandle = gfx/SamplerHandle.invalid
+    ;;; Cached bind group binding `(uniform_buf, quad_buf, atlas_tex, linear_samp)`.
+    .atlas_bg: gfx/BindGroupHandle = gfx/BindGroupHandle.invalid
+    ;;; Cached bind group binding `(uniform_buf, quad_buf, atlas_tex, nearest_samp)`.
+    .atlas_near_bg: gfx/BindGroupHandle = gfx/BindGroupHandle.invalid
+    ;;; Cached bind groups for custom `ImageCmd` textures.
+    .image_bgs: /mem/ArrayList R CachedTexBindGroup = (/mem/ArrayList R CachedTexBindGroup).empty
+    ;;; Skyline `R8` glyph texture atlas on CPU with dirty-rect tracking.
+    .atlas: sf/GlyphAtlas R = (sf/GlyphAtlas R){}
+    ;;; Generation counter last uploaded to `atlas_tex`.
+    .atlas_gpu_gen: U32 = 0
+    ;;; Embedded 8x8 ASCII bitmap default font storage (registered at `FontId.default`).
+    .default_font: sf/DefaultFontStorage R = (sf/DefaultFontStorage R){}
+    ;;; Owned `.ttf`/`.otf` font byte buffers kept alive for `fonts`.
+    .owned_fonts: /mem/ArrayList R (OwnedFontBytes R) = (/mem/ArrayList R (OwnedFontBytes R)).empty
+    ;;; Font registry discharging `effect TextShaper` and lazy atlas rasterization.
+    .fonts: st/FontRegistry R R = (st/FontRegistry R R).empty
+    ;;; Reusable per-frame instance staging buffer.
+    .instances: /mem/ArrayList R ut/UiQuadInstance = (/mem/ArrayList R ut/UiQuadInstance).empty
+    ;;; Reusable per-frame scissor/texture draw batch list.
+    .batches: /mem/ArrayList R ut/UiBatch = (/mem/ArrayList R ut/UiBatch).empty
+    ;;; Reusable logical scissor clip stack.
+    .clip_stack: /mem/ArrayList R sc/Rect = (/mem/ArrayList R sc/Rect).empty
+    ;;; Reusable contiguous scratch buffer for incremental `GlyphAtlas` sub-rect uploads.
+    .dirty_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    ;;; NDC Y-axis orientation (`-1.0` for WebGPU Y-up default, `+1.0` for Vulkan Y-down).
+    .y_flip: F32 = -1.0
+    ;;; Telemetry from the most recent `renderFrame` / `uploadAndPrepare`.
+    .last_stats: ut/UiRenderStats = ut/UiRenderStats{}
+    ;;; `true` once GPU resources have been created.
+    .initialized: Bool = false
+} with
+    ;;; Initialize GPU pipeline, buffers, `r8_unorm` glyph atlas texture, and embedded default font.
+    init = fun initial_quad_cap: U32 -> Self with [
+        gfx/GroutGfx
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        cap = /math/max (U32 256) initial_quad_cap
+        out = local Self{ .y_flip = -1.0 }
+        unwind defer out.deinit ()
+
+        out.atlas <- (sf/GlyphAtlas R).init 512 2048
+        out.default_font <- (sf/DefaultFontStorage R).build ()
+        _ = out.fonts.registerBaked (out.default_font.asBakedFont ())
+
+        out.shader <- gfx/registerShaderBlob ush/ui_shader
+        out.pipeline <- gfx/GroutGfx.createRenderPipeline gfx/RenderPipelineDesc{
+            .shader = out.shader
+            .color_format = .surface_preferred
+            .topology = .triangle_list
+            .blend = .premultiplied
+            .cull = .none
+        }
+        out.uniform_buf <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
+            .size_bytes = /instr/castWrap U32 (/refl/sizeOf ut/UiFrameUniforms)
+            .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
+        }
+        out.quad_cap <- cap
+        out.quad_buf <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
+            .size_bytes = cap * /instr/castWrap U32 (/refl/sizeOf ut/UiQuadInstance)
+            .usage = gfx/buf_usage_storage bor gfx/buf_usage_copy_dst
+        }
+        out.linear_samp <- gfx/GroutGfx.createSampler gfx/SamplerDesc{
+            .min_filter = .linear
+            .mag_filter = .linear
+            .address_u = .clamp_to_edge
+            .address_v = .clamp_to_edge
+        }
+        out.nearest_samp <- gfx/GroutGfx.createSampler gfx/SamplerDesc{
+            .min_filter = .nearest
+            .mag_filter = .nearest
+            .address_u = .clamp_to_edge
+            .address_v = .clamp_to_edge
+        }
+        out.atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
+            .width = out.atlas.width
+            .height = out.atlas.height
+            .format = .r8_unorm
+            .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
+        }
+        out.atlas_gpu_gen <- out.atlas.generation
+        out.rebuildAtlasBindGroup ()
+        out.initialized <- true
+        out
+
+    ;;; Release all GPU handles and CPU buffers owned by this renderer.
+    deinit = fun self: ptr $Rs Self -> () with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+    ].
+        self.destroyImageBindGroups ()
+        when self.atlas_near_bg.isValid ().
+            gfx/GroutGfx.destroyBindGroup self.atlas_near_bg
+            self.atlas_near_bg <- gfx/BindGroupHandle.invalid
+        when self.atlas_bg.isValid ().
+            gfx/GroutGfx.destroyBindGroup self.atlas_bg
+            self.atlas_bg <- gfx/BindGroupHandle.invalid
+        when self.atlas_tex.isValid ().
+            gfx/GroutGfx.destroyTexture self.atlas_tex
+            self.atlas_tex <- gfx/TextureHandle.invalid
+        when self.nearest_samp.isValid ().
+            gfx/GroutGfx.destroySampler self.nearest_samp
+            self.nearest_samp <- gfx/SamplerHandle.invalid
+        when self.linear_samp.isValid ().
+            gfx/GroutGfx.destroySampler self.linear_samp
+            self.linear_samp <- gfx/SamplerHandle.invalid
+        when self.quad_buf.isValid ().
+            gfx/GroutGfx.destroyBuffer self.quad_buf
+            self.quad_buf <- gfx/BufferHandle.invalid
+        when self.uniform_buf.isValid ().
+            gfx/GroutGfx.destroyBuffer self.uniform_buf
+            self.uniform_buf <- gfx/BufferHandle.invalid
+        when self.pipeline.isValid ().
+            gfx/GroutGfx.destroyPipeline self.pipeline
+            self.pipeline <- gfx/PipelineHandle.invalid
+        when self.shader.isValid ().
+            gfx/GroutGfx.destroyShader self.shader
+            self.shader <- gfx/ShaderHandle.invalid
+
+        self.image_bgs.deinit ()
+        self.instances.deinit ()
+        self.batches.deinit ()
+        self.clip_stack.deinit ()
+        self.dirty_buf.deinit ()
+        self.fonts.deinit ()
+        osl = self.owned_fonts.slice ()
+        i = local USize 0
+        while i < osl.len.
+            osl[i].deinit ()
+            i <- i + 1
+        self.owned_fonts.deinit ()
+        self.default_font.deinit ()
+        self.atlas.deinit ()
+        self.initialized <- false
+
+    ;;; Copy `ttf_bytes` into owned storage, parse the TrueType/OpenType face, and register it.
+    loadTtfBytes = fun self: ptr $Rs Self, ttf_bytes: ptr $Rb slice U8 -> st/FontId
+        with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            owned = local (OwnedFontBytes R).empty
+            unwind defer owned.deinit ()
+            owned.appendSlice ttf_bytes
+            self.owned_fonts.append owned
+            idx = self.owned_fonts.len () - 1
+            stored_sl = (self.owned_fonts.getPtr idx catch unreachable).slice ()
+            face = (sf/FontFace R).parse stored_sl 0 orelse /ctrl/fail 'InvalidFont "failed to parse TTF/OTF font"
+            self.fonts.registerTtf face
+
+    ;;; Discharge `effect TextShaper` against this renderer's `FontRegistry`.
+    runTextShaper = fun
+        self: ptr $Rs Self
+        body: fun () -> $O with [st/TextShaper, ...$Rest]
+    -> O with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
+        (@self.fonts).run body
+
+    private destroyImageBindGroups = fun self: ptr $Rs Self -> () with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/Read R
+    ].
+        sl = self.image_bgs.slice ()
+        i = local USize 0
+        while i < sl.len.
+            when sl[i].bind_group.isValid ().
+                gfx/GroutGfx.destroyBindGroup sl[i].bind_group
+            i <- i + 1
+        self.image_bgs.clear ()
+
+    private makeBindGroupForTex = fun
+        self: ptr $Rs Self
+        tex: gfx/TextureHandle
+        samp: gfx/SamplerHandle
+    -> gfx/BindGroupHandle
+        with [gfx/GroutGfx, /mem/Read Rs].
+            entries = local [
+                gfx/BindEntry{
+                    .binding = 0
+                    .kind = .uniform_buffer
+                    .resource_id = self.uniform_buf.raw ()
+                    .offset = 0
+                    .size = /instr/castWrap U32 (/refl/sizeOf ut/UiFrameUniforms)
+                }
+                gfx/BindEntry{
+                    .binding = 1
+                    .kind = .storage_buffer
+                    .resource_id = self.quad_buf.raw ()
+                    .offset = 0
+                    .size = self.quad_cap * /instr/castWrap U32 (/refl/sizeOf ut/UiQuadInstance)
+                }
+                gfx/BindEntry{
+                    .binding = 2
+                    .kind = .sampled_texture
+                    .resource_id = tex.raw ()
+                }
+                gfx/BindEntry{
+                    .binding = 3
+                    .kind = .sampler
+                    .resource_id = samp.raw ()
+                }
+            ]
+            gfx/GroutGfx.createBindGroup 0 entries[0 ..< 4]
+
+    private rebuildAtlasBindGroup = fun self: ptr $Rs Self -> () with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/Read R
+    ].
+        self.destroyImageBindGroups ()
+        when self.atlas_near_bg.isValid ().
+            gfx/GroutGfx.destroyBindGroup self.atlas_near_bg
+        when self.atlas_bg.isValid ().
+            gfx/GroutGfx.destroyBindGroup self.atlas_bg
+        self.atlas_bg <- self.makeBindGroupForTex self.atlas_tex self.linear_samp
+        self.atlas_near_bg <- self.makeBindGroupForTex self.atlas_tex self.nearest_samp
+
+    private bindGroupForTexture = fun self: ptr $Rs Self, texture_id: U32 -> gfx/BindGroupHandle
+        with [gfx/GroutGfx, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            when texture_id == 0.
+                return self.atlas_near_bg
+            when texture_id == self.atlas_tex.raw ().
+                return self.atlas_bg
+            sl = self.image_bgs.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].texture_id == texture_id. return sl[i].bind_group
+                i <- i + 1
+            bg = self.makeBindGroupForTex (gfx/TextureHandle texture_id) self.linear_samp
+            self.image_bgs.append CachedTexBindGroup{
+                .texture_id = texture_id
+                .bind_group = bg
+            }
+            bg
+
+    private ensureQuadCapacity = fun self: ptr $Rs Self, needed: U32 -> () with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/Read R
+    ].
+        when needed <= self.quad_cap. return
+        new_cap = local self.quad_cap
+        while new_cap < needed.
+            new_cap <- new_cap * 2
+        when self.quad_buf.isValid ().
+            gfx/GroutGfx.destroyBuffer self.quad_buf
+        self.quad_cap <- new_cap
+        self.quad_buf <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
+            .size_bytes = new_cap * /instr/castWrap U32 (/refl/sizeOf ut/UiQuadInstance)
+            .usage = gfx/buf_usage_storage bor gfx/buf_usage_copy_dst
+        }
+        self.rebuildAtlasBindGroup ()
+
+    private physicalScissor = fun
+        r: sc/Rect
+        scale_factor: F32
+        fb_w: U32
+        fb_h: U32
+    -> array 4 U32.
+        sf = if scale_factor > 0.0. scale_factor else 1.0
+        x0_f = /math/clamp (/math/floor (r.x * sf)) 0.0 (/refl/convert F32 fb_w)
+        y0_f = /math/clamp (/math/floor (r.y * sf)) 0.0 (/refl/convert F32 fb_h)
+        x1_f = /math/clamp (/math/ceil ((r.x + r.w) * sf)) x0_f (/refl/convert F32 fb_w)
+        y1_f = /math/clamp (/math/ceil ((r.y + r.h) * sf)) y0_f (/refl/convert F32 fb_h)
+        x0 = /instr/floatToIntSat U32 x0_f
+        y0 = /instr/floatToIntSat U32 y0_f
+        x1 = /instr/floatToIntSat U32 x1_f
+        y1 = /instr/floatToIntSat U32 y1_f
+        [x0, y0, x1 - x0, y1 - y0]
+
+    private pushQuad = fun
+        self: ptr $Rs Self
+        inst: ut/UiQuadInstance
+        tex_id: U32
+        sc_x: U32
+        sc_y: U32
+        sc_w: U32
+        sc_h: U32
+    -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when sc_w == 0 or sc_h == 0. return
+        idx = /instr/castWrap U32 (self.instances.len ())
+        self.instances.append inst
+        blen = self.batches.len ()
+        when blen > 0.
+            bp = self.batches.getPtr (blen - 1) catch unreachable
+            same_state = bp.texture_id == tex_id
+                and bp.scissor_x == sc_x
+                and bp.scissor_y == sc_y
+                and bp.scissor_w == sc_w
+                and bp.scissor_h == sc_h
+            when same_state.
+                bp.instance_count <- bp.instance_count + 1
+                return
+        self.batches.append ut/UiBatch{
+            .scissor_x = sc_x
+            .scissor_y = sc_y
+            .scissor_w = sc_w
+            .scissor_h = sc_h
+            .texture_id = tex_id
+            .first_instance = idx
+            .instance_count = 1
+        }
+
+    private syncAtlasToGpu = fun self: ptr $Rs Self -> U32 with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        when self.atlas.generation != self.atlas_gpu_gen.
+            when self.atlas_tex.isValid ().
+                gfx/GroutGfx.destroyTexture self.atlas_tex
+            self.atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
+                .width = self.atlas.width
+                .height = self.atlas.height
+                .format = .r8_unorm
+                .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
+            }
+            self.atlas_gpu_gen <- self.atlas.generation
+            self.rebuildAtlasBindGroup ()
+            _ = self.atlas.takeDirtyRect ()
+            gfx/GroutGfx.writeTextureRegion
+                self.atlas_tex
+                0
+                0
+                self.atlas.width
+                self.atlas.height
+                self.atlas.width
+                (self.atlas.pixelSlice ())
+            return 1
+
+        dirty = self.atlas.takeDirtyRect () orelse return 0
+        when dirty.w == 0 or dirty.h == 0. return 0
+
+        ;; Pack the dirty sub-rectangle tightly into `dirty_buf` for minimal GPU transfer.
+        self.dirty_buf.clear ()
+        need = USize dirty.w * USize dirty.h
+        self.dirty_buf.ensureCapacity need
+        src = self.atlas.pixelSlice ()
+        aw = USize self.atlas.width
+        row = local USize 0
+        while row < USize dirty.h.
+            src_off = (USize dirty.y + row) * aw + USize dirty.x
+            self.dirty_buf.appendSlice src[src_off ..< src_off + USize dirty.w]
+            row <- row + 1
+
+        gfx/GroutGfx.writeTextureRegion
+            self.atlas_tex
+            dirty.x
+            dirty.y
+            dirty.w
+            dirty.h
+            dirty.w
+            (self.dirty_buf.slice ())
+        1
+
+    ;;; Lower `commands` and `shaped_glyphs` into GPU buffers and upload any newly rasterized glyphs.
+    uploadAndPrepare = fun
+        self: ptr $Rs Self
+        viewport_w: F32
+        viewport_h: F32
+        scale_factor: F32
+        commands: ptr $Rc slice sc/RenderCommand
+        shaped_glyphs: ptr $Rg slice st/ShapedGlyph
+    -> ut/UiRenderStats with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/Read Rc
+        /mem/Read Rg
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        self.instances.clear ()
+        self.batches.clear ()
+        self.clip_stack.clear ()
+
+        vp_w = if viewport_w > 0.0. viewport_w else 1.0
+        vp_h = if viewport_h > 0.0. viewport_h else 1.0
+        sf_arg = if scale_factor > 0.0. scale_factor else 1.0
+        fb_w = gfx/GroutGfx.surfaceWidth ()
+        fb_h = gfx/GroutGfx.surfaceHeight ()
+        eff_fb_w = if fb_w > 0. fb_w else /instr/floatToIntSat U32 (vp_w * sf_arg)
+        eff_fb_h = if fb_h > 0. fb_h else /instr/floatToIntSat U32 (vp_h * sf_arg)
+        eff_sf = if eff_fb_w > 0. /refl/convert F32 eff_fb_w / vp_w else sf_arg
+
+        full_clip = sc/Rect{ .x = 0.0, .y = 0.0, .w = vp_w, .h = vp_h }
+        self.clip_stack.append full_clip
+        sc_cur = local physicalScissor full_clip eff_sf eff_fb_w eff_fb_h
+        glyph_quads = local U32 0
+
+        ci = local USize 0
+        while ci < commands.len.
+            match commands[ci].
+                .scissor_push clip_r => do
+                    top = (self.clip_stack.slice ())[self.clip_stack.len () - 1]
+                    inter = top.intersect clip_r
+                    self.clip_stack.append inter
+                    sc_cur <- physicalScissor inter eff_sf eff_fb_w eff_fb_h
+                .scissor_pop => do
+                    when self.clip_stack.len () > 1.
+                        self.clip_stack.truncate (self.clip_stack.len () - 1)
+                    top = (self.clip_stack.slice ())[self.clip_stack.len () - 1]
+                    sc_cur <- physicalScissor top eff_sf eff_fb_w eff_fb_h
+                .rect rc => do
+                    ;; Emit analytical soft drop shadow quad behind the rectangle when requested.
+                    when rc.shadow_blur > 0.01 and rc.shadow_color[3] > 0.001.
+                        expand = rc.shadow_blur * 2.5
+                        sx = rc.bounds.x + rc.shadow_offset[0]
+                        sy = rc.bounds.y + rc.shadow_offset[1]
+                        sq = ut/UiQuadInstance{
+                            .rect = [sx - expand, sy - expand, rc.bounds.w + expand * 2.0, rc.bounds.h + expand * 2.0]
+                            .uv = [sx, sy, rc.bounds.w, rc.bounds.h]
+                            .fill = ColorVec rc.shadow_color
+                            .corner_radii = ColorVec rc.corner_radii
+                            .params = [0.0, rc.shadow_blur, 0.0, ut/kind_shadow]
+                        }
+                        self.pushQuad sq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+
+                    bl = rc.border_widths[0]
+                    bt = rc.border_widths[1]
+                    br = rc.border_widths[2]
+                    bb = rc.border_widths[3]
+                    has_border = (bl > 0.0 or bt > 0.0 or br > 0.0 or bb > 0.0) and rc.border_color[3] > 0.001
+                    uniform_border = bl == bt and bt == br and br == bb
+
+                    when rc.fill[3] > 0.001 or (has_border and uniform_border).
+                        bw = if has_border and uniform_border. bl else 0.0
+                        rq = ut/UiQuadInstance{
+                            .rect = [rc.bounds.x, rc.bounds.y, rc.bounds.w, rc.bounds.h]
+                            .fill = ColorVec rc.fill
+                            .border_color = if bw > 0.0. ColorVec rc.border_color else [0.0, 0.0, 0.0, 0.0]
+                            .corner_radii = ColorVec rc.corner_radii
+                            .params = [bw, 0.0, 0.0, ut/kind_rect]
+                        }
+                        self.pushQuad rq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+
+                    ;; Emit individual crisp edge strips when border thicknesses differ per side.
+                    when has_border and not uniform_border.
+                        bc = ColorVec rc.border_color
+                        when bl > 0.0.
+                            self.pushQuad ut/UiQuadInstance{
+                                .rect = [rc.bounds.x, rc.bounds.y, bl, rc.bounds.h]
+                                .fill = bc
+                                .params = [0.0, 0.0, 0.0, ut/kind_rect]
+                            } 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                        when bt > 0.0.
+                            self.pushQuad ut/UiQuadInstance{
+                                .rect = [rc.bounds.x, rc.bounds.y, rc.bounds.w, bt]
+                                .fill = bc
+                                .params = [0.0, 0.0, 0.0, ut/kind_rect]
+                            } 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                        when br > 0.0.
+                            self.pushQuad ut/UiQuadInstance{
+                                .rect = [rc.bounds.x + rc.bounds.w - br, rc.bounds.y, br, rc.bounds.h]
+                                .fill = bc
+                                .params = [0.0, 0.0, 0.0, ut/kind_rect]
+                            } 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                        when bb > 0.0.
+                            self.pushQuad ut/UiQuadInstance{
+                                .rect = [rc.bounds.x, rc.bounds.y + rc.bounds.h - bb, rc.bounds.w, bb]
+                                .fill = bc
+                                .params = [0.0, 0.0, 0.0, ut/kind_rect]
+                            } 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                .image im => do
+                    iq = ut/UiQuadInstance{
+                        .rect = [im.bounds.x, im.bounds.y, im.bounds.w, im.bounds.h]
+                        .uv = im.uv
+                        .fill = ColorVec im.tint
+                        .corner_radii = ColorVec im.corner_radii
+                        .params = [0.0, 0.0, 0.0, ut/kind_image]
+                    }
+                    self.pushQuad iq im.texture_id sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                .glyph_run gr => do
+                    pen_x = local gr.origin[0]
+                    base_y = gr.origin[1]
+                    start = USize gr.glyph_offset
+                    end_i = /math/min (start + USize gr.glyph_count) shaped_glyphs.len
+                    col_v = ColorVec gr.color
+                    is_baked_default = gr.font_id == st/FontId.default
+                    gi = local start
+                    while gi < end_i.
+                        g = shaped_glyphs[gi]
+                        phys_x = (pen_x + g.x_offset) * eff_sf
+                        q4_x = /math/round (phys_x * 4.0)
+                        int_x = /math/floor (q4_x * 0.25)
+                        sub_bin = /instr/floatToIntSat U8 (q4_x - int_x * 4.0)
+                        when self.fonts.ensureGlyphInAtlasSubpixel @self.atlas gr.font_id g.glyph_id gr.font_size eff_sf sub_bin is val rg.
+                            when rg.entry.rect.w > 0 and rg.entry.rect.h > 0.
+                                qw = /refl/convert F32 rg.entry.rect.w * rg.px_scale
+                                qh = /refl/convert F32 rg.entry.rect.h * rg.px_scale
+                                snap_1to1 = not rg.entry.is_sdf and not is_baked_default
+                                qx = if snap_1to1.
+                                    (int_x + /refl/convert F32 rg.entry.bearing_x) / eff_sf
+                                else
+                                    pen_x + g.x_offset + /refl/convert F32 rg.entry.bearing_x * rg.px_scale
+                                qy = if snap_1to1.
+                                    (/math/round ((base_y - g.y_offset) * eff_sf) - /refl/convert F32 rg.entry.bearing_y) / eff_sf
+                                else
+                                    base_y - g.y_offset - /refl/convert F32 rg.entry.bearing_y * rg.px_scale
+                                gk = if rg.entry.is_sdf. ut/kind_sdf_glyph else ut/kind_alpha_glyph
+                                gtex = if rg.entry.is_sdf. self.atlas_tex.raw () else U32 0
+                                gq = ut/UiQuadInstance{
+                                    .rect = [qx, qy, qw, qh]
+                                    .uv = rg.uv
+                                    .fill = col_v
+                                    .params = [0.0, 0.0, 0.12, gk]
+                                }
+                                self.pushQuad gq gtex sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                                glyph_quads <- glyph_quads + 1
+                        pen_x <- pen_x + g.x_advance
+                        gi <- gi + 1
+                .custom _ => ()
+            ci <- ci + 1
+
+        uploads = self.syncAtlasToGpu ()
+
+        ;; Upload viewport uniforms and packed instance array.
+        u = ut/UiFrameUniforms{
+            .viewport_size = [vp_w, vp_h]
+            .aa_px = 0.75 / /math/max eff_sf 1.0
+            .y_flip = self.y_flip
+        }
+        gfx/writeUniform self.uniform_buf 0 u
+
+        inst_sl = self.instances.slice ()
+        when inst_sl.len > 0.
+            self.ensureQuadCapacity (/instr/castWrap U32 inst_sl.len)
+            inst_bytes = /unsafe/eraseAction (/mem/sliceAsBytes inst_sl)
+            gfx/GroutGfx.writeBuffer self.quad_buf 0 inst_bytes
+
+        stats = ut/UiRenderStats{
+            .quad_count = /instr/castWrap U32 inst_sl.len
+            .batch_count = /instr/castWrap U32 (self.batches.len ())
+            .glyph_quads = glyph_quads
+            .atlas_uploads = uploads
+        }
+        self.last_stats <- stats
+        stats
+
+    ;;; Encode all prepared scissor/texture draw batches into an already-open `GroutGfx` render pass.
+    drawPrepared = fun self: ptr $Rs Self -> () with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        bsl = self.batches.slice ()
+        when bsl.len == 0. return
+        gfx/GroutGfx.setPipeline self.pipeline
+        bi = local USize 0
+        while bi < bsl.len.
+            b = bsl[bi]
+            when b.instance_count > 0.
+                bg = self.bindGroupForTexture b.texture_id
+                gfx/GroutGfx.setBindGroup 0 bg
+                gfx/GroutGfx.setScissorRect b.scissor_x b.scissor_y b.scissor_w b.scissor_h
+                gfx/GroutGfx.draw 6 b.instance_count 0 b.first_instance
+            bi <- bi + 1
+
+    ;;; Prepare GPU uploads, open a render pass over `pass_desc`, and render all Slate UI batches.
+    renderFrame = fun
+        self: ptr $Rs Self
+        pass_desc: gfx/RenderPassDesc
+        viewport_w: F32
+        viewport_h: F32
+        scale_factor: F32
+        commands: ptr $Rc slice sc/RenderCommand
+        shaped_glyphs: ptr $Rg slice st/ShapedGlyph
+    -> ut/UiRenderStats with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/Read Rc
+        /mem/Read Rg
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        stats = self.uploadAndPrepare viewport_w viewport_h scale_factor commands shaped_glyphs
+        gfx/withRenderPass pass_desc. fun ().
+            self.drawPrepared ()
+        stats

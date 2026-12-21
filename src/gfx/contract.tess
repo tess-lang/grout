@@ -194,6 +194,8 @@ public BlendMode = enum [/attr/backing U8] {
     .alpha = 1
     ;;; Additive blending (`src_alpha`, `1`).
     .additive = 2
+    ;;; Premultiplied alpha blending (`1`, `1 - src_alpha`).
+    .premultiplied = 3
 }
 
 ;;; Face culling mode for render pipelines.
@@ -355,6 +357,16 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
     ;;; Upload tightly packed RGBA/texel `pixels` into `handle`.
     writeTexture : fun handle: TextureHandle, width: U32, height: U32, pixels: ptr $R slice U8 -> ()
         with [/mem/Read R]
+    ;;; Upload a sub-rectangle `(x, y, width, height)` of texel `pixels` with row stride `bytes_per_row` into `handle`.
+    writeTextureRegion : fun
+        handle: TextureHandle
+        x: U32
+        y: U32
+        width: U32
+        height: U32
+        bytes_per_row: U32
+        pixels: ptr $R slice U8
+    -> () with [/mem/Read R]
     ;;; Release a GPU texture handle.
     destroyTexture : fun handle: TextureHandle -> ()
     ;;; Create a GPU texture sampler matching `desc`.
@@ -387,6 +399,8 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
         with [/mem/Read R]
     ;;; Bind vertex buffer `buffer` at input `slot` starting at byte `offset`.
     setVertexBuffer : fun slot: U32, \buffer: BufferHandle, offset: U32 -> ()
+    ;;; Restrict fragment rasterization to physical pixel rectangle `(x, y, width, height)` inside the active render pass.
+    setScissorRect : fun x: U32, y: U32, width: U32, height: U32 -> ()
     ;;; Issue a non-indexed instanced draw call inside the active render pass.
     draw : fun vertex_count: U32, instance_count: U32, first_vertex: U32, first_instance: U32 -> ()
     ;;; Close the active render pass.
@@ -515,6 +529,8 @@ public RecordedCommandKind = enum [/attr/backing U8] {
     .dispatch = 8
     ;;; `endComputePass` command.
     .end_compute_pass = 9
+    ;;; `setScissorRect` command (`arg0=x`, `arg1=y`, `arg2=width`, `arg3=height`).
+    .set_scissor_rect = 10
 }
 
 ;;; Compact recorded render or compute pass command entry.
@@ -565,10 +581,13 @@ public GfxRecorder = fun RM: Region -> Type.
         .next_bind_group_id: U32 = 1
         ;;; Aggregate resource and pass counters.
         .textures_created: U32 = 0
+        .texture_region_writes: U32 = 0
+        .texture_bytes_written: U64 = 0
         .samplers_created: U32 = 0
         .bind_groups_created: U32 = 0
         .draw_count: U32 = 0
         .dispatch_count: U32 = 0
+        .scissor_count: U32 = 0
         .in_render_pass: Bool = false
         .in_compute_pass: Bool = false
     } with
@@ -593,6 +612,8 @@ public GfxRecorder = fun RM: Region -> Type.
             self.commands.clear ()
             self.draw_count <- 0
             self.dispatch_count <- 0
+            self.scissor_count <- 0
+            self.texture_region_writes <- 0
 
         ;;; Look up a recorded shader by `handle`.
         findShaderPtr = fun self: ptr $Rs Self, handle: ShaderHandle -> opt ptr RM RecordedShader
@@ -712,7 +733,11 @@ public runWithGfxRecorder = fun
             rec.next_texture_id <- rec.next_texture_id + 1
             rec.textures_created <- rec.textures_created + 1
             h
-        GroutGfx.writeTexture _handle _w _h _pixels => ()
+        GroutGfx.writeTexture _handle _w _h pixels => do
+            rec.texture_bytes_written <- rec.texture_bytes_written + U64 pixels.len
+        GroutGfx.writeTextureRegion _handle _x _y _w _h _bpr pixels => do
+            rec.texture_region_writes <- rec.texture_region_writes + 1
+            rec.texture_bytes_written <- rec.texture_bytes_written + U64 pixels.len
         GroutGfx.destroyTexture _handle => ()
         GroutGfx.createSampler _desc => do
             h = SamplerHandle rec.next_sampler_id
@@ -787,6 +812,15 @@ public runWithGfxRecorder = fun
                 .arg0 = slot
                 .arg1 = buf.raw ()
                 .arg2 = offset
+            }
+        GroutGfx.setScissorRect x y w h => do
+            rec.scissor_count <- rec.scissor_count + 1
+            rec.commands.append RecordedCommand{
+                .kind = .set_scissor_rect
+                .arg0 = x
+                .arg1 = y
+                .arg2 = w
+                .arg3 = h
             }
         GroutGfx.draw vc ic fv fi => do
             rec.draw_count <- rec.draw_count + 1

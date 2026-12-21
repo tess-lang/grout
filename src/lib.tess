@@ -13,3 +13,4 @@ public app = ~/app
 public reload = ~/reload
 public gfx = ~/gfx
 public window = ~/window
+public ui = ~/ui

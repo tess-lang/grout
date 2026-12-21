@@ -7,6 +7,30 @@
 public GLFWmonitor = newtype Opaque
 ;;; Opaque GLFW window handle.
 public GLFWwindow = newtype Opaque
+;;; Opaque GLFW cursor handle.
+public GLFWcursor = newtype Opaque
+
+;;; C-ABI callback invoked by GLFW when a Unicode character is typed.
+public GLFWcharfun = opt ptr 'C (fun (
+    window: opt ptr 'C GLFWwindow
+    codepoint: U32
+) -> () with [/mem/ReadWrite 'C, /host/Interop])
+
+;;; C-ABI callback invoked by GLFW on key press, repeat, or release events.
+public GLFWkeyfun = opt ptr 'C (fun (
+    window: opt ptr 'C GLFWwindow
+    key: I32
+    scancode: I32
+    action: I32
+    mods: I32
+) -> () with [/mem/ReadWrite 'C, /host/Interop])
+
+;;; C-ABI callback invoked by GLFW on scroll wheel events.
+public GLFWscrollfun = opt ptr 'C (fun (
+    window: opt ptr 'C GLFWwindow
+    xoffset: F64
+    yoffset: F64
+) -> () with [/mem/ReadWrite 'C, /host/Interop])
 
 ;;; GLFW major version constant (`3`).
 public GLFW_VERSION_MAJOR : I32 = 3
@@ -116,32 +140,66 @@ public GLFW_KEY_8 : I32 = 56
 public GLFW_KEY_9 : I32 = 57
 ;;; GLFW letter `A` key code.
 public GLFW_KEY_A : I32 = 65
+;;; GLFW letter `B` key code.
+public GLFW_KEY_B : I32 = 66
+;;; GLFW letter `C` key code.
+public GLFW_KEY_C : I32 = 67
 ;;; GLFW letter `D` key code.
 public GLFW_KEY_D : I32 = 68
 ;;; GLFW letter `E` key code.
 public GLFW_KEY_E : I32 = 69
+;;; GLFW letter `F` key code.
+public GLFW_KEY_F : I32 = 70
+;;; GLFW letter `G` key code.
+public GLFW_KEY_G : I32 = 71
 ;;; GLFW letter `H` key code.
 public GLFW_KEY_H : I32 = 72
+;;; GLFW letter `I` key code.
+public GLFW_KEY_I : I32 = 73
 ;;; GLFW letter `J` key code.
 public GLFW_KEY_J : I32 = 74
 ;;; GLFW letter `K` key code.
 public GLFW_KEY_K : I32 = 75
 ;;; GLFW letter `L` key code.
 public GLFW_KEY_L : I32 = 76
+;;; GLFW letter `M` key code.
+public GLFW_KEY_M : I32 = 77
+;;; GLFW letter `N` key code.
+public GLFW_KEY_N : I32 = 78
+;;; GLFW letter `O` key code.
+public GLFW_KEY_O : I32 = 79
 ;;; GLFW letter `P` key code.
 public GLFW_KEY_P : I32 = 80
+;;; GLFW letter `Q` key code.
+public GLFW_KEY_Q : I32 = 81
 ;;; GLFW letter `R` key code.
 public GLFW_KEY_R : I32 = 82
 ;;; GLFW letter `S` key code.
 public GLFW_KEY_S : I32 = 83
+;;; GLFW letter `T` key code.
+public GLFW_KEY_T : I32 = 84
+;;; GLFW letter `U` key code.
+public GLFW_KEY_U : I32 = 85
+;;; GLFW letter `V` key code.
+public GLFW_KEY_V : I32 = 86
 ;;; GLFW letter `W` key code.
 public GLFW_KEY_W : I32 = 87
+;;; GLFW letter `X` key code.
+public GLFW_KEY_X : I32 = 88
+;;; GLFW letter `Y` key code.
+public GLFW_KEY_Y : I32 = 89
+;;; GLFW letter `Z` key code.
+public GLFW_KEY_Z : I32 = 90
 ;;; GLFW Escape key code.
 public GLFW_KEY_ESCAPE : I32 = 256
 ;;; GLFW Enter key code.
 public GLFW_KEY_ENTER : I32 = 257
 ;;; GLFW Tab key code.
 public GLFW_KEY_TAB : I32 = 258
+;;; GLFW Backspace key code.
+public GLFW_KEY_BACKSPACE : I32 = 259
+;;; GLFW Delete key code.
+public GLFW_KEY_DELETE : I32 = 261
 ;;; GLFW Right Arrow key code.
 public GLFW_KEY_RIGHT : I32 = 262
 ;;; GLFW Left Arrow key code.
@@ -150,18 +208,43 @@ public GLFW_KEY_LEFT : I32 = 263
 public GLFW_KEY_DOWN : I32 = 264
 ;;; GLFW Up Arrow key code.
 public GLFW_KEY_UP : I32 = 265
+;;; GLFW Page Up key code.
+public GLFW_KEY_PAGE_UP : I32 = 266
+;;; GLFW Page Down key code.
+public GLFW_KEY_PAGE_DOWN : I32 = 267
+;;; GLFW Home key code.
+public GLFW_KEY_HOME : I32 = 268
+;;; GLFW End key code.
+public GLFW_KEY_END : I32 = 269
 ;;; GLFW Left Shift key code.
 public GLFW_KEY_LEFT_SHIFT : I32 = 340
 ;;; GLFW Left Control key code.
 public GLFW_KEY_LEFT_CONTROL : I32 = 341
 ;;; GLFW Left Alt key code.
 public GLFW_KEY_LEFT_ALT : I32 = 342
+;;; GLFW Left Super key code.
+public GLFW_KEY_LEFT_SUPER : I32 = 343
 ;;; GLFW Right Shift key code.
 public GLFW_KEY_RIGHT_SHIFT : I32 = 344
 ;;; GLFW Right Control key code.
 public GLFW_KEY_RIGHT_CONTROL : I32 = 345
 ;;; GLFW Right Alt key code.
 public GLFW_KEY_RIGHT_ALT : I32 = 346
+;;; GLFW Right Super key code.
+public GLFW_KEY_RIGHT_SUPER : I32 = 347
+
+;;; Standard GLFW arrow cursor shape.
+public GLFW_ARROW_CURSOR : I32 = 0x00036001
+;;; Standard GLFW text I-beam cursor shape.
+public GLFW_IBEAM_CURSOR : I32 = 0x00036002
+;;; Standard GLFW pointing-hand cursor shape.
+public GLFW_POINTING_HAND_CURSOR : I32 = 0x00036004
+;;; Standard GLFW horizontal resize cursor shape.
+public GLFW_RESIZE_EW_CURSOR : I32 = 0x00036005
+;;; Standard GLFW vertical resize cursor shape.
+public GLFW_RESIZE_NS_CURSOR : I32 = 0x00036006
+;;; Standard GLFW forbidden/not-allowed cursor shape.
+public GLFW_NOT_ALLOWED_CURSOR : I32 = 0x0003600A
 
 ;;; GLFW primary mouse button (`0`).
 public GLFW_MOUSE_BUTTON_1 : I32 = 0
@@ -306,6 +389,66 @@ public glfwGetMouseButton =
 public glfwGetCursorPos =
     external "c"/"glfwGetCursorPos"
         fun window: opt ptr 'C GLFWwindow, xpos: opt ptr 'C F64, ypos: opt ptr 'C F64 -> ()
+        with [/host/Interop]
+
+;;; Create a standard system cursor for `shape` (`GLFW_*_CURSOR`).
+public glfwCreateStandardCursor =
+    external "c"/"glfwCreateStandardCursor"
+        fun shape: I32 -> opt ptr 'C GLFWcursor
+        with [/host/Interop]
+
+;;; Destroy a previously created GLFW cursor.
+public glfwDestroyCursor =
+    external "c"/"glfwDestroyCursor"
+        fun cursor: opt ptr 'C GLFWcursor -> ()
+        with [/host/Interop]
+
+;;; Bind `cursor` (or `null` for default arrow) to `window`.
+public glfwSetCursor =
+    external "c"/"glfwSetCursor"
+        fun window: opt ptr 'C GLFWwindow, cursor: opt ptr 'C GLFWcursor -> ()
+        with [/host/Interop]
+
+;;; Associate an opaque user pointer with `window`.
+public glfwSetWindowUserPointer =
+    external "c"/"glfwSetWindowUserPointer"
+        fun window: opt ptr 'C GLFWwindow, pointer: opt ptr 'C Opaque -> ()
+        with [/host/Interop]
+
+;;; Retrieve the opaque user pointer associated with `window`.
+public glfwGetWindowUserPointer =
+    external "c"/"glfwGetWindowUserPointer"
+        fun window: opt ptr 'C GLFWwindow -> opt ptr 'C Opaque
+        with [/host/Interop]
+
+;;; Register a Unicode character input callback on `window`.
+public glfwSetCharCallback =
+    external "c"/"glfwSetCharCallback"
+        fun window: opt ptr 'C GLFWwindow, callback: GLFWcharfun -> GLFWcharfun
+        with [/host/Interop]
+
+;;; Register a key transition/repeat callback on `window`.
+public glfwSetKeyCallback =
+    external "c"/"glfwSetKeyCallback"
+        fun window: opt ptr 'C GLFWwindow, callback: GLFWkeyfun -> GLFWkeyfun
+        with [/host/Interop]
+
+;;; Register a scroll wheel callback on `window`.
+public glfwSetScrollCallback =
+    external "c"/"glfwSetScrollCallback"
+        fun window: opt ptr 'C GLFWwindow, callback: GLFWscrollfun -> GLFWscrollfun
+        with [/host/Interop]
+
+;;; Set the system clipboard string to a null-terminated UTF-8 buffer.
+public glfwSetClipboardString =
+    external "c"/"glfwSetClipboardString"
+        fun window: opt ptr 'C GLFWwindow, text: opt ptr 'C buffer [/attr/sentinel 0] U8 -> ()
+        with [/host/Interop]
+
+;;; Retrieve the current system clipboard UTF-8 string, or `null` if unavailable.
+public glfwGetClipboardString =
+    external "c"/"glfwGetClipboardString"
+        fun window: opt ptr 'C GLFWwindow -> opt ptr 'C buffer [/attr/sentinel 0] U8
         with [/host/Interop]
 
 ;;; Return `GLFW_TRUE` when a Vulkan loader and ICD were dynamically found by GLFW.
