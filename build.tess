@@ -287,9 +287,9 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
     defer rt_dst.deinit ()
     copyIfStale ctx (rt_src.slice ()) (rt_dst.slice ())
 
-    naga_primary = local ctx.path "../site/deps/naga-wasm/target/wasm32-unknown-unknown/release/naga_wasm.wasm"
+    naga_primary = local ctx.path "../tess-lang.dev/deps/naga-wasm/target/wasm32-unknown-unknown/release/naga_wasm.wasm"
     defer naga_primary.deinit ()
-    naga_fallback = local ctx.path "../site/tess-out/site/playground/naga.wasm"
+    naga_fallback = local ctx.path "../tess-lang.dev/tess-out/site/playground/naga.wasm"
     defer naga_fallback.deinit ()
     naga_dst = local ctx.outPath "web-host/naga.wasm"
     defer naga_dst.deinit ()
@@ -298,7 +298,7 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
     else if /fs/exists R (naga_fallback.slice ()).
         copyIfStale ctx (naga_fallback.slice ()) (naga_dst.slice ())
     else
-        /ctrl/fail 'MissingNagaWasm "could not locate naga.wasm under site/deps/naga-wasm or site/tess-out"
+        /ctrl/fail 'MissingNagaWasm "could not locate naga.wasm under tess-lang.dev/deps/naga-wasm or tess-lang.dev/tess-out"
 
     s_nb = local ctx.path "examples/web-host/naga-bridge.mjs"
     defer s_nb.deinit ()
