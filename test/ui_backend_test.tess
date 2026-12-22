@@ -56,8 +56,8 @@ test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun () -
             defer test_ren.deinit ()
 
             /testing/expectEqual (U32 1) (rec.aliveShaderCount ())
-            ;; Both the R8 glyph atlas and the 1x1 white fallback image texture are created on init.
-            /testing/expectEqual (U32 2) rec.textures_created
+            ;; R8 glyph atlas, RGBA8 color-glyph atlas, and 1x1 white fallback image texture are created on init.
+            /testing/expectEqual (U32 3) rec.textures_created
             /testing/expectEqual (U32 1) rec.texture_region_writes
             rec.clearCommands ()
 

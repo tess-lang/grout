@@ -156,9 +156,11 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
     .batch_cap: U32 = 0
     ;;; Single-channel `r8_unorm` GPU glyph atlas texture handle.
     .atlas_tex: gfx/TextureHandle = gfx/TextureHandle.invalid
+    ;;; Multi-channel `rgba8_unorm` GPU color-glyph atlas texture handle (`COLR`/`CBDT`).
+    .color_atlas_tex: gfx/TextureHandle = gfx/TextureHandle.invalid
     ;;; 1x1 opaque white `rgba8_unorm` texture bound when an `ImageCmd` uses `texture_id == 0`.
     .white_tex: gfx/TextureHandle = gfx/TextureHandle.invalid
-    ;;; Linear clamp-to-edge sampler used for SDF glyphs and custom image quads.
+    ;;; Linear clamp-to-edge sampler used for SDF glyphs, color glyphs, and custom image quads.
     .linear_samp: gfx/SamplerHandle = gfx/SamplerHandle.invalid
     ;;; Nearest clamp-to-edge sampler used for crisp 1:1 coverage glyphs and 8x8 fallback.
     .nearest_samp: gfx/SamplerHandle = gfx/SamplerHandle.invalid
@@ -168,6 +170,10 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
     .atlas: sf/GlyphAtlas R = (sf/GlyphAtlas R){}
     ;;; Generation counter last uploaded to `atlas_tex`.
     .atlas_gpu_gen: U32 = 0
+    ;;; Skyline `RGBA8` color-glyph texture atlas on CPU with dirty-rect tracking.
+    .color_atlas: sf/GlyphAtlas R = (sf/GlyphAtlas R){}
+    ;;; Generation counter last uploaded to `color_atlas_tex`.
+    .color_atlas_gpu_gen: U32 = 0
     ;;; Embedded 8x8 ASCII bitmap default font storage (registered at `FontId.default`).
     .default_font: sf/DefaultFontStorage R = (sf/DefaultFontStorage R){}
     ;;; Owned `.ttf`/`.otf` font byte buffers kept alive for `fonts`.
@@ -205,6 +211,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         unwind defer out.deinit ()
 
         out.atlas <- (sf/GlyphAtlas R).init 512 2048
+        out.color_atlas <- (sf/GlyphAtlas R).initRgba 256 2048
         out.default_font <- (sf/DefaultFontStorage R).build ()
         _ = out.fonts.registerBaked (out.default_font.asBakedFont ())
 
@@ -241,6 +248,14 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         }
         out.atlas_gpu_gen <- out.atlas.generation
         _ = out.atlas.takeDirtyRect ()
+        out.color_atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
+            .width = out.color_atlas.width
+            .height = out.color_atlas.height
+            .format = .rgba8_unorm
+            .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
+        }
+        out.color_atlas_gpu_gen <- out.color_atlas.generation
+        _ = out.color_atlas.takeDirtyRect ()
         out.white_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
             .width = 1
             .height = 1
@@ -263,6 +278,9 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         when self.white_tex.isValid ().
             gfx/GroutGfx.destroyTexture self.white_tex
             self.white_tex <- gfx/TextureHandle.invalid
+        when self.color_atlas_tex.isValid ().
+            gfx/GroutGfx.destroyTexture self.color_atlas_tex
+            self.color_atlas_tex <- gfx/TextureHandle.invalid
         when self.atlas_tex.isValid ().
             gfx/GroutGfx.destroyTexture self.atlas_tex
             self.atlas_tex <- gfx/TextureHandle.invalid
@@ -296,11 +314,12 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
             i <- i + 1
         self.owned_fonts.deinit ()
         self.default_font.deinit ()
+        self.color_atlas.deinit ()
         self.atlas.deinit ()
         self.initialized <- false
 
-    ;;; Copy `ttf_bytes` into owned storage, parse the TrueType/OpenType face, and register it.
-    loadTtfBytes = fun self: ptr $Rs Self, ttf_bytes: ptr $Rb slice U8 -> st/FontId
+    ;;; Copy `ttf_bytes` into owned storage, parse face `face_index` (supporting `.ttc` collections), and register it.
+    loadTtfBytesFace = fun self: ptr $Rs Self, ttf_bytes: ptr $Rb slice U8, face_index: U32 -> st/FontId
         with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             owned = local (OwnedFontBytes R).empty
             do
@@ -313,23 +332,59 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                 self.owned_fonts.truncate last
             idx = self.owned_fonts.len () - 1
             stored_sl = (self.owned_fonts.getPtr idx catch unreachable).slice ()
-            face = (sf/FontFace R).parse stored_sl 0 orelse /ctrl/fail 'InvalidFont "failed to parse TTF/OTF font"
+            face = (sf/FontFace R).parse stored_sl face_index orelse /ctrl/fail 'InvalidFont "failed to parse TTF/OTF font"
             self.fonts.registerTtf face
 
-    ;;; Register Slate's bundled `IBM Plex Sans Regular` TrueType font (no host font install required).
+    ;;; Copy `ttf_bytes` into owned storage, parse the TrueType/OpenType face, and register it.
+    loadTtfBytes = fun self: ptr $Rs Self, ttf_bytes: ptr $Rb slice U8 -> st/FontId
+        with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            self.loadTtfBytesFace ttf_bytes 0
+
+    ;;; Parse and register a zero-copy `'Constant` embedded TrueType/OpenType face (`face_index` supports `.ttc`).
+    registerStaticTtf = fun self: ptr $Rs Self, ttf_bytes: ptr 'Constant slice U8, face_index: U32 -> st/FontId
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            face = (sf/FontFace 'Constant).parse ttf_bytes face_index orelse /ctrl/fail 'InvalidFont "failed to parse static TTF/OTF font"
+            self.fonts.registerStaticTtf face
+
+    ;;; Register Slate's bundled sans-serif Regular TrueType font (zero-copy `'Constant`).
     loadBundledSans = fun self: ptr $Rs Self -> st/FontId
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-            self.loadTtfBytes sf/bundled/sans_regular_ttf
+            self.registerStaticTtf sf/bundled/sans_regular_ttf 0
 
-    ;;; Register Slate's bundled `IBM Plex Sans Bold` TrueType font.
+    ;;; Register Slate's bundled sans-serif Bold TrueType font (zero-copy `'Constant`).
     loadBundledBold = fun self: ptr $Rs Self -> st/FontId
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-            self.loadTtfBytes sf/bundled/sans_bold_ttf
+            self.registerStaticTtf sf/bundled/sans_bold_ttf 0
 
-    ;;; Register Slate's bundled `IBM Plex Mono Regular` TrueType font.
+    ;;; Register Slate's bundled monospace Regular TrueType font (zero-copy `'Constant`).
     loadBundledMono = fun self: ptr $Rs Self -> st/FontId
         with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-            self.loadTtfBytes sf/bundled/mono_regular_ttf
+            self.registerStaticTtf sf/bundled/mono_regular_ttf 0
+
+    ;;; Append `fallback` to the global fallback chain.
+    addFallbackFont = fun self: ptr $Rs Self, fallback: st/FontId -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            self.fonts.addGlobalFallback fallback
+
+    ;;; Append a per-primary fallback font link.
+    addFontFallback = fun self: ptr $Rs Self, primary: st/FontId, fallback: st/FontId -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            self.fonts.addFallback primary fallback
+
+    ;;; Register a script-specific fallback font (for example `Script.arabic` or `Script.han`).
+    addScriptFallback = fun self: ptr $Rs Self, script: st/Script, fallback: st/FontId -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            self.fonts.addScriptFallback script fallback
+
+    ;;; Register a language-specific fallback font (for Han Unification tags like `JAN `, `ZHS `, `ZHT `).
+    addLanguageFallback = fun self: ptr $Rs Self, language: st/OtTag, fallback: st/FontId -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            self.fonts.addLanguageFallback language fallback
+
+    ;;; Update fallback metadata (`is_emoji`, `language`) on a registered font.
+    setFontMeta = fun self: ptr $Rs Self, font_id: st/FontId, meta: st/FontEntryMeta -> ()
+        with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+            self.fonts.setFontMeta font_id meta
 
     ;;; Discharge `effect TextShaper` against this renderer's `FontRegistry`.
     runTextShaper = fun
@@ -524,6 +579,59 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
             (self.dirty_buf.slice ())
         1
 
+    private syncColorAtlasToGpu = fun self: ptr $Rs Self -> U32 with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        when self.color_atlas.generation != self.color_atlas_gpu_gen.
+            when self.color_atlas_tex.isValid ().
+                gfx/GroutGfx.destroyTexture self.color_atlas_tex
+            self.color_atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
+                .width = self.color_atlas.width
+                .height = self.color_atlas.height
+                .format = .rgba8_unorm
+                .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
+            }
+            self.color_atlas_gpu_gen <- self.color_atlas.generation
+            self.destroyBatchBindGroups ()
+            _ = self.color_atlas.takeDirtyRect ()
+            gfx/GroutGfx.writeTextureRegion
+                self.color_atlas_tex
+                0
+                0
+                self.color_atlas.width
+                self.color_atlas.height
+                (self.color_atlas.width * 4)
+                (self.color_atlas.pixelSlice ())
+            return 1
+
+        dirty = self.color_atlas.takeDirtyRect () orelse return 0
+        when dirty.w == 0 or dirty.h == 0. return 0
+
+        self.dirty_buf.clear ()
+        row_bytes = USize dirty.w * 4
+        self.dirty_buf.ensureCapacity (row_bytes * USize dirty.h)
+        src = self.color_atlas.pixelSlice ()
+        aw_bytes = USize self.color_atlas.width * 4
+        row = local USize 0
+        while row < USize dirty.h.
+            src_off = (USize dirty.y + row) * aw_bytes + USize dirty.x * 4
+            self.dirty_buf.appendSlice src[src_off ..< src_off + row_bytes]
+            row <- row + 1
+
+        gfx/GroutGfx.writeTextureRegion
+            self.color_atlas_tex
+            dirty.x
+            dirty.y
+            dirty.w
+            dirty.h
+            (dirty.w * 4)
+            (self.dirty_buf.slice ())
+        1
+
     ;;; Lower `commands` and `shaped_glyphs` into GPU buffers and upload any newly rasterized glyphs.
     uploadAndPrepare = fun
         self: ptr $Rs Self
@@ -559,8 +667,8 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         sc_cur = local physicalScissor full_clip eff_sf eff_fb_w eff_fb_h
         glyph_quads = local U32 0
 
-        ;; Pass 1: pre-rasterize all glyphs into `atlas` and sync to GPU before quad emission so
-        ;; atlas growth or full-atlas eviction updates `atlas_tex` and every quad's UVs consistently.
+        ;; Pass 1: pre-rasterize all glyphs into `atlas` / `color_atlas` and sync to GPU before quad
+        ;; emission so atlas growth or full-atlas eviction updates textures and UVs consistently.
         retried_clear = local false
         done_preraster = local false
         while not done_preraster.
@@ -578,10 +686,11 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                         q4_x = /math/round (phys_x * 4.0)
                         int_x = /math/floor (q4_x * 0.25)
                         sub_bin = /instr/floatToIntSat U8 (q4_x - int_x * 4.0)
-                        match self.fonts.ensureGlyphInAtlasSubpixel @self.atlas gr.font_id g.glyph_id gr.font_size eff_sf sub_bin.
+                        match self.fonts.ensureGlyphInAtlasesSubpixel @self.atlas @self.color_atlas gr.font_id g.glyph_id gr.font_size eff_sf sub_bin gr.color.
                             val _ => ()
                             null => when not retried_clear.
                                 (@self.atlas).clear ()
+                                (@self.color_atlas).clear ()
                                 retried_clear <- true
                                 need_retry <- true
                                 break
@@ -591,7 +700,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                 pci <- pci + 1
             when not need_retry. done_preraster <- true
 
-        uploads = self.syncAtlasToGpu ()
+        uploads = self.syncAtlasToGpu () + self.syncColorAtlasToGpu ()
 
         ;; Pass 2: lower all render commands using finalized post-resize atlas UVs and texture handle.
         ci = local USize 0
@@ -691,7 +800,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                         q4_x = /math/round (phys_x * 4.0)
                         int_x = /math/floor (q4_x * 0.25)
                         sub_bin = /instr/floatToIntSat U8 (q4_x - int_x * 4.0)
-                        when self.fonts.ensureGlyphInAtlasSubpixel @self.atlas gr.font_id g.glyph_id gr.font_size eff_sf sub_bin is val rg.
+                        when self.fonts.ensureGlyphInAtlasesSubpixel @self.atlas @self.color_atlas gr.font_id g.glyph_id gr.font_size eff_sf sub_bin gr.color is val rg.
                             when rg.entry.rect.w > 0 and rg.entry.rect.h > 0.
                                 qw = /refl/convert F32 rg.entry.rect.w * rg.px_scale
                                 qh = /refl/convert F32 rg.entry.rect.h * rg.px_scale
@@ -704,8 +813,12 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                                     (/math/round ((base_y - g.y_offset) * eff_sf) - /refl/convert F32 rg.entry.bearing_y) / eff_sf
                                 else
                                     base_y - g.y_offset - /refl/convert F32 rg.entry.bearing_y * rg.px_scale
-                                gk = if rg.entry.is_sdf. ut/kind_sdf_glyph else ut/kind_alpha_glyph
-                                gtex = if rg.entry.is_sdf. self.atlas_tex.raw () else U32 0
+                                gk = if rg.entry.is_color. ut/kind_color_glyph
+                                    else if rg.entry.is_sdf. ut/kind_sdf_glyph
+                                    else ut/kind_alpha_glyph
+                                gtex = if rg.entry.is_color. self.color_atlas_tex.raw ()
+                                    else if rg.entry.is_sdf. self.atlas_tex.raw ()
+                                    else U32 0
                                 sdf_soft = if rg.entry.is_sdf.
                                     /math/clamp (0.75 / /math/max (4.0 * rg.px_scale * eff_sf) 1.0) 0.02 0.25
                                 else

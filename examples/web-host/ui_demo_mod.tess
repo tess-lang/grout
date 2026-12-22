@@ -145,9 +145,9 @@ private buildShowcaseUi = fun () -> () with [
     dir : sc/Direction = if g_rtl. .rtl else .ltr
     card_shadow : opt sc/ShadowDesc = if g_checked.
         {
-            .color = sc/rgba 0.0 0.0 0.0 0.32
-            .offset = [0.0, 6.0]
-            .blur = 14.0
+            .color = sc/rgba 0.0 0.0 0.0 0.55
+            .offset = [0.0, 8.0]
+            .blur = 18.0
         }
     else
         null
@@ -211,7 +211,7 @@ private buildShowcaseUi = fun () -> () with [
                                 sc/span " UI running over GroutGfx (WebGPU / WebGL2)." {}
 
                             chk = local g_checked
-                            sw/checkbox "Enable live SDF shadows" @chk { .id = "chk_shadows" }
+                            sw/checkbox "Card drop shadows" @chk { .id = "chk_shadows" }
                             g_checked <- chk
 
                             slv = local g_slider_val

@@ -85,8 +85,8 @@ public ui_shader = shader.
         ndc_x = (px_x / vp_w) * 2.0 - 1.0
         ndc_y = batch.y_flip * ((px_y / vp_h) * 2.0 - 1.0)
 
-        ;; For drop shadows (`kind >= 3.5`), forward the inner shadow box verbatim in `vs_uv`.
-        is_shadow = q.params[3] >= 3.5
+        ;; For drop shadows (`kind == kind_shadow`), forward the inner shadow box verbatim in `vs_uv`.
+        is_shadow = q.params[3] >= 3.5 and q.params[3] < 4.5
         uv_x = if is_shadow. q.uv[0] else q.uv[0] + (q.uv[2] - q.uv[0]) * cx
         uv_y = if is_shadow. q.uv[1] else q.uv[1] + (q.uv[3] - q.uv[1]) * cy
 
@@ -116,7 +116,20 @@ public ui_shader = shader.
         aa = /math/max (/math/abs fs_aa) 0.25
         kind = fs_params[3]
 
-        if kind >= 3.5.
+        if kind >= 4.5.
+            ;; Premultiplied RGBA8 color glyph (`COLR`/`CBDT`) modulated by inherited opacity.
+            op = fill[3]
+            if srgb_out.
+                a = tex[3]
+                inv_a = if a > 0.0001. 1.0 / a else 0.0
+                lr = srgbChanToLinear (tex[0] * inv_a)
+                lg = srgbChanToLinear (tex[1] * inv_a)
+                lb = srgbChanToLinear (tex[2] * inv_a)
+                out_a = /math/clamp (a * op) 0.0 1.0
+                out_color <- /math/vec4 (lr * out_a) (lg * out_a) (lb * out_a) out_a
+            else
+                out_color <- /math/vec4 (tex[0] * op) (tex[1] * op) (tex[2] * op) (tex[3] * op)
+        else if kind >= 3.5.
             ;; Analytical rounded-box soft drop shadow (`fs_uv` holds `[inner_x, inner_y, inner_w, inner_h]`).
             center = /math/vec2 (fs_uv[0] + fs_uv[2] * 0.5) (fs_uv[1] + fs_uv[3] * 0.5)
             half_sz = /math/vec2 (fs_uv[2] * 0.5) (fs_uv[3] * 0.5)

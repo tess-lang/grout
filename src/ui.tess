@@ -16,6 +16,7 @@ public kind_image = ~/ui/types/kind_image
 public kind_alpha_glyph = ~/ui/types/kind_alpha_glyph
 public kind_sdf_glyph = ~/ui/types/kind_sdf_glyph
 public kind_shadow = ~/ui/types/kind_shadow
+public kind_color_glyph = ~/ui/types/kind_color_glyph
 public UiQuadInstance = ~/ui/types/UiQuadInstance
 public UiFrameUniforms = ~/ui/types/UiFrameUniforms
 public UiBatch = ~/ui/types/UiBatch

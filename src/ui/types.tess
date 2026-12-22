@@ -10,6 +10,8 @@ public kind_alpha_glyph : F32 = 2.0
 public kind_sdf_glyph : F32 = 3.0
 ;;; Quad kind value for analytical Gaussian-like rounded-box drop shadows.
 public kind_shadow : F32 = 4.0
+;;; Quad kind value for premultiplied `RGBA8` color glyphs (`COLR`/`CBDT`).
+public kind_color_glyph : F32 = 5.0
 
 ;;; Maximum quads packed into one uniform batch chunk (`16 + 128 * 96 = 12,304 bytes <= 16 KiB` WebGL2 UBO minimum).
 public max_quads_per_batch : U32 = 128

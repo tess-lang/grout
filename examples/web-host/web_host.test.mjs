@@ -369,7 +369,7 @@ test("WebGl2GfxHost fallback runs both demo_mod.wasm and ui_demo_mod.wasm end-to
   assert.equal(waveHost.gfx.drawCount, 1);
   waveHost.unload();
 
-  // Slate UI mod on WebGL2 fallback (with bundled IBM Plex Sans font + hardware scissor batches).
+  // Slate UI mod on WebGL2 fallback (with bundled Noto Sans font + hardware scissor batches).
   const uiHost = await TessWebHost.create({
     nagaUrlOrBytes: nagaBytes,
     backend: "webgl2",
