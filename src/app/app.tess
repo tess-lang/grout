@@ -447,7 +447,7 @@ public App = fun RM: Region, RSlab: Region -> Type.
         ;;; Bootstrap all native extensions and execute `"app.startup"` without a Wasm backend.
         startup = fun self: ptr $Rs Self -> mod/OrchestratorReport RM
             with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-                mod/runNativeOnly RM. fun ().
+                mod/runNativeOnly RM fun.
                     do
                         self.startupWithBackend ()
                     where
@@ -590,7 +590,7 @@ public App = fun RM: Region, RSlab: Region -> Type.
         ;;; Cleanly unload a native mod without an active Wasm backend.
         unloadMod = fun self: ptr $Rs Self, mod_id: ptr $Ri slice U8, cascade: Bool -> USize
             with [/mem/Read Rs, /mem/Read Ri, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-                mod/runNativeOnly RM. fun ().
+                mod/runNativeOnly RM fun.
                     self.unloadModWithBackend mod_id cascade
 
         ;;; Fire `"app.shutdown"` and unload all remaining active mods in reverse topological order.
@@ -616,7 +616,7 @@ public App = fun RM: Region, RSlab: Region -> Type.
         ;;; Fire `"app.shutdown"` and unload all remaining native extensions.
         shutdown = fun self: ptr $Rs Self, exit_code: I32 -> USize
             with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-                mod/runNativeOnly RM. fun ().
+                mod/runNativeOnly RM fun.
                     do
                         self.shutdownWithBackend exit_code
                     where

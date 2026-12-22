@@ -202,7 +202,7 @@ private g_handlers = shared (array 128 HandlerSlot) undefined
 private g_handler_count = shared U32 0
 
 ;;; Clear all local event dispatch slots (used on Wasm reload or fresh native test setup).
-public resetSdkHandlers = fun () -> () with [/mem/ReadWrite 'Shared].
+public resetSdkHandlers = fun -> () with [/mem/ReadWrite 'Shared].
     g_handler_count <- 0
 
 private allocSlot = fun thunk: SdkErasedHandlerFn, user_data: U64, state_raw: opt ptr 'Shared Opaque -> U32
@@ -516,7 +516,7 @@ private nativeEventTrampoline = fun RM: Region, RSlab: Region -> (World RM RSlab
 public runEventsWithWorld = fun
     world: ptr $Rw (World $RM $RSlab)
     owner_id: U32
-    body: fun () -> $Out with [GroutEvents, ...$Rest]
+    body: fun -> $Out with [GroutEvents, ...$Rest]
 -> Out with [
     /mem/Read Rw
     /mem/ReadWrite 'Shared

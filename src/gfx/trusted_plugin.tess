@@ -31,7 +31,7 @@ public PluginRuntimeMode = enum [/attr/backing U8] {
 }
 
 ;;; Function-pointer type for a zero-argument plugin lifecycle callback (`on_load` / `on_unload`).
-public PluginLifecycleFn = ptr 'Constant (fun () -> () with PluginEffects)
+public PluginLifecycleFn = ptr 'Constant (fun -> () with PluginEffects)
 
 ;;; Function-pointer type for a per-frame plugin update callback taking `dt` seconds and returning a status/count word.
 public PluginFrameFn = ptr 'Constant (fun F32 -> U32 with PluginEffects)
@@ -81,7 +81,7 @@ public runPluginHost = fun
     world: ptr $Rw (ecs/World $RM $RSlab)
     rec: ptr $Rg (gfx/GfxRecorder RM)
     window: ptr $Rwin win/WindowState
-    body: fun () -> $Out with [...PluginEffects, ...$Rest]
+    body: fun -> $Out with [...PluginEffects, ...$Rest]
 -> Out with [
     /mem/Read Rw
     /mem/ReadWrite Rg
@@ -93,8 +93,8 @@ public runPluginHost = fun
     /ctrl/Err
     ...Rest
 ].
-    ecs/runWithWorld world. fun ().
-        gfx/runWithGfxRecorder rec. fun ().
+    ecs/runWithWorld world fun.
+        gfx/runWithGfxRecorder rec fun.
             win/runWithWindowState window body
 
 ;;; Invoke `plugin.on_load` natively inside `ctx` (no-op when `on_load == null`).
@@ -112,7 +112,7 @@ public invokeTrustedLoad = fun
     /ctrl/Err
 ].
     when plugin.on_load is val f.
-        runPluginHost ctx.world ctx.gfx ctx.window. fun (). f ()
+        runPluginHost ctx.world ctx.gfx ctx.window fun. f ()
 
 ;;; Invoke `plugin.on_frame dt` natively inside `ctx`, returning `0` when `on_frame == null`.
 public invokeTrustedFrame = fun
@@ -130,7 +130,7 @@ public invokeTrustedFrame = fun
     /ctrl/Err
 ].
     match plugin.on_frame.
-        val f => runPluginHost ctx.world ctx.gfx ctx.window. fun (). f dt
+        val f => runPluginHost ctx.world ctx.gfx ctx.window fun. f dt
         null => 0
 
 ;;; Invoke `plugin.on_render time_s` natively inside `ctx` (no-op when `on_render == null`).
@@ -149,7 +149,7 @@ public invokeTrustedRender = fun
     /ctrl/Err
 ].
     when plugin.on_render is val f.
-        runPluginHost ctx.world ctx.gfx ctx.window. fun (). f time_s
+        runPluginHost ctx.world ctx.gfx ctx.window fun. f time_s
 
 ;;; Invoke `plugin.on_unload` natively inside `ctx` (no-op when `on_unload == null`).
 public invokeTrustedUnload = fun
@@ -166,7 +166,7 @@ public invokeTrustedUnload = fun
     /ctrl/Err
 ].
     when plugin.on_unload is val f.
-        runPluginHost ctx.world ctx.gfx ctx.window. fun (). f ()
+        runPluginHost ctx.world ctx.gfx ctx.window fun. f ()
 
 ;;; Build a `/grout/reload/DualModeExtension RM` pairing a trusted native `NativeExtensionDesc RM`
 ;;; (used when `dev_mode == false`) with a hot-reloadable Wasm source entry (used when `dev_mode == true`).

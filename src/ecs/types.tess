@@ -225,7 +225,7 @@ public Propagation = newtype struct {
     .max_depth: U32 = 64
 } with
     ;;; Construct a propagation policy targeting only the origin entity.
-    selfOnly = fun () -> Self.
+    selfOnly = fun -> Self.
         Self{}
 
     ;;; Construct a downward cascade policy over one relationship.

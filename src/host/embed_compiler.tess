@@ -115,7 +115,7 @@ public EmbedCompiler = newtype struct {
     ;;; Discharge `/grout/reload/GuestCompiler 'C` using in-process `/tess/embed/Compiler`.
     runGuestCompiler = fun
         self: ptr $R Self
-        body: fun () -> $Out with [Reload/GuestCompiler 'C, ...$Rest]
+        body: fun -> $Out with [Reload/GuestCompiler 'C, ...$Rest]
     -> Out with [
         /mem/ReadWrite R
         /mem/ReadWrite 'C
@@ -150,7 +150,7 @@ public EmbedCompiler = newtype struct {
     ;;; Discharge `/grout/reload/AssetCompiler 'C` using in-process `/tess/embed/Compiler`.
     runAssetCompiler = fun
         self: ptr $R Self
-        body: fun () -> $Out with [Reload/AssetCompiler 'C, ...$Rest]
+        body: fun -> $Out with [Reload/AssetCompiler 'C, ...$Rest]
     -> Out with [
         /mem/ReadWrite R
         /mem/ReadWrite 'C
@@ -189,7 +189,7 @@ public EmbedCompiler = newtype struct {
     ;;; Convenience alias discharging `/grout/reload/GuestCompiler 'C`.
     run = fun
         self: ptr $R Self
-        body: fun () -> $Out with [Reload/GuestCompiler 'C, ...$Rest]
+        body: fun -> $Out with [Reload/GuestCompiler 'C, ...$Rest]
     -> Out with [
         /mem/ReadWrite R
         /mem/ReadWrite 'C

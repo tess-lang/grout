@@ -34,7 +34,7 @@ private embedded_note : ptr 'Constant slice U8 = "embedded-readme"
 private test_heap = shared (array 262144 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /ctrl/Err
@@ -110,11 +110,11 @@ private buildSingleItemPack = fun
     item_bytes = /unsafe/eraseAction (/mem/asBytes @loc)
     /mem/move s[data_off ..< data_off + item_sz] item_bytes
 
-test asset_server_packs_priority_and_handles = fun () -> () with [
+test asset_server_packs_priority_and_handles = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         srv = local (asset/AssetServer 'Shared).init ()
         defer srv.deinit ()
 
@@ -166,11 +166,11 @@ test asset_server_packs_priority_and_handles = fun () -> () with [
         /testing/expectEqual (U32 20) (srv.getTypedByHandle ItemConfig h_sword).read().power
         /testing/expect. srv.mountInfo m_base is val bi and bi.active
 
-test asset_server_hot_reload_invalidation_and_ecs_resource = fun () -> () with [
+test asset_server_hot_reload_invalidation_and_ecs_resource = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mw = local (ecs/MetaWorld 'Shared).init ()
         defer (mw.deinit () catch ())
         wp = mw.worldPtr ()

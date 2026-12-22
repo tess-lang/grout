@@ -53,7 +53,7 @@ private setOptStringHint = fun hint: I32, opt_str: opt ptr 'Constant slice U8 ->
     /host/Interop
 ].
     when opt_str is val s.
-        withCStr s. fun cp. G/glfwWindowHintString hint cp
+        withCStr s fun cp. G/glfwWindowHintString hint cp
 
 private keyDown = fun win: ptr 'C G/GLFWwindow, key: I32 -> Bool with [/host/Interop].
     G/glfwGetKey win key == G/GLFW_PRESS
@@ -147,7 +147,7 @@ public GlfwRuntime = newtype struct {
     .platform: wt/WindowPlatform = .any
 } with
     ;;; Query the compiled GLFW library version without requiring initialization.
-    version = fun () -> GlfwVersion with [/host/Interop].
+    version = fun -> GlfwVersion with [/host/Interop].
         maj = local I32 0
         min = local I32 0
         rev = local I32 0
@@ -161,7 +161,7 @@ public GlfwRuntime = newtype struct {
         G/glfwPlatformSupported (platformToGlfw platform) == G/GLFW_TRUE
 
     ;;; Initialize GLFW 3.4 on the main thread using automatic runtime platform detection.
-    init = fun () -> Self with [/thread/Affinity 'Main, /host/Interop, /ctrl/Err].
+    init = fun -> Self with [/thread/Affinity 'Main, /host/Interop, /ctrl/Err].
         initWithPlatform .any
 
     ;;; Initialize GLFW 3.4 on the main thread targeting `platform` (for example `.null_headless` or `.x11`).
@@ -279,7 +279,7 @@ public GlfwWindow = newtype struct {
 
         w_i32 = /instr/castWrap I32 (if cfg.width == 0. U32 1 else cfg.width)
         h_i32 = /instr/castWrap I32 (if cfg.height == 0. U32 1 else cfg.height)
-        win_h = withCStr cfg.title. fun title_c.
+        win_h = withCStr cfg.title fun title_c.
             G/glfwCreateWindow w_i32 h_i32 title_c null null
         when win_h == null.
             /ctrl/fail 'GlfwWindowCreateFailed "glfwCreateWindow returned null"
@@ -377,7 +377,7 @@ public GlfwWindow = newtype struct {
     ].
         (/thread/Affinity 'Main).check ()
         when self.handle != null.
-            withCStr title. fun cp. G/glfwSetWindowTitle self.handle cp
+            withCStr title fun cp. G/glfwSetWindowTitle self.handle cp
 
     ;;; Resize the logical window dimensions on the main thread.
     setSize = fun self: ptr $R Self, width: U32, height: U32 -> () with [
@@ -586,7 +586,7 @@ public GlfwWindow = newtype struct {
 public runGlfwWindow = fun
     win: ptr $Rw GlfwWindow
     state: ptr $Rs wt/WindowState
-    body: fun () -> $Out with [wc/GroutWindow, wc/GroutInput, ...$Rest]
+    body: fun -> $Out with [wc/GroutWindow, wc/GroutInput, ...$Rest]
 -> Out with [
     /mem/ReadWrite Rw
     /mem/ReadWrite Rs

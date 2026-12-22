@@ -81,7 +81,7 @@ private ConfigV2 = struct {
 private test_heap = shared (array 524288 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /mem/ReadWrite 'Ecs
@@ -92,12 +92,12 @@ private withHeap = fun
     /testing/expect. fl.initSlice test_heap[0 ..< 524288]
     fl.run body
 
-test migrate_component_add_remove_reorder_widen_multi_archetype = fun () -> () with [
+test migrate_component_add_remove_reorder_widen_multi_archetype = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         w = local (ecs/World 'Shared 'Ecs).init ()
         defer (w.deinit () catch ())
 
@@ -152,12 +152,12 @@ test migrate_component_add_remove_reorder_widen_multi_archetype = fun () -> () w
         /testing/expect. res_same.report.status == .unchanged
         /testing/expectEqual (U32 0) res_same.report.rows_migrated
 
-test migrate_exact_int_to_float_and_resource_singleton = fun () -> () with [
+test migrate_exact_int_to_float_and_resource_singleton = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         w = local (ecs/World 'Shared 'Ecs).init ()
         defer (w.deinit () catch ())
 
@@ -189,12 +189,12 @@ test migrate_exact_int_to_float_and_resource_singleton = fun () -> () with [
         /testing/expectEqual (F64 (F32 12.25)) cfg2.gravity
         /testing/expectEqual (I32 3) cfg2.difficulty
 
-test migrate_rejects_lossy_narrowing_sign_flip_policy_and_bitpacked = fun () -> () with [
+test migrate_rejects_lossy_narrowing_sign_flip_policy_and_bitpacked = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         w = local (ecs/World 'Shared 'Ecs).init ()
         defer (w.deinit () catch ())
 
@@ -243,12 +243,12 @@ test migrate_rejects_lossy_narrowing_sign_flip_policy_and_bitpacked = fun () -> 
             /ctrl/Err => fun _: /ctrl/Error -> Bool. false
         /testing/expect. not bp_ok
 
-test deserialize_world_migrating_v1_snapshot_into_v2_world = fun () -> () with [
+test deserialize_world_migrating_v1_snapshot_into_v2_world = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Build and serialize a V1 Simulation World.
         w1 = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 1) 4096
         defer (w1.deinit () catch ())

@@ -17,7 +17,7 @@ private ScoreResource = struct {
 private test_heap = shared (array 262144 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /mem/ReadWrite 'Ecs
@@ -59,12 +59,12 @@ private guestTick = fun delta_x: F32 -> U32 with [ecs/GroutEcs, /ctrl/Err].
         total_rows <- total_rows + chunk.count
     total_rows
 
-test meta_world_components_and_relational_queries = fun () -> () with [
+test meta_world_components_and_relational_queries = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mw = local (ecs/MetaWorld 'Shared).init ()
         defer (mw.deinit () catch ())
 
@@ -196,16 +196,16 @@ test meta_world_components_and_relational_queries = fun () -> () with [
         /testing/expect. (wp.get pack_e mw.handles.loaded_pack orelse unreachable).entry_count == 12
         /testing/expect. (wp.get areg_e mw.handles.asset_registry orelse unreachable).asset_count == 12
 
-test grout_ecs_sdk_native_handler_roundtrip = fun () -> () with [
+test grout_ecs_sdk_native_handler_roundtrip = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         w = local (ecs/World 'Shared 'Ecs).initWithId (ecs/WorldId 5)
         defer (w.deinit () catch ())
 
-        rows = ecs/runWithWorld @w. fun ().
+        rows = ecs/runWithWorld @w fun.
             /testing/expect. ecs/GroutEcs.activeWorld () == ecs/WorldId 5
             guestTick 4.5
 
@@ -218,7 +218,7 @@ test grout_ecs_sdk_native_handler_roundtrip = fun () -> () with [
 
         ;; Verify Transform mutation made via `sdkWrite`.
         found_shifted = local false
-        w.query1 c_tr. fun _ents, trs.
+        w.query1 c_tr fun _ents, trs.
             i = local USize 0
             while i < trs.len.
                 when trs[i].x == 5.5 and trs[i].y == 2.0.

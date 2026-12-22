@@ -22,34 +22,34 @@ public FrameTime = newtype struct {
 ;;; Compiler-lowered boundary effect (`"grout.time"`) exposing frame timing to mods and systems.
 public GroutTime = effect [/attr/abi "grout.time"].
     ;;; Return the current frame delta time in seconds.
-    deltaSeconds : fun () -> F32
+    deltaSeconds : fun -> F32
     ;;; Return total accumulated elapsed time in seconds since host startup.
-    elapsedSeconds : fun () -> F64
+    elapsedSeconds : fun -> F64
     ;;; Return the current monotonic frame counter.
-    frameNumber : fun () -> U64
+    frameNumber : fun -> U64
     ;;; Return the current monotonic frame timestamp truncated to signed 64-bit nanoseconds.
-    nowNs : fun () -> I64
+    nowNs : fun -> I64
 
 ;;; Return the current frame delta time in seconds via `GroutTime`.
-public deltaSeconds = fun () -> F32 with [GroutTime].
+public deltaSeconds = fun -> F32 with [GroutTime].
     GroutTime.deltaSeconds ()
 
 ;;; Return total accumulated elapsed time in seconds via `GroutTime`.
-public elapsedSeconds = fun () -> F64 with [GroutTime].
+public elapsedSeconds = fun -> F64 with [GroutTime].
     GroutTime.elapsedSeconds ()
 
 ;;; Return the current monotonic frame counter via `GroutTime`.
-public frameNumber = fun () -> U64 with [GroutTime].
+public frameNumber = fun -> U64 with [GroutTime].
     GroutTime.frameNumber ()
 
 ;;; Return the current monotonic frame timestamp in nanoseconds via `GroutTime`.
-public nowNs = fun () -> I64 with [GroutTime].
+public nowNs = fun -> I64 with [GroutTime].
     GroutTime.nowNs ()
 
 ;;; Discharge `GroutTime` natively against a `FrameTime` struct via a zero-overhead `where` handler.
 public runWithFrameTime = fun
     time: ptr $Rt FrameTime
-    body: fun () -> $Out with [GroutTime, ...$Rest]
+    body: fun -> $Out with [GroutTime, ...$Rest]
 -> Out with [/mem/Read Rt, ...Rest].
     do body () where
         GroutTime.deltaSeconds () => time.dt

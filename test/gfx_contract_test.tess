@@ -11,7 +11,7 @@ reload = ~/reload
 private test_heap = shared (array 524288 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /ctrl/Err
@@ -33,7 +33,7 @@ private inline_compute_shader = shader.
     out_buf = shared 'Storage [/attr/binding 0 1] (buffer (vec 4 F32))
     gid = shared 'Input [/attr/builtin .globalInvocationId] (vec 3 U32)
 
-    public compMain = fun () -> () with [
+    public compMain = fun -> () with [
         /attr/stage .compute
         /attr/workgroupSize 8 1 1
         /mem/Read 'Uniform
@@ -56,7 +56,7 @@ private inline_quad_shader = shader.
     pos = shared 'Output [/attr/builtin .position] (vec 4 F32)
     out_c = shared 'Output [/attr/location 0] (vec 4 F32)
 
-    public vert = fun () -> () with [
+    public vert = fun -> () with [
         /attr/stage .vertex
         /mem/Read 'Input
         /mem/Write 'Output
@@ -65,7 +65,7 @@ private inline_quad_shader = shader.
         py: F32 = if vid == 2. 3.0 else -1.0
         pos <- /math/vec4 px py 0.0 1.0
 
-    public frag = fun () -> () with [
+    public frag = fun -> () with [
         /attr/stage .fragment
         /mem/Read 'Uniform
         /mem/Write 'Output
@@ -85,7 +85,7 @@ private p_bg_id = shared U32 0
 private p_pipe_id = shared U32 0
 private p_ent = shared ecs/EntityId.null_entity
 
-private samplePluginLoad = fun () -> () with gfx/PluginEffects.
+private samplePluginLoad = fun -> () with gfx/PluginEffects.
     win/GroutWindow.setTitle "Trusted Plugin"
     c = ecs/sdkRegisterComponent SampleBody "sample.Body"
     p_comp_id <- c.id.raw ()
@@ -122,26 +122,26 @@ private samplePluginFrame = fun dt: F32 -> U32 with gfx/PluginEffects.
 
 private samplePluginRender = fun _t: F32 -> () with gfx/PluginEffects.
     pass = gfx/RenderPassDesc{ .clear_r = 0.05, .clear_g = 0.06, .clear_b = 0.10, .clear_a = 1.0 }
-    gfx/withRenderPass pass. fun ().
+    gfx/withRenderPass pass fun.
         gfx/GroutGfx.setPipeline (gfx/PipelineHandle p_pipe_id)
         gfx/GroutGfx.setBindGroup 0 (gfx/BindGroupHandle p_bg_id)
         gfx/GroutGfx.draw 3 1 0 0
 
-private samplePluginUnload = fun () -> () with gfx/PluginEffects.
+private samplePluginUnload = fun -> () with gfx/PluginEffects.
     gfx/GroutGfx.destroyPipeline (gfx/PipelineHandle p_pipe_id)
     gfx/GroutGfx.destroyBindGroup (gfx/BindGroupHandle p_bg_id)
     gfx/GroutGfx.destroyBuffer (gfx/BufferHandle p_ubo_id)
     gfx/GroutGfx.destroyShader (gfx/ShaderHandle p_shader_id)
 
-test gfx_contract_shader_registration_passes_and_hot_swap = fun () -> () with [
+test gfx_contract_shader_registration_passes_and_hot_swap = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         rec = local (gfx/GfxRecorder 'Shared).init 1280 720
         defer rec.deinit ()
 
-        gfx/runWithGfxRecorder @rec. fun ().
+        gfx/runWithGfxRecorder @rec fun.
             /testing/expectEqual (U32 1280) (gfx/GroutGfx.surfaceWidth ())
             /testing/expectEqual (U32 720) (gfx/GroutGfx.surfaceHeight ())
 
@@ -169,7 +169,7 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun () -> () with [
             /testing/expect. bg.isValid ()
             /testing/expect. cpipe.isValid ()
 
-            gfx/withComputePass. fun ().
+            gfx/withComputePass fun.
                 gfx/GroutGfx.setPipeline cpipe
                 gfx/GroutGfx.setBindGroup 0 bg
                 gfx/pushConstants 0 (U32 77)
@@ -201,7 +201,7 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun () -> () with [
         defer sh_spv.deinit ()
         sh_spv.appendSlice spv_bytes
 
-        gfx/runRecorderShaderSwapper 'Shared @rec. fun ().
+        gfx/runRecorderShaderSwapper 'Shared @rec fun.
             (reload/ShaderPipelineSwapper 'Shared).swapShader (mod_id.slice ()) (/ext/EmbeddedShaderEntry 'Shared){
                 .name = sh_name.slice ()
                 .target = 0
@@ -214,11 +214,11 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun () -> () with [
         /testing/expectEqual new_hash sp_after.spv_hash
         /testing/expectEqual (U32 1) sp_after.replace_count
 
-test trusted_native_plugin_facade_executes_lifecycle_with_where_handlers = fun () -> () with [
+test trusted_native_plugin_facade_executes_lifecycle_with_where_handlers = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         world = local (ecs/World 'Shared 'Shared).initWithId (ecs/WorldId 1)
         defer (world.deinit () catch ())
 

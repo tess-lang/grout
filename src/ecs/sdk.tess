@@ -54,7 +54,7 @@ public QuerySpec = struct {
 ;;; Compiler-lowered boundary effect (`"grout.ecs"`) exposing portable multi-world ECS operations.
 public GroutEcs = effect [/attr/abi "grout.ecs"].
     ;;; Return the `WorldId` of the active simulation world bound to this execution context.
-    activeWorld : fun () -> WorldId
+    activeWorld : fun -> WorldId
     ;;; Register a portable component type by stable name and layout metadata.
     registerComponent : fun name: ptr $R slice U8, layout_hash: U64, size: U32, align: U32 -> ComponentId
         with [/mem/Read R]
@@ -68,7 +68,7 @@ public GroutEcs = effect [/attr/abi "grout.ecs"].
     registerRelation : fun name: ptr $R slice U8, kind: RelationKind -> Relation
         with [/mem/Read R]
     ;;; Reserve a fresh `EntityId` and stage its spawn.
-    spawn : fun () -> EntityId
+    spawn : fun -> EntityId
     ;;; Stage despawning entity `e`.
     despawn : fun e: EntityId -> ()
     ;;; Stage adding or upserting raw component bytes for `cid` on entity `e`.
@@ -109,11 +109,11 @@ public GroutEcs = effect [/attr/abi "grout.ecs"].
     ;;; Return `true` when edge `src --rel--> dst` exists.
     hasEdge : fun src: EntityId, rel: Relation, dst: EntityId -> Bool
     ;;; Flush all staged commands atomically.
-    flush : fun () -> ()
+    flush : fun -> ()
     ;;; Return `true` when entity `e` is alive.
     isAlive : fun e: EntityId -> Bool
     ;;; Return the number of alive entities in the active world.
-    entityCount : fun () -> U32
+    entityCount : fun -> U32
     ;;; Begin iterating matching archetype chunks for `spec`, returning an opaque cursor handle.
     queryBegin : fun spec: QuerySpec -> U32
     ;;; Advance query cursor `qh` and return the next non-empty `ChunkDesc`, or `null` when done.
@@ -131,14 +131,14 @@ public EcsMem = external "grout"/"ecs" [/attr/minPages 1, /attr/maxPages 1024] R
 ;;; native host slab base pointer inside native builds.
 public GroutEcsSlab = effect [/attr/abi "grout.ecs.slab"].
     ;;; Return the raw byte-0 address of the active ECS slab (`0` in Wasm32 guests).
-    slabBaseAddr : fun () -> U64
+    slabBaseAddr : fun -> U64
 
 ;;; Return a raw buffer pointer to byte 0 of the active ECS slab in region `RSlab`.
 public slabBaseIn = fun RSlab: Region -> ptr RSlab buffer U8 with [GroutEcsSlab].
     /unsafe/eraseAction. /refl/bitCast (ptr RSlab buffer U8) (/instr/castWrap USize (GroutEcsSlab.slabBaseAddr ()))
 
 ;;; Return a raw buffer pointer to byte 0 of the shared `EcsMem` slab.
-public slabBase = fun () -> ptr EcsMem buffer U8 with [GroutEcsSlab].
+public slabBase = fun -> ptr EcsMem buffer U8 with [GroutEcsSlab].
     slabBaseIn EcsMem
 
 ;;; Convert a 32-bit slab offset relative to `base` into a typed zero-copy pointer.
@@ -266,7 +266,7 @@ public sdkRemoveResource = fun res: Resource $T -> Bool with [GroutEcs].
     GroutEcs.removeResourceRaw res.id
 
 ;;; Reserve and stage spawning a fresh `EntityId` through `GroutEcs`.
-public sdkSpawn = fun () -> EntityId with [GroutEcs].
+public sdkSpawn = fun -> EntityId with [GroutEcs].
     GroutEcs.spawn ()
 
 ;;; Stage despawning entity `e` through `GroutEcs`.
@@ -306,7 +306,7 @@ public sdkUnlinkAll = fun src: EntityId, rel: Relation -> () with [GroutEcs].
     GroutEcs.unlinkAll src rel
 
 ;;; Flush all staged commands atomically through `GroutEcs`.
-public sdkFlush = fun () -> () with [GroutEcs].
+public sdkFlush = fun -> () with [GroutEcs].
     GroutEcs.flush ()
 
 ;;; Return `true` when entity `e` is alive through `GroutEcs`.
@@ -314,7 +314,7 @@ public sdkIsAlive = fun e: EntityId -> Bool with [GroutEcs].
     GroutEcs.isAlive e
 
 ;;; Return the number of alive entities in the active world through `GroutEcs`.
-public sdkEntityCount = fun () -> U32 with [GroutEcs].
+public sdkEntityCount = fun -> U32 with [GroutEcs].
     GroutEcs.entityCount ()
 
 ;;; Return the exclusive or first target of `(src, rel)` through `GroutEcs`.
@@ -634,7 +634,7 @@ public QueryCursorTable = fun RM: Region -> Type.
 ;;; Discharge `GroutEcs` natively against `world` via a zero-overhead `where` handler.
 public runWithWorld = fun
     world: ptr $Rw (World $RM $RSlab)
-    body: fun () -> $Out with [GroutEcs, ...$Rest]
+    body: fun -> $Out with [GroutEcs, ...$Rest]
 -> Out with [
     /mem/Read Rw
     /mem/ReadWrite RM
@@ -687,7 +687,7 @@ public runWithWorld = fun
 ;;; Discharge `GroutEcsSlab` natively against `world`'s backing `SlabAllocator`.
 public runSlabWithWorld = fun
     world: ptr $Rw (World $RM $RSlab)
-    body: fun () -> $Out with [GroutEcsSlab, ...$Rest]
+    body: fun -> $Out with [GroutEcsSlab, ...$Rest]
 -> Out with [/mem/Read Rw, /mem/Read RM, /ctrl/Err, ...Rest].
     do body () where
         GroutEcsSlab.slabBaseAddr () => do
@@ -697,7 +697,7 @@ public runSlabWithWorld = fun
 ;;; Discharge both `GroutEcs` and `GroutEcsSlab` natively against `world`.
 public runWithWorldAndSlab = fun
     world: ptr $Rw (World $RM $RSlab)
-    body: fun () -> $Out with [GroutEcs, GroutEcsSlab, ...$Rest]
+    body: fun -> $Out with [GroutEcs, GroutEcsSlab, ...$Rest]
 -> Out with [
     /mem/Read Rw
     /mem/ReadWrite RM
@@ -706,5 +706,5 @@ public runWithWorldAndSlab = fun
     /ctrl/Err
     ...Rest
 ].
-    runWithWorld world. fun ().
+    runWithWorld world fun.
         runSlabWithWorld world body

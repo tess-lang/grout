@@ -18,7 +18,7 @@ private test_ws = shared win/WindowState undefined
 private test_bridge = shared gui/GroutUiInputBridge undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /ctrl/Err
@@ -28,11 +28,11 @@ private withHeap = fun
     /testing/expect. fl.initSlice test_heap[0 ..< 2097152]
     fl.run body
 
-test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun () -> () with [
+test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         rec = local (gfx/GfxRecorder 'Shared).init 800 600
         defer rec.deinit ()
 
@@ -49,7 +49,7 @@ test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun () -
         test_bridge <- gui/GroutUiInputBridge.init ()
         test_inp <- sc/FrameInput{}
 
-        gfx/runWithGfxRecorder @rec. fun ().
+        gfx/runWithGfxRecorder @rec fun.
             test_ctx <- (sc/UiContext 'Shared).init ()
             defer test_ctx.deinit ()
             test_ren <- (gui/GroutUiRenderer 'Shared).init 512
@@ -73,15 +73,15 @@ test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun () -
             test_ws.input.setKey win/key_f true
 
             ;; Frame 1: poll input, build card + untextured image + scrollView + cursor/clipboard hints, render.
-            win/runWithWindowState @test_ws. fun ().
+            win/runWithWindowState @test_ws fun.
                 test_bridge.pollFrameInput 0.016 @test_inp
             /testing/expect. test_inp.keyPressed win/key_f
             /testing/expectEqual (U8 2) test_inp.char_count
             /testing/expectEqual (U32 0x48) test_inp.chars[0]
             /testing/expectEqual (U32 0x69) test_inp.chars[1]
 
-            test_ren.runTextShaper. fun ().
-                test_ctx.runFrame @test_inp. fun ().
+            test_ren.runTextShaper fun.
+                test_ctx.runFrame @test_inp fun.
                     sc/col {
                         .class = sc/class_card
                         .sizing = sc/fixed2 320.0 240.0
@@ -94,7 +94,7 @@ test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun () -
                                 .blur = 8.0
                             }
                         }
-                    }. fun ().
+                    } fun.
                         sw/label "Hello Grout UI" {}
                         sc/image {
                             .texture_id = 0
@@ -104,14 +104,14 @@ test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun () -
                         sw/scrollView {
                             .id = "sv_test"
                             .sizing = sc/fixed2 280.0 100.0
-                        }. fun ().
+                        } fun.
                             sw/label "Clipped Row A" {}
                             sw/label "Clipped Row B" {}
                         sc/Ui.setCursor .pointer
                         sc/Ui.copyToClipboard "copied-ui"
 
             out1 = local test_ctx.frameOutput ()
-            win/runWithWindowState @test_ws. fun ().
+            win/runWithWindowState @test_ws fun.
                 test_bridge.applyFrameOutput @out1
             /testing/expect. test_ws.cursor_shape == .pointer
             cbuf = local [U8 0] ** 32
@@ -137,18 +137,18 @@ test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun () -
 
             ;; Frame 2 (steady state with identical glyphs): zero atlas uploads.
             rec.clearCommands ()
-            test_ren.runTextShaper. fun ().
-                test_ctx.runFrame @test_inp. fun ().
+            test_ren.runTextShaper fun.
+                test_ctx.runFrame @test_inp fun.
                     sc/col {
                         .class = sc/class_card
                         .sizing = sc/fixed2 320.0 240.0
                         .style = { .padding = sc/pad 12.0, .gap = 8.0 }
-                    }. fun ().
+                    } fun.
                         sw/label "Hello Grout UI" {}
                         sw/scrollView {
                             .id = "sv_test"
                             .sizing = sc/fixed2 280.0 100.0
-                        }. fun ().
+                        } fun.
                             sw/label "Clipped Row A" {}
                             sw/label "Clipped Row B" {}
 

@@ -53,7 +53,7 @@ private DamageEvent = struct {
 private test_heap = shared (array 262144 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /mem/ReadWrite 'Ecs
@@ -65,13 +65,13 @@ private withHeap = fun
     /testing/expect. fl.initSlice test_heap[0 ..< 262144]
     fl.run body
 
-test multi_world_shared_slab_isolation_and_growth = fun () -> () with [
+test multi_world_shared_slab_isolation_and_growth = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /host/Interop
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Start with a small 1 KiB owned slab so spawning entities in World A forces growth.
         slab = /mem/create 'Shared (ecs/SlabAllocator 'Shared 'Ecs)
         defer /mem/destroy slab
@@ -154,13 +154,13 @@ test multi_world_shared_slab_isolation_and_growth = fun () -> () with [
             /testing/expectEqual (U32 0) (ext_slab.bytesUsedBy (ecs/WorldId 2))
             /testing/expectEqual (U32 256) (ext_slab.bytesUsedBy (ecs/WorldId 3))
 
-test refl_type_schema_defaults_and_binary_roundtrip = fun () -> () with [
+test refl_type_schema_defaults_and_binary_roundtrip = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /host/Interop
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         sc = local (ecs/TypeSchema 'Shared).fromTypeWithDefault Health "game.Health" Health{}
         defer sc.deinit ()
 
@@ -207,13 +207,13 @@ test refl_type_schema_defaults_and_binary_roundtrip = fun () -> () with [
         /testing/expectEqual f_shield.offset df_shield.offset
         /testing/expectEqual (U8 25) (decoded.fieldDefaultBytes df_shield)[0]
 
-test resource_singletons_portable_and_host = fun () -> () with [
+test resource_singletons_portable_and_host = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /host/Interop
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         w = local (ecs/World 'Shared 'Ecs).initWithId (ecs/WorldId 2)
         defer (w.deinit () catch ())
 
@@ -248,13 +248,13 @@ test resource_singletons_portable_and_host = fun () -> () with [
         /testing/expect. w.removeResource r_host
         /testing/expectEqual (U32 0) (w.resourceCount ())
 
-test cross_world_entity_and_subtree_transfer = fun () -> () with [
+test cross_world_entity_and_subtree_transfer = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /host/Interop
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         slab = /mem/create 'Shared (ecs/SlabAllocator 'Shared 'Ecs)
         defer /mem/destroy slab
         slab.* <- (ecs/SlabAllocator 'Shared 'Ecs).initOwned 4096
@@ -340,13 +340,13 @@ test cross_world_entity_and_subtree_transfer = fun () -> () with [
         /testing/expectEqual (U32 5) (w_dst.entityCount ())
         /testing/expect. (w_dst.get new_stay pos_d orelse unreachable).x == 999.0
 
-test world_snapshot_serialize_and_deserialize_roundtrip = fun () -> () with [
+test world_snapshot_serialize_and_deserialize_roundtrip = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /host/Interop
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         w1 = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 7) 4096
         defer (w1.deinit () catch ())
 
@@ -443,13 +443,13 @@ private onDamage = fun
     ev.hits <- ev.hits + 1
     .continue
 
-test batch_queries_and_hierarchical_events = fun () -> () with [
+test batch_queries_and_hierarchical_events = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /host/Interop
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         w = local (ecs/World 'Shared 'Ecs).initWithId (ecs/WorldId 2)
         defer (w.deinit () catch ())
 
@@ -477,7 +477,7 @@ test batch_queries_and_hierarchical_events = fun () -> () with [
 
         ;; Filtered batch query excluding `FrozenTag` updates only `parent`.
         flt = ecs/QueryFilter.none.withoutComp c_frz
-        w.query2Filtered c_pos c_vel flt. fun _ents, ps, vs.
+        w.query2Filtered c_pos c_vel flt fun _ents, ps, vs.
             i = local USize 0
             while i < ps.len.
                 ps[i].x <- ps[i].x + vs[i].dx

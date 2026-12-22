@@ -67,15 +67,15 @@ public FieldSchema = struct {
 }
 
 private TypeMeta = interface.
-    kind : fun () -> ScalarKind
-    bitWidth : fun () -> U16
-    isBitpacked : fun () -> Bool
+    kind : fun -> ScalarKind
+    bitWidth : fun -> U16
+    isBitpacked : fun -> Bool
 
 private makeTypeMeta = fun T: Type, erase k: ScalarKind, erase bw: U16, erase bp: Bool -> TypeMeta T.
     instance TypeMeta T.
-        kind = fun (). k
-        bitWidth = fun (). bw
-        isBitpacked = fun (). bp
+        kind = fun. k
+        bitWidth = fun. bw
+        isBitpacked = fun. bp
 
 private metaFor = fun T: Type -> TypeMeta T.
     match /refl/typeInfo T.

@@ -16,7 +16,7 @@ reload = ~/reload
 private test_heap = shared (array 524288 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /mem/ReadWrite 'Ecs
@@ -182,8 +182,8 @@ private runGuestPoll = fun
     /mem/Alloc 'Shared
     /ctrl/Err
 ].
-    (@env.clk).run. fun ().
-        (@env.vfs).runRead. fun ().
+    (@env.clk).run fun.
+        (@env.vfs).runRead fun.
             do
                 reloader.poll host orch events
             where
@@ -234,12 +234,12 @@ private runGuestPoll = fun
                         /ctrl/fail 'ShaderCompileFailed "pipeline swap rejected"
                     env.last_swapped_hash <- sh.spv_hash
 
-test guest_reloader_deterministic_pipeline_debounce_rollback_and_shaders = fun () -> () with [
+test guest_reloader_deterministic_pipeline_debounce_rollback_and_shaders = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mw = /mem/create 'Shared (ecs/MetaWorld 'Shared)
         mw.* <- (ecs/MetaWorld 'Shared).init ()
         defer do
@@ -298,8 +298,8 @@ test guest_reloader_deterministic_pipeline_debounce_rollback_and_shaders = fun (
         env.vfs.putFile "/mods/gameplay.tess" "v1-ok" 1000
         env.vfs.putFile "/mods/shared_types.tess" "types-v1" 1000
 
-        reloader = local ((@env.clk).run. fun ().
-            (@env.vfs).runRead. fun ().
+        reloader = local ((@env.clk).run fun.
+            (@env.vfs).runRead fun.
                 (reload/GuestReloader 'Shared).init reload/GuestReloaderConfig{
                     .poll_interval = /time/Duration.fromMs 100
                     .debounce_window = /time/Duration.fromMs 100
@@ -308,7 +308,7 @@ test guest_reloader_deterministic_pipeline_debounce_rollback_and_shaders = fun (
         defer reloader.deinit ()
 
         deps = local (array 1 (ptr 'Constant slice U8)) ["/mods/shared_types.tess"]
-        (@env.vfs).runRead. fun ().
+        (@env.vfs).runRead fun.
             reloader.watchMod "demo.gameplay" "/mods/gameplay.tess" deps[0 ..< 1]
 
         w0_seed = local buildSyntheticGuestWasm 'Shared guest_abi_ok (U64 0xAAA1)
@@ -408,12 +408,12 @@ test guest_reloader_deterministic_pipeline_debounce_rollback_and_shaders = fun (
         /testing/expectEqual (U32 3) st_stats.rebuild_count
         /testing/expectEqual (U32 3) st_stats.fail_count
 
-test dual_mode_extension_dev_wasm_vs_release_native = fun () -> () with [
+test dual_mode_extension_dev_wasm_vs_release_native = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         vfs = local (/fs/MemoryFs 'Shared).empty
         defer vfs.deinit ()
         vfs.putFile "/mods/combat.tess" "combat-v1" 1000
@@ -422,14 +422,14 @@ test dual_mode_extension_dev_wasm_vs_release_native = fun () -> () with [
         ;; Dev mode (`dev_mode = true`) compiles to Wasm and installs a hot-reload watch entry.
         orch_dev = local (mod/ModOrchestrator 'Shared).init ()
         defer orch_dev.deinit ()
-        rel_dev = local (clk.run. fun ().
+        rel_dev = local (clk.run fun.
             (reload/GuestReloader 'Shared).init reload/GuestReloaderConfig{ .dev_mode = true })
         defer rel_dev.deinit ()
 
         src_p = local (/mem/ArrayList 'Shared U8).empty
         src_p.appendSlice "/mods/combat.tess"
         m_dev = local (mod/ModManifest 'Shared).init "firstparty.combat" (mod/SemVer.make 1 0 0)
-        _ = vfs.runRead. fun ().
+        _ = vfs.runRead fun.
             do
                 rel_dev.registerDualMode @orch_dev (reload/DualModeExtension 'Shared){
                     .native_desc = (mod/NativeExtensionDesc 'Shared){ .manifest = m_dev }
@@ -447,14 +447,14 @@ test dual_mode_extension_dev_wasm_vs_release_native = fun () -> () with [
         ;; Release mode (`dev_mode = false`) registers statically linked trusted native plugin (no Wasm, no watcher).
         orch_rel = local (mod/ModOrchestrator 'Shared).init ()
         defer orch_rel.deinit ()
-        rel_prod = local (clk.run. fun ().
+        rel_prod = local (clk.run fun.
             (reload/GuestReloader 'Shared).init reload/GuestReloaderConfig{ .dev_mode = false })
         defer rel_prod.deinit ()
 
         src_p2 = local (/mem/ArrayList 'Shared U8).empty
         src_p2.appendSlice "/mods/combat.tess"
         m_rel = local (mod/ModManifest 'Shared).init "firstparty.combat" (mod/SemVer.make 1 0 0)
-        _ = vfs.runRead. fun ().
+        _ = vfs.runRead fun.
             do
                 rel_prod.registerDualMode @orch_rel (reload/DualModeExtension 'Shared){
                     .native_desc = (mod/NativeExtensionDesc 'Shared){ .manifest = m_rel }

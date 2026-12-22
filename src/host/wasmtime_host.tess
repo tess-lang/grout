@@ -64,7 +64,7 @@ public isCapPermitted = fun policy: ptr 'C (/ext/PolicySpec 'C), cap: ptr $Rc sl
 
 ;;; Build a standard `/ext/PolicySpec 'C` granting core ECS, slab, events, time, mod, hooks,
 ;;; and read-write `("grout", "ecs")` linear memory while denying input and GPU capabilities.
-public baseModPolicy = fun () -> /ext/PolicySpec 'C with [
+public baseModPolicy = fun -> /ext/PolicySpec 'C with [
     /mem/ReadWrite 'C
     /mem/Alloc 'C
     /ctrl/Err
@@ -83,7 +83,7 @@ public baseModPolicy = fun () -> /ext/PolicySpec 'C with [
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting core ECS/events/time plus `"grout.input"` while denying GPU access.
-public inputModPolicy = fun () -> /ext/PolicySpec 'C with [
+public inputModPolicy = fun -> /ext/PolicySpec 'C with [
     /mem/ReadWrite 'C
     /mem/Alloc 'C
     /ctrl/Err
@@ -102,7 +102,7 @@ public inputModPolicy = fun () -> /ext/PolicySpec 'C with [
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting all standard Layer 2 capabilities (ECS, events, time, input, window, gfx, mod).
-public fullHostPolicy = fun () -> /ext/PolicySpec 'C with [
+public fullHostPolicy = fun -> /ext/PolicySpec 'C with [
     /mem/ReadWrite 'C
     /mem/Alloc 'C
     /ctrl/Err
@@ -430,7 +430,7 @@ private runCb = fun
     hctx.rt.pushCaller caller
     defer hctx.rt.popCaller ()
     do
-        /c/c_allocator.run. fun ().
+        /c/c_allocator.run fun.
             body hctx
             true
     where
@@ -498,7 +498,7 @@ private wasmEventTrampoline : ErasedHandlerFn = fun
         "grout_dispatch_event"
     else
         "mosaic_dispatch_event"
-    /c/c_allocator.run. fun ().
+    /c/c_allocator.run fun.
         gptr.call disp_name args_arr[0 ..< 4] res_arr[0 ..< 1]
 
     when comp_raw is val cp, box_p.comp_size > 0.
@@ -518,29 +518,29 @@ private wasmEventTrampoline : ErasedHandlerFn = fun
 ;; "grout.ecs" host callbacks
 
 private cbEcsActiveWorld : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valU32 ((hctx.world.worldId ()).raw ()))
 
 private cbEcsRegisterComponent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
         cid = hctx.world.registerComponentRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
         setResAt res 0 (WRT/valU32 (cid.raw ()))
 
 private cbEcsRegisterResource : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
         rid = hctx.world.registerResourceRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
         setResAt res 0 (WRT/valU32 (rid.raw ()))
 
 private cbEcsRegisterEvent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
         eid = hctx.world.registerEventRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
         setResAt res 0 (WRT/valU32 (eid.raw ()))
 
 private cbEcsRegisterRelation : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
         kind : RelationKind = if argU32 args 2 == 1. .multi else .exclusive
         rel = hctx.world.registerRelation nm kind
@@ -548,21 +548,21 @@ private cbEcsRegisterRelation : WT/TessHostCallback = fun env, caller, args, _na
         setResAt res 1 (WRT/valU32 (if rel.kind == .multi. 1 else 0))
 
 private cbEcsSpawn : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         e = match hctx.activeEvCtx ().
             val ctx => ctx.spawn ()
             null => hctx.world.spawn ()
         setResAt res 0 (WRT/valU64 (e.raw ()))
 
 private cbEcsDespawn : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         e = EntityId (argU64 args 0)
         match hctx.activeEvCtx ().
             val ctx => ctx.despawn e
             null => hctx.world.despawn e
 
 private cbEcsAddRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         e = EntityId (argU64 args 0)
         cid = ComponentId (argU32 args 1)
         data = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
@@ -571,7 +571,7 @@ private cbEcsAddRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr,
             null => hctx.world.addRaw e cid data
 
 private cbEcsRemoveRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         e = EntityId (argU64 args 0)
         cid = ComponentId (argU32 args 1)
         match hctx.activeEvCtx ().
@@ -579,7 +579,7 @@ private cbEcsRemoveRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _
             null => hctx.world.removeRaw e cid
 
 private cbEcsReadRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         e = EntityId (argU64 args 0)
         cid = ComponentId (argU32 args 1)
         out_buf = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
@@ -587,7 +587,7 @@ private cbEcsReadRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _n
         setResAt res 0 (WRT/valU32 n)
 
 private cbEcsWriteRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         e = EntityId (argU64 args 0)
         cid = ComponentId (argU32 args 1)
         data = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
@@ -595,7 +595,7 @@ private cbEcsWriteRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbEcsHasComp : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         e = EntityId (argU64 args 0)
         cid = ComponentId (argU32 args 1)
         ok = match hctx.activeEvCtx ().
@@ -604,7 +604,7 @@ private cbEcsHasComp : WT/TessHostCallback = fun env, caller, args, _na, res, _n
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbEcsGetCompOffset : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         e = EntityId (argU64 args 0)
         cid = ComponentId (argU32 args 1)
         off = match hctx.activeEvCtx ().
@@ -613,14 +613,14 @@ private cbEcsGetCompOffset : WT/TessHostCallback = fun env, caller, args, _na, r
         setResAt res 0 (WRT/valU32 off)
 
 private cbEcsInsertResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         rid = ResourceId (argU32 args 0)
         data = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
         hctx.ensureEcsHeadroom 4096
         hctx.world.insertResourceRaw rid data
 
 private cbEcsReadResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         rid = ResourceId (argU32 args 0)
         out_buf = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
         copied = match hctx.world.readResourceRaw rid.
@@ -634,17 +634,17 @@ private cbEcsReadResourceRaw : WT/TessHostCallback = fun env, caller, args, _na,
         setResAt res 0 (WRT/valU32 copied)
 
 private cbEcsRemoveResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         ok = hctx.world.removeResourceId (ResourceId (argU32 args 0))
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbEcsHasResource : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         ok = hctx.world.hasResourceId (ResourceId (argU32 args 0))
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbEcsGetResourceOffset : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         off = hctx.world.getResourceOffset (ResourceId (argU32 args 0))
         setResAt res 0 (WRT/valU32 off)
 
@@ -655,7 +655,7 @@ private unpackRel = fun id_u32: U32, kind_u32: U32 -> Relation.
     }
 
 private cbEcsLink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         src = EntityId (argU64 args 0)
         rel = unpackRel (argU32 args 1) (argU32 args 2)
         dst = EntityId (argU64 args 3)
@@ -664,7 +664,7 @@ private cbEcsLink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, e
             null => hctx.world.link src rel dst
 
 private cbEcsUnlink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         src = EntityId (argU64 args 0)
         rel = unpackRel (argU32 args 1) (argU32 args 2)
         dst = EntityId (argU64 args 3)
@@ -673,7 +673,7 @@ private cbEcsUnlink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr,
             null => hctx.world.unlink src rel dst
 
 private cbEcsUnlinkAll : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         src = EntityId (argU64 args 0)
         rel = unpackRel (argU32 args 1) (argU32 args 2)
         match hctx.activeEvCtx ().
@@ -681,7 +681,7 @@ private cbEcsUnlinkAll : WT/TessHostCallback = fun env, caller, args, _na, _r, _
             null => hctx.world.unlinkAll src rel
 
 private cbEcsTargetOf : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         src = EntityId (argU64 args 0)
         rel = unpackRel (argU32 args 1) (argU32 args 2)
         tgt = match hctx.activeEvCtx ().
@@ -696,7 +696,7 @@ private cbEcsTargetOf : WT/TessHostCallback = fun env, caller, args, _na, res, _
                 setResAt res 1 (WRT/valU32 0)
 
 private cbEcsHasEdge : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         src = EntityId (argU64 args 0)
         rel = unpackRel (argU32 args 1) (argU32 args 2)
         dst = EntityId (argU64 args 3)
@@ -706,12 +706,12 @@ private cbEcsHasEdge : WT/TessHostCallback = fun env, caller, args, _na, res, _n
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbEcsFlush : WT/TessHostCallback = fun env, caller, _a, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         hctx.ensureEcsHeadroom 65536
         hctx.world.flush ()
 
 private cbEcsIsAlive : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         e = EntityId (argU64 args 0)
         ok = match hctx.activeEvCtx ().
             val ctx => ctx.isAlive e
@@ -719,11 +719,11 @@ private cbEcsIsAlive : WT/TessHostCallback = fun env, caller, args, _na, res, _n
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbEcsEntityCount : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valU32 (hctx.world.entityCount ()))
 
 private cbEcsQueryBegin : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         ;; Wasm32 layout of `QuerySpec` (92 bytes):
         ;; n_comps@0, c0@4, c1@8, c2@12, c3@16,
         ;; with_ids.buffer@20..52, with_ids.count@52,
@@ -752,7 +752,7 @@ private cbEcsQueryBegin : WT/TessHostCallback = fun env, caller, args, _na, res,
         setResAt res 0 (WRT/valU32 qh)
 
 private cbEcsQueryNext : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         ;; `sret` return for `opt ChunkDesc` (28 bytes: 6x U32 ChunkDesc @0..24 + tag U8 @24).
         sret_ptr = argU32 args 0
         qh = argU32 args 1
@@ -772,19 +772,19 @@ private cbEcsQueryNext : WT/TessHostCallback = fun env, caller, args, _na, _r, _
             null => /mem/fill out_sl 0
 
 private cbEcsQueryEnd : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         hctx.cursors.end (argU32 args 0)
 
 ;; "grout.ecs.slab" host callback (returns 0 on Wasm32: base of imported `"grout"/"ecs"` linear memory)
 
 private cbSlabBaseAddr : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun _hctx.
+    runCb env caller eb ec el fun _hctx.
         setResAt res 0 (WRT/valU64 0)
 
 ;; "grout.events" host callbacks
 
 private cbEventsOnEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         cid = ComponentId (argU32 args 0)
         eid = EventId (argU32 args 1)
         prio = argI32 args 2
@@ -806,7 +806,7 @@ private cbEventsOnEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, 
         hctx.world.onEventRawOwned cid eid prio wasmEventTrampoline ud hctx.current_owner_id
 
 private cbEventsOnGlobalEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         eid = EventId (argU32 args 0)
         prio = argI32 args 1
         slot = argU32 args 2
@@ -826,7 +826,7 @@ private cbEventsOnGlobalEvent : WT/TessHostCallback = fun env, caller, args, _na
         hctx.world.onGlobalEventRawOwned eid prio wasmEventTrampoline ud hctx.current_owner_id
 
 private cbEventsFireRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         eid = EventId (argU32 args 0)
         tgt = EntityId (argU64 args 1)
         pay_off = argU32 args 2
@@ -858,7 +858,7 @@ private cbEventsFireRaw : WT/TessHostCallback = fun env, caller, args, _na, res,
         setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
 
 private cbEventsFireGlobalRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         eid = EventId (argU32 args 0)
         pay_off = argU32 args 1
         pay_len = argU32 args 2
@@ -880,7 +880,7 @@ private cbEventsFireGlobalRaw : WT/TessHostCallback = fun env, caller, args, _na
         setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
 
 private cbEventsSendRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         eid = EventId (argU32 args 0)
         pay_off = argU32 args 1
         pay_len = argU32 args 2
@@ -888,14 +888,14 @@ private cbEventsSendRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, 
         hctx.world.sendRaw eid pay_sl
 
 private cbEventsReadCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         eid = EventId (argU32 args 0)
         since_seq = argU64 args 1
         cnt = hctx.world.readEventCount eid since_seq
         setResAt res 0 (WRT/valU32 cnt)
 
 private cbEventsReadAt : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         eid = EventId (argU32 args 0)
         since_seq = argU64 args 1
         idx = argU32 args 2
@@ -906,72 +906,72 @@ private cbEventsReadAt : WT/TessHostCallback = fun env, caller, args, _na, res, 
         setResAt res 0 (WRT/valU64 next_seq)
 
 private cbEventsClearQueue : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         eid = EventId (argU32 args 0)
         hctx.world.clearEventQueue eid
 
 ;; "grout.time" host callbacks
 
 private cbTimeDelta : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valF32 hctx.time.dt)
 
 private cbTimeElapsed : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valF64 hctx.time.elapsed)
 
 private cbTimeFrame : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valU64 hctx.time.frame)
 
 private cbTimeNowNs : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valI64 (/instr/castWrap I64 hctx.time.now_ns))
 
 ;; "grout.input" host callbacks
 
 private cbInputKeyDown : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         ok = hctx.input.isKeyDown (/instr/castWrap U16 (argU32 args 0))
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbInputKeyPressed : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         ok = hctx.input.isKeyPressed (/instr/castWrap U16 (argU32 args 0))
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbInputKeyRepeated : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         ok = hctx.input.isKeyRepeated (/instr/castWrap U16 (argU32 args 0))
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbInputMouseX : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valF32 hctx.input.mouse_x)
 
 private cbInputMouseY : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valF32 hctx.input.mouse_y)
 
 private cbInputMouseDown : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         ok = hctx.input.isMouseDown (/instr/castWrap U8 (argU32 args 0))
         setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
 
 private cbInputScrollX : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valF32 hctx.input.scroll_x)
 
 private cbInputScrollY : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valF32 hctx.input.scroll_y)
 
 private cbInputCharCount : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valU32 (hctx.input.charCount ()))
 
 private cbInputCharAt : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el. fun hctx.
+    runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valU32 (hctx.input.charAt (argU32 args 0)))
 
 private resolvePolicySpec = fun
@@ -1185,7 +1185,7 @@ private instantiateRawViaEnv = fun
 ;;; Discharge Layer 2 `/grout/mod/ModWasmBackend 'C` against `hctx` using Layer 1 `EnvBuilder`.
 public runModWasmBackend = fun
     hctx: ptr 'C WasmHostContext
-    body: fun () -> $Out with [Mod/ModWasmBackend 'C, ...$Rest]
+    body: fun -> $Out with [Mod/ModWasmBackend 'C, ...$Rest]
 -> Out with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'C
@@ -1270,7 +1270,7 @@ public runModWasmBackend = fun
 public runGuestSwapBackend = fun
     hctx: ptr 'C WasmHostContext
     orch: ptr 'C (Mod/ModOrchestrator 'C)
-    body: fun () -> $Out with [Reload/GuestSwapBackend 'C, ...$Rest]
+    body: fun -> $Out with [Reload/GuestSwapBackend 'C, ...$Rest]
 -> Out with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'C
@@ -1422,14 +1422,14 @@ public NativeHostRunner = newtype struct {
     ;;; Discharge `[GroutEcs, GroutEcsSlab]` directly against `self.world`.
     runWorld = fun
         self: ptr 'C Self
-        body: fun () -> $O with [Ecs/GroutEcs, Ecs/GroutEcsSlab, ...$Rest]
+        body: fun -> $O with [Ecs/GroutEcs, Ecs/GroutEcsSlab, ...$Rest]
     -> O with [/mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err, ...Rest].
         Ecs/runWithWorldAndSlab self.world body
 
     ;;; Discharge `GroutEvents` directly against `self.world`.
     runEvents = fun
         self: ptr 'C Self
-        body: fun () -> $O with [Ecs/GroutEvents, ...$Rest]
+        body: fun -> $O with [Ecs/GroutEvents, ...$Rest]
     -> O with [
         /mem/ReadWrite 'Shared
         /mem/ReadWrite 'C
@@ -1443,7 +1443,7 @@ public NativeHostRunner = newtype struct {
     ;;; Discharge `GroutTime` directly against `self.time`.
     runTime = fun
         self: ptr $R Self
-        body: fun () -> $O with [AppMod/GroutTime, ...$Rest]
+        body: fun -> $O with [AppMod/GroutTime, ...$Rest]
     -> O with [/mem/Read R, /mem/Read 'C, /ctrl/Err, ...Rest].
         tp = self.time orelse /ctrl/fail 'InvalidState "NativeHostRunner missing FrameTime attachment"
         AppMod/runWithFrameTime tp body
@@ -1451,7 +1451,7 @@ public NativeHostRunner = newtype struct {
     ;;; Discharge `GroutInput` directly against `self.input`.
     runInput = fun
         self: ptr $R Self
-        body: fun () -> $O with [Win/GroutInput, ...$Rest]
+        body: fun -> $O with [Win/GroutInput, ...$Rest]
     -> O with [/mem/Read R, /mem/Read 'C, /ctrl/Err, ...Rest].
         ip = self.input orelse /ctrl/fail 'InvalidState "NativeHostRunner missing InputState attachment"
         Win/runWithInputState ip body
@@ -1459,7 +1459,7 @@ public NativeHostRunner = newtype struct {
     ;;; Discharge all standard Layer 2 SDK effects (`GroutEcs`, `GroutEcsSlab`, `GroutEvents`, `GroutTime`, `GroutInput`).
     runAll = fun
         self: ptr 'C Self
-        body: fun () -> $O with [
+        body: fun -> $O with [
             Ecs/GroutEcs
             Ecs/GroutEcsSlab
             Ecs/GroutEvents
@@ -1475,9 +1475,9 @@ public NativeHostRunner = newtype struct {
         /ctrl/Err
         ...Rest
     ].
-        self.runWorld. fun ().
-            self.runEvents. fun ().
-                self.runTime. fun ().
+        self.runWorld fun.
+            self.runEvents fun.
+                self.runTime fun.
                     self.runInput body
 
 ;;; Heap-pinned state owned by `WasmHost`.
@@ -1512,7 +1512,7 @@ public WasmHost = newtype struct {
     .state: opt ptr 'C WasmHostState = null
 } with
     ;;; Initialize a `WasmHost` with default 16..1024 Wasm pages for the shared `("grout", "ecs")` memory.
-    init = fun () -> Self with [
+    init = fun -> Self with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C
         /host/Interop
@@ -1811,8 +1811,8 @@ public WasmHost = newtype struct {
         ].
             hctx = self.hostContext ()
             hb = self.hookBridge ()
-            runModWasmBackend hctx. fun ().
-                hb.withGuestDispatch. fun ().
+            runModWasmBackend hctx fun.
+                hb.withGuestDispatch fun.
                     (self.app ()).startupWithBackend ()
 
     ;;; Unload a mod cleanly using Meta-World `DependsOn` / `OwnedBy` queries.
@@ -1827,7 +1827,7 @@ public WasmHost = newtype struct {
             /ctrl/Err
         ].
             hctx = self.hostContext ()
-            runModWasmBackend hctx. fun ().
+            runModWasmBackend hctx fun.
                 (self.app ()).unloadModWithBackend mod_id cascade
 
     ;;; Look up the live `WasmGuest` instance for loaded mod `mod_id`.
@@ -1943,7 +1943,7 @@ public WasmHost = newtype struct {
             /ctrl/Err
         ].
             hb = self.hookBridge ()
-            hb.withGuestDispatch. fun ().
+            hb.withGuestDispatch fun.
                 (self.app ()).stepFrameWithDispatch dt
 
     ;;; Poll watched guest mods via `/grout/reload/GuestReloader`.
@@ -1968,8 +1968,8 @@ public WasmHost = newtype struct {
         orch = self.orchestrator ()
         rel = self.reloader ()
         hrefs = (self.app ()).hostRefs ()
-        runModWasmBackend hctx. fun ().
-            runGuestSwapBackend hctx orch. fun ().
+        runModWasmBackend hctx fun.
+            runGuestSwapBackend hctx orch fun.
                 rel.poll hrefs orch events_out
 
     ;;; Trigger an immediate hot reload of `mod_id` via `/grout/reload/GuestReloader`.
@@ -1994,8 +1994,8 @@ public WasmHost = newtype struct {
         orch = self.orchestrator ()
         rel = self.reloader ()
         hrefs = (self.app ()).hostRefs ()
-        runModWasmBackend hctx. fun ().
-            runGuestSwapBackend hctx orch. fun ().
+        runModWasmBackend hctx fun.
+            runGuestSwapBackend hctx orch fun.
                 rel.reloadModNow hrefs orch mod_id
 
     ;;; Poll watched `.tesspack` asset packs via `/grout/reload/AssetReloader`.

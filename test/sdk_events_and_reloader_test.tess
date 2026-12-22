@@ -45,7 +45,7 @@ private mock_fail = shared false
 private mock_corrupt = shared false
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /host/Interop
@@ -116,12 +116,12 @@ private buildSingleItemPack = fun
     item_loc = local item
     /mem/move s[data_off ..< data_off + item_sz] (/unsafe/eraseAction (/mem/asBytes @item_loc))
 
-test sdk_slab_queries_events_and_time = fun () -> () with [
+test sdk_slab_queries_events_and_time = fun -> () with [
     /mem/ReadWrite 'Shared
     /host/Interop
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         w = local (ecs/World 'Shared 'Shared).initWithCapacity ecs/WorldId.sim_first 4096
         defer (w.deinit () catch ())
 
@@ -130,9 +130,9 @@ test sdk_slab_queries_events_and_time = fun () -> () with [
         ft.advance 0.50 2_000_000
 
         ecs/resetSdkHandlers ()
-        ecs/runWithWorldAndSlab @w. fun ().
-            ecs/runEventsWithWorld @w 1. fun ().
-                app/runWithFrameTime @ft. fun ().
+        ecs/runWithWorldAndSlab @w fun.
+            ecs/runEventsWithWorld @w 1 fun.
+                app/runWithFrameTime @ft fun.
                     /testing/expect. app/deltaSeconds () > 0.49 and app/deltaSeconds () < 0.51
                     /testing/expect. app/elapsedSeconds () > 0.74 and app/elapsedSeconds () < 0.76
                     /testing/expectEqual (U64 2) (app/frameNumber ())
@@ -166,7 +166,7 @@ test sdk_slab_queries_events_and_time = fun () -> () with [
                     ;; Zero-copy filtered SoA query advances only non-frozen entities using GroutTime.
                     dt = app/deltaSeconds ()
                     flt = ecs/QueryFilter.none.withoutComp c_frz
-                    ecs/sdkQuery2FilteredIn 'Shared c_pos c_vel flt. fun ents, ps, vs.
+                    ecs/sdkQuery2FilteredIn 'Shared c_pos c_vel flt fun ents, ps, vs.
                         i = local USize 0
                         while i < ents.len.
                             ps[i].x <- ps[i].x + vs[i].vx * dt
@@ -194,12 +194,12 @@ test sdk_slab_queries_events_and_time = fun () -> () with [
                     /testing/expectEqual (I32 0) dmg2.amount
                     /testing/expectEqual (I32 1) dmg2.trace
 
-test asset_reloader_debounce_reload_and_rollback = fun () -> () with [
+test asset_reloader_debounce_reload_and_rollback = fun -> () with [
     /mem/ReadWrite 'Shared
     /host/Interop
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mfs = local (/fs/MemoryFs 'Shared).empty
         defer mfs.deinit ()
         clk = local /time/StepClock.init 1_000_000_000 0
@@ -213,8 +213,8 @@ test asset_reloader_debounce_reload_and_rollback = fun () -> () with [
         buildSingleItemPack "cfg.asset.tess" ItemCfg{ .id = 1, .power = 10 } @p1
         mid = srv.mountPackBytes "test.tesspack" (p1.slice ()) 0
 
-        clk.run. fun ().
-            mfs.runRead. fun ().
+        clk.run fun.
+            mfs.runRead fun.
                 ar = local (reload/AssetReloader 'Shared).init reload/AssetReloaderConfig{
                     .poll_interval = /time/Duration.fromMs 100
                     .debounce_window = /time/Duration.fromMs 50
@@ -239,7 +239,7 @@ test asset_reloader_debounce_reload_and_rollback = fun () -> () with [
                 mock_power <- 25
                 mock_fail <- false
                 mock_corrupt <- false
-                runMockCompiler = fun body: fun () -> $Out with [
+                runMockCompiler = fun body: fun -> $Out with [
                     reload/AssetCompiler 'Shared
                     ...$Rest
                 ] -> Out
@@ -268,7 +268,7 @@ test asset_reloader_debounce_reload_and_rollback = fun () -> () with [
                 ;; Modify file -> first poll records debouncing
                 mfs.putFile "assets/cfg.asset.tess" "v2" 200
                 clk.advance 120_000_000
-                c1 = runMockCompiler. fun (). ar.poll @srv @evs
+                c1 = runMockCompiler fun. ar.poll @srv @evs
                 /testing/expectEqual (U32 0) c1
                 /testing/expectEqual (USize 1) (evs.len ())
                 /testing/expect. (evs.getPtr 0 catch unreachable).outcome == .debouncing
@@ -277,7 +277,7 @@ test asset_reloader_debounce_reload_and_rollback = fun () -> () with [
 
                 ;; After debounce window -> compiles and atomically reloads AssetServer
                 clk.advance 120_000_000
-                c2 = runMockCompiler. fun (). ar.poll @srv @evs
+                c2 = runMockCompiler fun. ar.poll @srv @evs
                 /testing/expectEqual (U32 1) c2
                 /testing/expect. (evs.getPtr 0 catch unreachable).outcome == .reloaded
                 /testing/expectEqual (U32 25) ((srv.getTyped ItemCfg "res://cfg.asset.tess").read ()).power
@@ -286,7 +286,7 @@ test asset_reloader_debounce_reload_and_rollback = fun () -> () with [
 
                 ;; Compile failure keeps prior pack intact
                 mock_fail <- true
-                ev_fail = local runMockCompiler. fun (). ar.reloadPackNow @srv mid
+                ev_fail = local runMockCompiler fun. ar.reloadPackNow @srv mid
                 defer ev_fail.deinit ()
                 /testing/expect. ev_fail.outcome == .compile_failed
                 /testing/expectEqual (U32 25) ((srv.getTyped ItemCfg "res://cfg.asset.tess").read ()).power
@@ -294,7 +294,7 @@ test asset_reloader_debounce_reload_and_rollback = fun () -> () with [
                 ;; Corrupt pack rejected by AssetServer keeps prior pack intact
                 mock_fail <- false
                 mock_corrupt <- true
-                ev_bad = local runMockCompiler. fun (). ar.reloadPackNow @srv mid
+                ev_bad = local runMockCompiler fun. ar.reloadPackNow @srv mid
                 defer ev_bad.deinit ()
                 /testing/expect. ev_bad.outcome == .reload_failed
                 /testing/expectEqual (U32 25) ((srv.getTyped ItemCfg "res://cfg.asset.tess").read ()).power
@@ -336,18 +336,18 @@ private globalStatefulHandler : ecs/SdkStatefulGlobalHandlerFn GlobalEv HandlerC
     ev.value <- ev.value + st.bonus
     if ev.value >= 100. .veto else .continue
 
-test sdk_global_stateful_and_queued_events = fun () -> () with [
+test sdk_global_stateful_and_queued_events = fun -> () with [
     /mem/ReadWrite 'Shared
     /host/Interop
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         w = local (ecs/World 'Shared 'Shared).initWithCapacity ecs/WorldId.sim_first 8192
         defer (w.deinit () catch ())
 
         ecs/resetSdkHandlers ()
-        ecs/runWithWorldAndSlab @w. fun ().
-            ecs/runEventsWithWorld @w 42. fun ().
+        ecs/runWithWorldAndSlab @w fun.
+            ecs/runEventsWithWorld @w 42 fun.
                 c_arm = ecs/sdkRegisterComponent Armor "grout_test.Armor2"
                 r_cfg = ecs/sdkRegisterResource ItemCfg "grout_test.ItemCfgRes"
                 ev_dmg = ecs/sdkRegisterEvent DamageEv "grout_test.Damage2"
@@ -396,7 +396,7 @@ test sdk_global_stateful_and_queued_events = fun () -> () with [
 
                 /testing/expectEqual (U32 2) (r1.count ())
                 sum1 = local I32 0
-                c1 = r1.read. fun n.
+                c1 = r1.read fun n.
                     sum1 <- sum1 + n.amount
                 /testing/expectEqual (U32 2) c1
                 /testing/expectEqual (I32 60) sum1
@@ -406,14 +406,14 @@ test sdk_global_stateful_and_queued_events = fun () -> () with [
                 w.swapEventQueues ()
                 ecs/sdkSend ev_note QueuedNote{ .code = 10, .amount = 100 }
                 sum2 = local I32 0
-                c2 = r2.read. fun n.
+                c2 = r2.read fun n.
                     sum2 <- sum2 + n.amount
                 /testing/expectEqual (U32 3) c2
                 /testing/expectEqual (I32 160) sum2
 
                 ;; Reader 1 only sees the newly sent frame-2 event (not duplicates).
                 sum1b = local I32 0
-                c1b = r1.read. fun n.
+                c1b = r1.read fun n.
                     sum1b <- sum1b + n.amount
                 /testing/expectEqual (U32 1) c1b
                 /testing/expectEqual (I32 100) sum1b

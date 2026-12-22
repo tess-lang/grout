@@ -13,7 +13,7 @@ win = ~/window
 private test_heap = shared (array 262144 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /ctrl/Err
@@ -23,7 +23,7 @@ private withHeap = fun
     /testing/expect. fl.initSlice test_heap[0 ..< 262144]
     fl.run body
 
-test window_state_input_transitions_and_effects = fun () -> () with [/ctrl/Err].
+test window_state_input_transitions_and_effects = fun -> () with [/ctrl/Err].
     ws = local win/WindowState.fromConfig win/WindowConfig{
         .title = "Grout Window"
         .width = 1024
@@ -52,7 +52,7 @@ test window_state_input_transitions_and_effects = fun () -> () with [/ctrl/Err].
     /testing/expect. ws.input.isMousePressed win/mouse_left
     /testing/expect. not ws.input.isMouseReleased win/mouse_left
 
-    win/runWithWindowState @ws. fun ().
+    win/runWithWindowState @ws fun.
         sz = win/windowSize ()
         fb = win/framebufferSize ()
         mp = win/mousePos ()
@@ -90,11 +90,11 @@ test window_state_input_transitions_and_effects = fun () -> () with [/ctrl/Err].
     /testing/expectEqual (U64 1) ws.poll_count
     /testing/expect. ws.should_close
 
-test window_meta_world_sync_and_web_canvas_helpers = fun () -> () with [
+test window_meta_world_sync_and_web_canvas_helpers = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ws = local win/WindowState.fromConfig win/WindowConfig{
             .title = "Canvas Host"
             .width = 800
@@ -135,7 +135,7 @@ test window_meta_world_sync_and_web_canvas_helpers = fun () -> () with [
         /testing/expect. wh.is_open
         /testing/expect. wh.is_primary
 
-test window_main_thread_affinity_discharge = fun () -> () with [/ctrl/Err].
+test window_main_thread_affinity_discharge = fun -> () with [/ctrl/Err].
     ws = local win/WindowState.fromConfig win/WindowConfig{
         .title = "Main Thread"
         .width = 640
@@ -143,7 +143,7 @@ test window_main_thread_affinity_discharge = fun () -> () with [/ctrl/Err].
     }
     ;; Simulate discharging `/thread/Affinity 'Main` cleanly without requiring OS thread syscalls on wasm32.
     res = do
-        win/runWindowOnMainThread @ws. fun ().
+        win/runWindowOnMainThread @ws fun.
             win/GroutWindow.width () + win/GroutWindow.height ()
     where
         (/thread/Affinity 'Main).check () => ()

@@ -254,10 +254,10 @@ public GLFW_MOUSE_BUTTON_2 : I32 = 1
 public GLFW_MOUSE_BUTTON_3 : I32 = 2
 
 ;;; Initialize the GLFW library.
-public glfwInit = external "c"/"glfwInit" fun () -> I32 with [/host/Interop]
+public glfwInit = external "c"/"glfwInit" fun -> I32 with [/host/Interop]
 
 ;;; Terminate the GLFW library and free all remaining windows and cursors.
-public glfwTerminate = external "c"/"glfwTerminate" fun () -> () with [/host/Interop]
+public glfwTerminate = external "c"/"glfwTerminate" fun -> () with [/host/Interop]
 
 ;;; Set an initialization hint before calling `glfwInit`.
 public glfwInitHint = external "c"/"glfwInitHint" fun hint: I32, value: I32 -> () with [
@@ -277,7 +277,7 @@ public glfwGetError =
         with [/host/Interop]
 
 ;;; Return the active GLFW runtime platform constant (`GLFW_PLATFORM_*`).
-public glfwGetPlatform = external "c"/"glfwGetPlatform" fun () -> I32 with [/host/Interop]
+public glfwGetPlatform = external "c"/"glfwGetPlatform" fun -> I32 with [/host/Interop]
 
 ;;; Return `GLFW_TRUE` when GLFW was compiled with support for `platform`.
 public glfwPlatformSupported = external "c"/"glfwPlatformSupported" fun platform: I32 -> I32 with [
@@ -285,7 +285,7 @@ public glfwPlatformSupported = external "c"/"glfwPlatformSupported" fun platform
 ]
 
 ;;; Reset all window creation hints to their defaults.
-public glfwDefaultWindowHints = external "c"/"glfwDefaultWindowHints" fun () -> () with [
+public glfwDefaultWindowHints = external "c"/"glfwDefaultWindowHints" fun -> () with [
     /host/Interop
 ]
 
@@ -373,7 +373,7 @@ public glfwGetWindowContentScale =
         with [/host/Interop]
 
 ;;; Process all pending OS window and input events without blocking.
-public glfwPollEvents = external "c"/"glfwPollEvents" fun () -> () with [/host/Interop]
+public glfwPollEvents = external "c"/"glfwPollEvents" fun -> () with [/host/Interop]
 
 ;;; Query the last reported state of keyboard `key` on `window`.
 public glfwGetKey = external "c"/"glfwGetKey" fun window: opt ptr 'C GLFWwindow, key: I32 -> I32
@@ -452,7 +452,7 @@ public glfwGetClipboardString =
         with [/host/Interop]
 
 ;;; Return `GLFW_TRUE` when a Vulkan loader and ICD were dynamically found by GLFW.
-public glfwVulkanSupported = external "c"/"glfwVulkanSupported" fun () -> I32 with [/host/Interop]
+public glfwVulkanSupported = external "c"/"glfwVulkanSupported" fun -> I32 with [/host/Interop]
 
 ;;; Return the required Vulkan instance extension names and write their count to `count`.
 public glfwGetRequiredInstanceExtensions =

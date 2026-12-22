@@ -423,67 +423,67 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
         ;;; Stage spawning a new entity from preallocated slot headroom.
         spawn = fun self: ptr $R Self -> EntityId
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.spawnPreallocated self.entities
 
         ;;; Stage despawning entity `e`.
         despawn = fun self: ptr $R Self, e: EntityId -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.despawn e
 
         ;;; Stage adding or upserting component `comp` on entity `e`.
         add = fun self: ptr $R Self, e: EntityId, comp: Component $T, value: T -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.add e comp value
 
         ;;; Stage attaching a zero-sized tag component `comp` on entity `e`.
         addTag = fun self: ptr $R Self, e: EntityId, comp: Component $T -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.addTag e comp
 
         ;;; Stage removing component `comp` from entity `e`.
         remove = fun self: ptr $R Self, e: EntityId, comp: Component $T -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.remove e comp
 
         ;;; Stage adding raw component bytes for `comp_id` on entity `e`.
         addRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, bytes: ptr $RB slice U8 -> ()
             with [/mem/Read R, /mem/Read RB, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.addRaw e comp_id bytes
 
         ;;; Stage removing raw `comp_id` from entity `e`.
         removeRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.removeRaw e comp_id
 
         ;;; Stage adding relationship edge `src --rel--> dst`.
         link = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.link src rel dst
 
         ;;; Stage removing relationship edge `src --rel--> dst`.
         unlink = fun self: ptr $R Self, src: EntityId, rel: Relation, dst: EntityId -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.unlink src rel dst
 
         ;;; Stage removing all outgoing edges `(src, rel, *)`.
         unlinkAll = fun self: ptr $R Self, src: EntityId, rel: Relation -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.commands.unlinkAll src rel
 
         ;;; Stage emitting a raw queued event into the world's double-buffered `EventQueueStore`.
         sendRaw = fun self: ptr $R Self, ev_id: EventId, payload: ptr $Rp slice U8 -> ()
             with [/mem/Read R, /mem/Read Rp, /mem/ReadWrite RM, /ctrl/Err].
-                self.cmd_alloc.run. fun ().
+                self.cmd_alloc.run fun.
                     self.staged_sends.push ev_id payload
 
         ;;; Stage emitting a typed queued event into the world's double-buffered `EventQueueStore`.
@@ -530,7 +530,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
                 "nested event dispatch exceeded max_event_nesting_depth"
             mark = self.scratch.save ()
             defer self.scratch.restore mark
-            staged = self.scratch.run. fun (). /mem/create RM E
+            staged = self.scratch.run fun. /mem/create RM E
             staged.* <- payload.*
             res = (self.fire_fn)
                 (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) self))
@@ -563,7 +563,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
             mark = self.scratch.save ()
             defer self.scratch.restore mark
             nbytes : USize = if payload_bytes.len == 0. 1 else payload_bytes.len
-            staged = self.scratch.run. fun (). /mem/alloc RM U8 nbytes
+            staged = self.scratch.run fun. /mem/alloc RM U8 nbytes
             when payload_bytes.len > 0.
                 /mem/move staged payload_bytes
             res = (self.fire_fn)
@@ -595,7 +595,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
                 "nested event dispatch exceeded max_event_nesting_depth"
             mark = self.scratch.save ()
             defer self.scratch.restore mark
-            staged = self.scratch.run. fun (). /mem/create RM E
+            staged = self.scratch.run fun. /mem/create RM E
             staged.* <- payload.*
             res = (self.fire_global_fn)
                 (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) self))
@@ -624,7 +624,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
             mark = self.scratch.save ()
             defer self.scratch.restore mark
             nbytes : USize = if payload_bytes.len == 0. 1 else payload_bytes.len
-            staged = self.scratch.run. fun (). /mem/alloc RM U8 nbytes
+            staged = self.scratch.run fun. /mem/alloc RM U8 nbytes
             when payload_bytes.len > 0.
                 /mem/move staged payload_bytes
             res = (self.fire_global_fn)
@@ -829,7 +829,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
         .cmd_alloc: ScratchAlloc = ScratchAlloc.init (/mem/emptySlice RM U8)
     } with
         ;;; Initialize an empty `EventBus` (scratch buffers allocate lazily on first dispatch).
-        init = fun () -> Self.
+        init = fun -> Self.
             Self{}
 
         ;;; Release all handler tables, queued event buffers, and scratch buffers.
@@ -1117,7 +1117,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
 
             mark = self.scratch.save ()
             defer self.scratch.restore mark
-            ctx_ptr = (@self.scratch).run. fun (). /mem/create RM Ctx
+            ctx_ptr = (@self.scratch).run fun. /mem/create RM Ctx
             ctx_ptr.* <- Ctx{
                 .world_id = world_id
                 .slab = slab
@@ -1189,7 +1189,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
 
             mark = self.scratch.save ()
             defer self.scratch.restore mark
-            (@self.scratch).run. fun ().
+            (@self.scratch).run fun.
                 prop_loc = local prop
                 queue = local QueueList.empty
                 visited = local VisitedMap.empty
@@ -1269,7 +1269,7 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
 
             mark = self.scratch.save ()
             defer self.scratch.restore mark
-            ctx_ptr = (@self.scratch).run. fun (). /mem/create RM Ctx
+            ctx_ptr = (@self.scratch).run fun. /mem/create RM Ctx
             ctx_ptr.* <- Ctx{
                 .world_id = world_id
                 .slab = slab

@@ -9,17 +9,17 @@
 ecs = ~/ecs
 win = ~/window
 
-public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
-    /c/c_allocator.run. fun () -> () with [
+public main = fun -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run fun -> () with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C
         /host/Interop
         /ctrl/Err
     ].
-        /thread/onMainThread. fun ().
+        /thread/onMainThread fun.
             runGlfwSmoke ()
 
-private runGlfwSmoke = fun () -> () with [
+private runGlfwSmoke = fun -> () with [
     /mem/ReadWrite 'C
     /mem/Alloc 'C
     /thread/Affinity 'Main
@@ -56,7 +56,7 @@ private runGlfwSmoke = fun () -> () with [
         "expected non-zero GLFWwindow native handle"
 
     ws = local win/WindowState.fromConfig cfg
-    win/runGlfwWindow @gw @ws. fun ().
+    win/runGlfwWindow @gw @ws fun.
         w = win/GroutWindow.width ()
         h = win/GroutWindow.height ()
         /ctrl/assert 'GlfwSizeMismatch (w == 640 and h == 360).

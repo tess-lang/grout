@@ -13,7 +13,7 @@ mod = ~/mod
 private test_heap = shared (array 524288 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /ctrl/Err
@@ -216,11 +216,11 @@ private mod_b_bad_sig_abi_json : ptr 'Constant slice U8 =
     \\  "lifecycle": { "on_load": false, "on_unload": false, "on_reload": false, "export_state": false, "import_state": false, "on_init": false }
     \\}
 
-test orchestrator_dag_topo_semver_and_cycle_diagnostics = fun () -> () with [
+test orchestrator_dag_topo_semver_and_cycle_diagnostics = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Diamond DAG: boss -> (physics, combat) -> core, plus absent optional dep on audio.
         orch = local (mod/ModOrchestrator 'Shared).init ()
         defer orch.deinit ()
@@ -303,11 +303,11 @@ private MockWasmState = struct {
     .last_slice_mask: U32 = 0
 }
 
-test orchestrator_tier1_cross_guest_abi_wiring_and_mismatch_rejection = fun () -> () with [
+test orchestrator_tier1_cross_guest_abi_wiring_and_mismatch_rejection = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mw = /mem/create 'Shared (ecs/MetaWorld 'Shared)
         mw.* <- (ecs/MetaWorld 'Shared).init ()
         defer do
@@ -485,7 +485,7 @@ private blacksmithDeclare : mod/ModPhaseFn 'Shared = fun ctx, _u.
 private blacksmithWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
     tr : ptr 'Shared MutualTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared MutualTrace) (raw_u orelse unreachable)
     ;; Exercise `GroutMod` boundary effect natively via `runWithGroutMod`.
-    ctx.runWithGroutMod. fun ().
+    ctx.runWithGroutMod fun.
         tr.blacksmith_saw_alchemy <- mod/GroutMod.isModLoaded "mod.alchemy" and mod/GroutMod.hasService "alchemy.transmute"
         tr.blacksmith_called_transmute <- mod/GroutMod.callServiceI32 "alchemy.transmute" 2 5
     ;; Attach `around` interceptor onto alchemy's hook point declared in Phase 1.
@@ -497,11 +497,11 @@ private blacksmithUnload : mod/ModPhaseFn 'Shared = fun _ctx, raw_u.
     tr : ptr 'Shared MutualTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared MutualTrace) (raw_u orelse unreachable)
     tr.unloaded_count <- tr.unloaded_count + 1
 
-test orchestrator_tier2_mutual_deps_and_relational_unload = fun () -> () with [
+test orchestrator_tier2_mutual_deps_and_relational_unload = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mw = /mem/create 'Shared (ecs/MetaWorld 'Shared)
         mw.* <- (ecs/MetaWorld 'Shared).init ()
         defer do
@@ -554,7 +554,7 @@ test orchestrator_tier2_mutual_deps_and_relational_unload = fun () -> () with [
             .on_unload = blacksmithUnload
         }
 
-        rep = local mod/runNativeOnly 'Shared. fun ().
+        rep = local mod/runNativeOnly 'Shared fun.
             orch.bootstrap host
         defer rep.deinit ()
         /testing/expect. rep.isOk ()
@@ -586,7 +586,7 @@ test orchestrator_tier2_mutual_deps_and_relational_unload = fun () -> () with [
 
         ;; Non-cascade unload of `mod.alchemy` must fail because `mod.enchant` depends on it!
         blocked = local false
-        mod/runNativeOnly 'Shared. fun ().
+        mod/runNativeOnly 'Shared fun.
             do
                 _ = orch.unloadMod host "mod.alchemy" false
                 ()
@@ -598,7 +598,7 @@ test orchestrator_tier2_mutual_deps_and_relational_unload = fun () -> () with [
         ;; Cascade unload of `mod.alchemy` unloads `mod.enchant` first, then `mod.alchemy`,
         ;; detaching alchemy's hooks, unmounting `alchemy_pack`, removing `alchemy.transmute`,
         ;; and despawning Meta-World entities.
-        unloaded_n = mod/runNativeOnly 'Shared. fun ().
+        unloaded_n = mod/runNativeOnly 'Shared fun.
             orch.unloadMod host "mod.alchemy" true
         /testing/expectEqual (USize 2) unloaded_n
         /testing/expect. not orch.isModActive "mod.alchemy"

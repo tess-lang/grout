@@ -10,7 +10,7 @@ private embedded_manifest : ptr 'Constant mod/ModManifestData = /comptime/embedA
 private test_heap = shared (array 131072 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /ctrl/Err
@@ -53,7 +53,7 @@ private buildSyntheticWasmWithSection = fun
     out.appendSlice (body.slice ())
     out
 
-test semver_and_version_req_matching = fun () -> () with [/ctrl/Err].
+test semver_and_version_req_matching = fun -> () with [/ctrl/Err].
     v100 = mod/SemVer.parse "1.0.0"
     v123 = mod/SemVer.parse "v1.2.3-beta.1"
     v200 = mod/SemVer.parse "2.0.0"
@@ -97,11 +97,11 @@ test semver_and_version_req_matching = fun () -> () with [/ctrl/Err].
         /ctrl/Err => fun _e. bad_ver <- true
     /testing/expect bad_ver
 
-test embedded_mod_data_and_wasm_section_roundtrip = fun () -> () with [
+test embedded_mod_data_and_wasm_section_roundtrip = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Load zero-copy `mod.data.tess` embedded via `/comptime/embedAsset`.
         m = local (mod/ModManifest 'Shared).fromData embedded_manifest
         defer m.deinit ()

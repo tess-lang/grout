@@ -46,7 +46,7 @@ public GroutUiInputBridge = newtype struct {
     .scroll_scale: F32 = 32.0
 } with
     ;;; Create a new `GroutUiInputBridge` with default desktop/web scroll scaling (`32 px/step`).
-    init = fun () -> Self. Self{}
+    init = fun -> Self. Self{}
 
     ;;; Populate `out` with the current frame's viewport, pointer, scroll, key, char, and clipboard state.
     pollFrameInput = fun
@@ -389,7 +389,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
     ;;; Discharge `effect TextShaper` against this renderer's `FontRegistry`.
     runTextShaper = fun
         self: ptr $Rs Self
-        body: fun () -> $O with [st/TextShaper, ...$Rest]
+        body: fun -> $O with [st/TextShaper, ...$Rest]
     -> O with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
         (@self.fonts).run body
 
@@ -926,6 +926,6 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         /ctrl/Err
     ].
         stats = self.uploadAndPrepare viewport_w viewport_h scale_factor commands shaped_glyphs
-        gfx/withRenderPass pass_desc. fun ().
+        gfx/withRenderPass pass_desc fun.
             self.drawPrepared ()
         stats

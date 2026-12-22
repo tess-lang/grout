@@ -231,7 +231,7 @@ public AssetServer = fun RM: Region -> Type.
         .events: EventList = EventList.empty
     } with
         ;;; Initialize an empty `AssetServer`.
-        init = fun () -> Self.
+        init = fun -> Self.
             Self{}
 
         ;;; Release all owned mount buffers, generation maps, and event queues.

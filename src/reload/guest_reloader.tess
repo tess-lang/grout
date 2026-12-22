@@ -104,7 +104,7 @@ public ReloadMigrationHook = effect RM: Region.
 ;;; Discharge `ReloadMigrationHook RM` as a no-op when no schema migrations are pending.
 public runNoopMigrationHook = fun
     RM: Region
-    body: fun () -> $Out with [ReloadMigrationHook RM, ...$Rest]
+    body: fun -> $Out with [ReloadMigrationHook RM, ...$Rest]
 -> Out with [...Rest].
     body () where
         (ReloadMigrationHook RM).migrateBeforeSwap _ _ _ => 0
@@ -118,7 +118,7 @@ public ShaderPipelineSwapper = effect RM: Region.
 ;;; Discharge `ShaderPipelineSwapper RM` as a no-op for headless or non-GPU hosts.
 public runNoopShaderSwapper = fun
     RM: Region
-    body: fun () -> $Out with [ShaderPipelineSwapper RM, ...$Rest]
+    body: fun -> $Out with [ShaderPipelineSwapper RM, ...$Rest]
 -> Out with [...Rest].
     body () where
         (ShaderPipelineSwapper RM).swapShader _ _ => ()
@@ -953,7 +953,7 @@ public GuestReloader = fun RM: Region -> Type.
 
 private c_tess_compiler_new =
     external "c"/"tess_compiler_new"
-        fun () -> opt ptr 'C Opaque
+        fun -> opt ptr 'C Opaque
         with [/host/Interop]
 
 private c_tess_compiler_free =
@@ -1105,7 +1105,7 @@ public LibTessCCompiler = newtype struct {
     ;;; Execute `body` with `GuestCompiler 'C` discharged in-process by this `libtess` compiler.
     run = fun
         self: ptr $Rs Self
-        body: fun () -> $Out with [GuestCompiler 'C, ...$Rest]
+        body: fun -> $Out with [GuestCompiler 'C, ...$Rest]
     -> Out with [/mem/Read Rs, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err, ...Rest].
         body () where
             (GuestCompiler 'C).compileWasmSource path src _mod_id => self.compileSource path src
@@ -1161,7 +1161,7 @@ public CliGuestCompiler = fun RM: Region -> Type.
         ;;; Execute `body` with `GuestCompiler RM` discharged via `tess build --target=wasm32`.
         run = fun
             self: ptr $Rs Self
-            body: fun () -> $Out with [GuestCompiler RM, ...$Rest]
+            body: fun -> $Out with [GuestCompiler RM, ...$Rest]
         -> Out with [
             /mem/ReadWrite Rs
             /mem/ReadWrite RM

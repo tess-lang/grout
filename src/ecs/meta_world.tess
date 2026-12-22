@@ -217,7 +217,7 @@ public MetaWorld = fun RM: Region -> Type.
         .handles: MetaHandles
     } with
         ;;; Initialize a new `MetaWorld` with `WorldId.meta_world` and all standard components and relations registered.
-        init = fun () -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        init = fun -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             w = local InnerWorld.initWithId WorldId.meta_world
             unwind defer (w.deinit () catch ())
 

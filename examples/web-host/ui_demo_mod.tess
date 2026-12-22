@@ -40,7 +40,7 @@ private g_text = shared (/mem/ArrayList 'Shared U8) undefined
 private g_last_stats = shared gui/UiRenderStats undefined
 
 private withModHeap = fun
-    body: fun () -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
+    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
 -> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
     unless g_heap_ready.
         g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
@@ -53,7 +53,7 @@ private withModHeap = fun
 public ui_alloc_font_buf = fun len: U32 -> U32 with [/mem/ReadWrite 'Shared].
     when not g_initialized or len == 0. return 0
     do
-        withModHeap. fun ().
+        withModHeap fun.
             when g_font_staging is val prev.
                 /mem/free prev
                 g_font_staging <- null
@@ -67,7 +67,7 @@ public ui_alloc_font_buf = fun len: U32 -> U32 with [/mem/ReadWrite 'Shared].
 public ui_load_ttf_font = fun len: U32 -> U32 with [/mem/ReadWrite 'Shared].
     when not g_initialized or len == 0. return 0
     do
-        withModHeap. fun ().
+        withModHeap fun.
             buf = g_font_staging orelse return 0
             defer do
                 /mem/free buf
@@ -80,23 +80,23 @@ public ui_load_ttf_font = fun len: U32 -> U32 with [/mem/ReadWrite 'Shared].
         /ctrl/Err => fun _: /ctrl/Error -> U32. 0
 
 ;;; Return the quad count emitted during the most recent rendered frame.
-public ui_quad_count = fun () -> U32 with [/mem/Read 'Shared].
+public ui_quad_count = fun -> U32 with [/mem/Read 'Shared].
     g_last_stats.quad_count
 
 ;;; Return the scissor/texture draw batch count from the most recent rendered frame.
-public ui_batch_count = fun () -> U32 with [/mem/Read 'Shared].
+public ui_batch_count = fun -> U32 with [/mem/Read 'Shared].
     g_last_stats.batch_count
 
 ;;; Return the glyph atlas upload count from the most recent rendered frame.
-public ui_atlas_uploads = fun () -> U32 with [/mem/Read 'Shared].
+public ui_atlas_uploads = fun -> U32 with [/mem/Read 'Shared].
     g_last_stats.atlas_uploads
 
 ;;; Return the total primary button clicks recorded in the interactive UI.
-public ui_click_count = fun () -> U32 with [/mem/Read 'Shared].
+public ui_click_count = fun -> U32 with [/mem/Read 'Shared].
     g_clicks
 
 ;;; Return the current UTF-8 byte length of the editable `textInput` buffer.
-public ui_text_len = fun () -> U32 with [/mem/Read 'Shared].
+public ui_text_len = fun -> U32 with [/mem/Read 'Shared].
     /instr/castWrap U32 (g_text.len ())
 
 private formatCountLabel = fun
@@ -135,7 +135,7 @@ private formatCountLabel = fun
             pos <- pos + 1
     buf[0 ..< pos]
 
-private buildShowcaseUi = fun () -> () with [
+private buildShowcaseUi = fun -> () with [
     sc/Ui
     /mem/ReadWrite 'Shared
     /mem/Alloc 'Shared
@@ -154,14 +154,14 @@ private buildShowcaseUi = fun () -> () with [
     inc_buf = local [U8 0] ** 32
     inc_label = formatCountLabel "Increment" g_clicks inc_buf[0 ..< 32]
 
-    _ = sc/withStyleSheet sheet. fun ().
-        sc/withDirection dir. fun ().
-            sc/withTextStyle { .font_id = g_ui_font }. fun ().
+    _ = sc/withStyleSheet sheet fun.
+        sc/withDirection dir fun.
+            sc/withTextStyle { .font_id = g_ui_font } fun.
                 sc/col {
                     .class = sc/class_panel
                     .sizing = sc/grow2 ()
                     .style = { .padding = sc/pad 16.0, .gap = 12.0 }
-                }. fun ().
+                } fun.
                     ;; Header toolbar with theme, direction, and counter controls.
                     sc/row {
                         .class = sc/class_card
@@ -173,9 +173,9 @@ private buildShowcaseUi = fun () -> () with [
                             .gap = 10.0
                             .shadow = card_shadow
                         }
-                    }. fun ().
+                    } fun.
                         sw/label "Slate Portable UI Demo" { .class = sc/class_heading }
-                        sc/row { .style = { .gap = 8.0 } }. fun ().
+                        sc/row { .style = { .gap = 8.0 } } fun.
                             btn_theme = sw/button (if g_dark_theme. "Theme: Dark" else "Theme: Light") { .id = "btn_theme" }
                             when btn_theme.clicked.
                                 g_dark_theme <- not g_dark_theme
@@ -190,7 +190,7 @@ private buildShowcaseUi = fun () -> () with [
                     sc/row {
                         .sizing = sc/grow2 ()
                         .style = { .gap = 12.0 }
-                    }. fun ().
+                    } fun.
                         ;; Left controls panel.
                         sc/col {
                             .class = sc/class_card
@@ -200,13 +200,13 @@ private buildShowcaseUi = fun () -> () with [
                                 .gap = 10.0
                                 .shadow = card_shadow
                             }
-                        }. fun ().
-                            sc/flow { .sizing = sc/growW () }. fun ().
+                        } fun.
+                            sc/flow { .sizing = sc/growW () } fun.
                                 sc/span "Portable " {}
                                 sc/inlineBox {
                                     .class = sc/class_badge_ok
                                     .style = { .padding = sc/padXY 6.0 2.0 }
-                                }. fun ().
+                                } fun.
                                     sc/text "SDF" {}
                                 sc/span " UI running over GroutGfx (WebGPU / WebGL2)." {}
 
@@ -245,26 +245,26 @@ private buildShowcaseUi = fun () -> () with [
                                 .gap = 8.0
                                 .shadow = card_shadow
                             }
-                        }. fun ().
+                        } fun.
                             sw/label "Scrollable Scissor List" {}
                             sw/scrollView {
                                 .id = "sv_items"
                                 .sizing = sc/sizing (sc/grow ()) (sc/fixed 160.0)
                                 .style = { .gap = 6.0 }
-                            }. fun ().
+                            } fun.
                                 i = local U32 0
                                 while i < 12.
-                                    sc/idScope (U64 i). fun ().
+                                    sc/idScope (U64 i) fun.
                                         sc/row {
                                             .class = sc/class_panel
                                             .sizing = sc/growW ()
                                             .style = { .padding = sc/padXY 10.0 6.0 }
-                                        }. fun ().
+                                        } fun.
                                             sw/label "Scrollable Row Item" {}
                                     i <- i + 1
 
 ;;; Initialize the Slate UI context, portable `.spirv32` SDF renderer, and demo state.
-public on_load = fun () -> () with [
+public on_load = fun -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
     win/GroutWindow
@@ -285,7 +285,7 @@ public on_load = fun () -> () with [
     g_ui_font <- st/FontId.default
     g_font_staging <- null
 
-    withModHeap. fun ().
+    withModHeap fun.
         g_text <- (/mem/ArrayList 'Shared U8).empty
         g_text.appendSlice "Hello Slate"
         g_ui_ctx <- (sc/UiContext 'Shared).init ()
@@ -304,9 +304,9 @@ public on_frame = fun dt: F32 -> U32 with [
 ].
     when not g_initialized. return 0
     g_bridge.pollFrameInput dt @g_input
-    withModHeap. fun ().
-        g_renderer.runTextShaper. fun ().
-            g_ui_ctx.runFrame @g_input. fun ().
+    withModHeap fun.
+        g_renderer.runTextShaper fun.
+            g_ui_ctx.runFrame @g_input fun.
                 buildShowcaseUi ()
         out_p = local g_ui_ctx.frameOutput ()
         g_bridge.applyFrameOutput @out_p
@@ -338,12 +338,12 @@ public on_render = fun _time_s: F32 -> () with [
         .clear_b = if g_dark_theme. 0.095 else 0.97
         .clear_a = 1.0
     }
-    withModHeap. fun ().
-        gfx/withRenderPass pass. fun ().
+    withModHeap fun.
+        gfx/withRenderPass pass fun.
             g_renderer.drawPrepared ()
 
 ;;; Release GPU and Slate UI resources on clean unload.
-public on_unload = fun () -> () with [
+public on_unload = fun -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
     win/GroutWindow
@@ -352,7 +352,7 @@ public on_unload = fun () -> () with [
     /ctrl/Err
 ].
     when g_initialized.
-        withModHeap. fun ().
+        withModHeap fun.
             when g_font_staging is val buf.
                 /mem/free buf
                 g_font_staging <- null
@@ -362,7 +362,7 @@ public on_unload = fun () -> () with [
         g_initialized <- false
 
 ;;; Trusted native plugin callback table sharing the exact same lifecycle functions.
-protected trustedCallbacks = fun () -> gfx/TrustedPluginCallbacks.
+protected trustedCallbacks = fun -> gfx/TrustedPluginCallbacks.
     gfx/TrustedPluginCallbacks{
         .id = "grout.demo.slate_ui"
         .on_load = @on_load
@@ -371,13 +371,13 @@ protected trustedCallbacks = fun () -> gfx/TrustedPluginCallbacks.
         .on_unload = @on_unload
     }
 
-test ui_demo_mod_trusted_native_plugin_parity = fun () -> () with [
+test ui_demo_mod_trusted_native_plugin_parity = fun -> () with [
     /mem/ReadWrite 'C
     /mem/ReadWrite 'Shared
     /host/Interop
     /ctrl/Err
 ].
-    /c/c_allocator.run. fun () -> () with [
+    /c/c_allocator.run fun -> () with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C
         /mem/ReadWrite 'Shared

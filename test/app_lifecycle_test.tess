@@ -13,7 +13,7 @@ app = ~/app
 private test_heap = shared (array 524288 U8) undefined
 
 private withHeap = fun
-    body: fun () -> () with [
+    body: fun -> () with [
         /mem/Alloc 'Shared
         /mem/ReadWrite 'Shared
         /mem/ReadWrite 'Ecs
@@ -140,12 +140,12 @@ private gameplayWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
         _ = /ext/callNext () tok c
         appendEv t "game:frame_exit")
 
-test app_six_schedules_fixed_step_wasm_and_shutdown = fun () -> () with [
+test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         my_app = local (app/App 'Shared 'Ecs).init 60
         defer (my_app.deinit () catch ())
 

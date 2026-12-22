@@ -107,17 +107,17 @@ private mod_v2_src : ptr 'Constant slice U8 =
     \\        counter
     \\
 
-public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
-    /c/c_allocator.run. fun () -> () with [
+public main = fun -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run fun -> () with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C
         /host/Interop
         /ctrl/Err
     ].
-        (/fs/hostFsRead 'C).run. fun ().
-            (/fs/hostFsWrite 'C).run. fun ().
-                (/process/hostProcess 'C).run. fun ().
-                    /time/host_clock.run. fun ().
+        (/fs/hostFsRead 'C).run fun.
+            (/fs/hostFsWrite 'C).run fun.
+                (/process/hostProcess 'C).run fun.
+                    /time/host_clock.run fun.
                         /ctrl/assert 'InvalidArgs (/host/argsCount () >= 3). "usage: native_so_reload_driver <tess_bin> <stdlib_root> <work_dir>"
                         tess_bin = /host/arg 0
                         stdlib_root = /host/arg 1
@@ -144,8 +144,8 @@ public main = fun () -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
                         }
                         defer reloader.deinit ()
 
-                        reload/runHostDynLibLoader 'C. fun ().
-                            compiler.run. fun ().
+                        reload/runHostDynLibLoader 'C fun.
+                            compiler.run fun.
                                 ;; Load V1 (`counter = 100`, step adds 10 -> 110, 120).
                                 _ = reloader.loadModule @shell (reload/NativeModuleDesc 'C){
                                     .name = dupC "live_mod"

@@ -352,7 +352,7 @@ public ModWasmBackend = effect RM: Region.
 ;;; Discharge `ModWasmBackend RM` for native-only hosts (fails cleanly if a `.wasm` mod is instantiated).
 public runNativeOnly = fun
     RM: Region
-    body: fun () -> $Out with [ModWasmBackend RM, ...$Rest]
+    body: fun -> $Out with [ModWasmBackend RM, ...$Rest]
 -> Out with [/ctrl/Err, ...Rest].
     do
         body ()
@@ -369,7 +369,7 @@ public runNativeOnly = fun
 ;;; Discharges natively via `ModPhaseCtx.runWithGroutMod` or lowers to `"grout.mod"` Wasm imports.
 public GroutMod = effect [/attr/abi "grout.mod"].
     ;;; Return the current `ModPhase` discriminant (`0=declare`, `1=wire`, `2=ready`, `3=running`).
-    currentPhase : fun () -> U32
+    currentPhase : fun -> U32
     ;;; Return `true` when mod `id` is currently loaded and active.
     isModLoaded : fun id: ptr $R slice U8 -> Bool with [/mem/Read R]
     ;;; Define (or look up) a named Hook Chain point during `.declare`, returning its `HookPointId` raw value.
@@ -1041,7 +1041,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
         ;;; Discharge the `GroutMod` boundary effect natively against this `ModPhaseCtx`.
         runWithGroutMod = fun
             self: ptr $Rs Self
-            body: fun () -> $Out with [GroutMod, ...$Rest]
+            body: fun -> $Out with [GroutMod, ...$Rest]
         -> Out with [
             /mem/Read Rs
             /mem/ReadWrite RM
@@ -1225,7 +1225,7 @@ public ModOrchestrator = fun RM: Region -> Type.
         .bootstrapped: Bool = false
     } with
         ;;; Initialize an empty `ModOrchestrator`.
-        init = fun () -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        init = fun -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             sh = /mem/create RM Shared
             sh.* <- Shared{}
             Self{ .shared = sh }

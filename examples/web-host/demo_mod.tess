@@ -90,7 +90,7 @@ public wave_shader = shader.
     fs_uv = shared 'Input [/attr/location 0] (vec 2 F32)
     out_color = shared 'Output [/attr/location 0] (vec 4 F32)
 
-    public vert = fun () -> () with [
+    public vert = fun -> () with [
         /attr/stage .vertex
         /mem/Read 'Input
         /mem/Write 'Output
@@ -103,7 +103,7 @@ public wave_shader = shader.
         position <- /math/vec4 px py 0.0 1.0
         vs_uv <- /math/vec2 ux uy
 
-    public frag = fun () -> () with [
+    public frag = fun -> () with [
         /attr/stage .fragment
         /mem/Read 'Uniform
         /mem/Read 'Input
@@ -150,16 +150,16 @@ private g_mouse_x = shared F32 0.5
 private g_mouse_y = shared F32 0.5
 
 ;;; Return the byte length of the embedded `.asset.tess` palette title string.
-public asset_title_len = fun () -> U32.
+public asset_title_len = fun -> U32.
     t = palette_asset.title.asSlice ()
     /instr/castWrap U32 t.len
 
 ;;; Return the configured initial entity count from the embedded `.asset.tess` palette asset.
-public asset_initial_entities = fun () -> U32.
+public asset_initial_entities = fun -> U32.
     palette_asset.initial_entities
 
 ;;; Initialize ECS schemas, spawn orbital entities from `palette.asset.tess`, and create GPU pipeline resources.
-public on_load = fun () -> () with [
+public on_load = fun -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
     win/GroutWindow
@@ -330,13 +330,13 @@ public on_render = fun _time_s: F32 -> () with [
         .clear_b = cc[2]
         .clear_a = cc[3]
     }
-    gfx/withRenderPass pass. fun ().
+    gfx/withRenderPass pass fun.
         gfx/GroutGfx.setPipeline (gfx/PipelineHandle g_pipeline_id)
         gfx/GroutGfx.setBindGroup 0 (gfx/BindGroupHandle g_bind_group_id)
         gfx/GroutGfx.draw 3 1 0 0
 
 ;;; Release GPU resources owned by this mod on graceful unload.
-public on_unload = fun () -> () with [
+public on_unload = fun -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
     win/GroutWindow
@@ -363,7 +363,7 @@ public hook_energy_around = fun tok: U32, base_energy: I32 -> I32 with [/ext/Hoo
     boosted * 2
 
 ;;; Trusted native plugin callback table exposing the exact same lifecycle functions without Wasm glue.
-protected trustedCallbacks = fun () -> gfx/TrustedPluginCallbacks.
+protected trustedCallbacks = fun -> gfx/TrustedPluginCallbacks.
     gfx/TrustedPluginCallbacks{
         .id = "grout.demo.wave"
         .on_load = @on_load
@@ -372,13 +372,13 @@ protected trustedCallbacks = fun () -> gfx/TrustedPluginCallbacks.
         .on_unload = @on_unload
     }
 
-test demo_mod_trusted_native_plugin_parity = fun () -> () with [
+test demo_mod_trusted_native_plugin_parity = fun -> () with [
     /mem/ReadWrite 'C
     /mem/ReadWrite 'Shared
     /host/Interop
     /ctrl/Err
 ].
-    /c/c_allocator.run. fun () -> () with [
+    /c/c_allocator.run fun -> () with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C
         /mem/ReadWrite 'Shared

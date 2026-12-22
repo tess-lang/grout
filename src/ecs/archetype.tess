@@ -344,7 +344,7 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
         .by_sig_hash: SigBucketMap = SigBucketMap.empty
     } with
         ;;; Initialize with archetype `0` representing the empty signature `[]`.
-        init = fun () -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        init = fun -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             store = local Self{}
             empty_ids = /mem/emptySlice RM ComponentId
             sig_h = hashSignature empty_ids

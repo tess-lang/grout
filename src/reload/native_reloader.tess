@@ -68,7 +68,7 @@ public buildVersionedLibPath = fun
 
 ;;; C-ABI symbol names resolved by `NativeReloader` from a `--emit=sharedlib` host module.
 public NativeSymbolNames = struct {
-    ;;; Optional `fun () -> U32` returning the module's ABI contract version.
+    ;;; Optional `fun -> U32` returning the module's ABI contract version.
     .abi_version: ptr 'Constant slice U8 = "tess_host_mod_abi_version"
     ;;; Optional `fun shell: opt ptr 'C Opaque -> I32` invoked on initial load (`0` = ok).
     .on_load: ptr 'Constant slice U8 = "tess_host_mod_on_load"
@@ -140,7 +140,7 @@ public DynLibLoader = effect RM: Region.
         /mem/Alloc RM
         /ctrl/Err
     ]
-    ;;; Invoke resolved `abi_version` symbol `sym_token` (`fun () -> U32`).
+    ;;; Invoke resolved `abi_version` symbol `sym_token` (`fun -> U32`).
     callAbiVersion : fun sym_token: U64 -> U32 with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
     ;;; Invoke resolved `on_load` or `on_unload` symbol `sym_token` (`fun shell -> I32`).
     callLifecycle : fun sym_token: U64, shell_ptr: opt ptr 'C Opaque -> I32
@@ -168,7 +168,7 @@ public SharedLibCompiler = effect RM: Region.
         diag_out: ptr RM (/mem/ArrayList RM U8)
     -> Bool with [/mem/ReadWrite RM, /mem/Alloc RM, /fs/FsRead RM, /fs/FsWrite RM, /ctrl/Err]
 
-private CAbiVersionFn = ptr 'Constant (fun () -> U32 with [/host/Interop])
+private CAbiVersionFn = ptr 'Constant (fun -> U32 with [/host/Interop])
 private CLifecycleFn = ptr 'Constant (fun opt ptr 'C Opaque -> I32 with [/host/Interop])
 private COnReloadFn = ptr 'Constant (fun opt ptr 'C Opaque, opt ptr 'C buffer U8, USize -> I32 with [
     /host/Interop
@@ -193,7 +193,7 @@ private tokenToOpaque = fun tok: U64 -> opt ptr 'C Opaque.
 ;;; Discharge `DynLibLoader RM` against real OS dynamic loading (`/host/dlOpen`, `/host/dlSym`, `/host/dlClose`, `/host/dlError`).
 public runHostDynLibLoader = fun
     RM: Region
-    body: fun () -> $Out with [DynLibLoader RM, ...$Rest]
+    body: fun -> $Out with [DynLibLoader RM, ...$Rest]
 -> Out with [/mem/ReadWrite RM, /mem/Alloc RM, /host/Interop, /ctrl/Err, ...Rest].
     body () where
         (DynLibLoader RM).dlOpen path => ptrToToken (/host/dlOpen path)
@@ -280,7 +280,7 @@ public CliSharedLibCompiler = fun RM: Region -> Type.
         ;;; Execute `body` with `SharedLibCompiler RM` discharged via `tess build --target=native --emit=sharedlib`.
         run = fun
             self: ptr $Rs Self
-            body: fun () -> $Out with [SharedLibCompiler RM, ...$Rest]
+            body: fun -> $Out with [SharedLibCompiler RM, ...$Rest]
         -> Out with [
             /mem/Read Rs
             /mem/ReadWrite RM

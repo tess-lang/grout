@@ -385,9 +385,9 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
     ;;; Release a bind group handle.
     destroyBindGroup : fun handle: BindGroupHandle -> ()
     ;;; Return the current presentation surface width in physical pixels.
-    surfaceWidth : fun () -> U32
+    surfaceWidth : fun -> U32
     ;;; Return the current presentation surface height in physical pixels.
-    surfaceHeight : fun () -> U32
+    surfaceHeight : fun -> U32
     ;;; Open a render pass targeting `desc.target` (or the swapchain when `TextureHandle.swapchain`).
     beginRenderPass : fun desc: RenderPassDesc -> ()
     ;;; Bind `pipeline` inside the active render or compute pass.
@@ -404,13 +404,13 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
     ;;; Issue a non-indexed instanced draw call inside the active render pass.
     draw : fun vertex_count: U32, instance_count: U32, first_vertex: U32, first_instance: U32 -> ()
     ;;; Close the active render pass.
-    endRenderPass : fun () -> ()
+    endRenderPass : fun -> ()
     ;;; Open a compute pass.
-    beginComputePass : fun () -> ()
+    beginComputePass : fun -> ()
     ;;; Dispatch `(workgroups_x, workgroups_y, workgroups_z)` compute workgroups inside the active compute pass.
     dispatch : fun workgroups_x: U32, workgroups_y: U32, workgroups_z: U32 -> ()
     ;;; Close the active compute pass.
-    endComputePass : fun () -> ()
+    endComputePass : fun -> ()
 
 private spirvWordsAsBytes = fun words: ptr $R slice U32 -> ptr R slice U8.
     when words.len == 0. return /mem/emptySlice R U8
@@ -442,14 +442,14 @@ public pushConstants = fun offset: U32, value: $T -> () with [GroutGfx].
 ;;; Execute `body` inside a scoped render pass, always closing the pass via `defer`.
 public withRenderPass = fun
     desc: RenderPassDesc
-    body: fun () -> $Out with [GroutGfx, ...$Rest]
+    body: fun -> $Out with [GroutGfx, ...$Rest]
 -> Out with [GroutGfx, ...Rest].
     GroutGfx.beginRenderPass desc
     defer GroutGfx.endRenderPass ()
     body ()
 
 ;;; Execute `body` inside a scoped compute pass, always closing the pass via `defer`.
-public withComputePass = fun body: fun () -> $Out with [GroutGfx, ...$Rest] -> Out with [
+public withComputePass = fun body: fun -> $Out with [GroutGfx, ...$Rest] -> Out with [
     GroutGfx
     ...Rest
 ].
@@ -671,7 +671,7 @@ public GfxRecorder = fun RM: Region -> Type.
 ;;; Discharge `GroutGfx` against a freestanding `GfxRecorder RM` via a zero-overhead `where` handler.
 public runWithGfxRecorder = fun
     rec: ptr $Rr (GfxRecorder $RM)
-    body: fun () -> $Out with [GroutGfx, ...$Rest]
+    body: fun -> $Out with [GroutGfx, ...$Rest]
 -> Out with [/mem/ReadWrite Rr, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err, ...Rest].
     do body () where
         GroutGfx.registerShader name target spv_hash spv_bytes manifest_json => do
@@ -854,11 +854,11 @@ public runWithGfxRecorder = fun
 public runRecorderShaderSwapper = fun
     RM: Region
     rec: ptr $Rr (GfxRecorder RM)
-    body: fun () -> $Out with [reload/ShaderPipelineSwapper RM, ...$Rest]
+    body: fun -> $Out with [reload/ShaderPipelineSwapper RM, ...$Rest]
 -> Out with [/mem/ReadWrite Rr, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err, ...Rest].
     do body () where
         (reload/ShaderPipelineSwapper RM).swapShader _mod_id entry => do
-            runWithGfxRecorder rec. fun ().
+            runWithGfxRecorder rec fun.
                 match rec.findShaderByNamePtr entry.name.
                     val existing => do
                         ok = GroutGfx.replaceShader existing.handle entry.spv_hash entry.spv_bytes entry.manifest_json

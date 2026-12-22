@@ -91,7 +91,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
         SlabType = Slab
 
         ;;; Create a standalone `World` with default `WorldId.sim_first` and an owned 64 KiB slab.
-        init = fun () -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        init = fun -> Self with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             initWithCapacity WorldId.sim_first ~/ecs/slab/default_initial_bytes
 
         ;;; Create a standalone `World` with an explicit `world_id` and an owned 64 KiB slab.

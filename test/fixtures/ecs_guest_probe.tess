@@ -12,7 +12,7 @@ private ScoreResource = struct {
     .points: U32 = 0
 }
 
-public on_load = fun () -> () with [ecs/GroutEcs, /ctrl/Err].
+public on_load = fun -> () with [ecs/GroutEcs, /ctrl/Err].
     _ = ecs/sdkRegisterComponent Transform "demo.Transform"
     _ = ecs/sdkRegisterResource ScoreResource "demo.Score"
 

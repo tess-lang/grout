@@ -6,19 +6,19 @@ wt = ~/window/types
 ;;; Compiler-lowered boundary effect (`"grout.window"`) exposing portable window queries and controls.
 public GroutWindow = effect [/attr/abi "grout.window"].
     ;;; Return the logical window width in screen coordinates / CSS pixels.
-    width : fun () -> U32
+    width : fun -> U32
     ;;; Return the logical window height in screen coordinates / CSS pixels.
-    height : fun () -> U32
+    height : fun -> U32
     ;;; Return the physical framebuffer width in pixels.
-    framebufferWidth : fun () -> U32
+    framebufferWidth : fun -> U32
     ;;; Return the physical framebuffer height in pixels.
-    framebufferHeight : fun () -> U32
+    framebufferHeight : fun -> U32
     ;;; Return the current display DPI content scale factor (`>= 1.0`).
-    contentScale : fun () -> F32
+    contentScale : fun -> F32
     ;;; Return `true` when the user or host has requested the window to close.
-    shouldClose : fun () -> Bool
+    shouldClose : fun -> Bool
     ;;; Signal that the window should close at the end of the current frame.
-    requestClose : fun () -> ()
+    requestClose : fun -> ()
     ;;; Update the window title (or HTML document title in browser hosts).
     setTitle : fun title: ptr $R slice U8 -> () with [/mem/Read R]
     ;;; Request an OS/browser pointer cursor shape hint for the window surface.
@@ -28,7 +28,7 @@ public GroutWindow = effect [/attr/abi "grout.window"].
     ;;; Read UTF-8 text from the platform clipboard into `dst`, returning the number of bytes written.
     clipboardText : fun dst: ptr $R slice U8 -> U32 with [/mem/Write R]
     ;;; Poll pending OS or browser window/input events.
-    pollEvents : fun () -> ()
+    pollEvents : fun -> ()
 
 ;;; Compiler-lowered boundary effect (`"grout.input"`) exposing portable keyboard and pointer input.
 public GroutInput = effect [/attr/abi "grout.input"].
@@ -39,30 +39,30 @@ public GroutInput = effect [/attr/abi "grout.input"].
     ;;; Return `true` on the frame `key` generated an OS key-repeat event.
     isKeyRepeated : fun key: wt/KeyCode -> Bool
     ;;; Return the pointer horizontal position in logical window coordinates.
-    mouseX : fun () -> F32
+    mouseX : fun -> F32
     ;;; Return the pointer vertical position in logical window coordinates.
-    mouseY : fun () -> F32
+    mouseY : fun -> F32
     ;;; Return `true` while mouse button `btn` is held down.
     isMouseDown : fun btn: wt/MouseButton -> Bool
     ;;; Return the accumulated horizontal scroll wheel delta for the current frame.
-    scrollX : fun () -> F32
+    scrollX : fun -> F32
     ;;; Return the accumulated vertical scroll wheel delta for the current frame.
-    scrollY : fun () -> F32
+    scrollY : fun -> F32
     ;;; Return the number of typed UTF-32 Unicode scalar values queued for this frame.
-    charCount : fun () -> U32
+    charCount : fun -> U32
     ;;; Return the `index`-th typed UTF-32 character queued for this frame (`0` if out of bounds).
     charAt : fun index: U32 -> U32
 
 ;;; Return the logical window dimensions `[width, height]` via `GroutWindow`.
-public windowSize = fun () -> /math/UVec2 with [GroutWindow].
+public windowSize = fun -> /math/UVec2 with [GroutWindow].
     [GroutWindow.width (), GroutWindow.height ()]
 
 ;;; Return the physical framebuffer dimensions `[width, height]` via `GroutWindow`.
-public framebufferSize = fun () -> /math/UVec2 with [GroutWindow].
+public framebufferSize = fun -> /math/UVec2 with [GroutWindow].
     [GroutWindow.framebufferWidth (), GroutWindow.framebufferHeight ()]
 
 ;;; Return the current pointer position `[x, y]` via `GroutInput`.
-public mousePos = fun () -> /math/Vec2 with [GroutInput].
+public mousePos = fun -> /math/Vec2 with [GroutInput].
     [GroutInput.mouseX (), GroutInput.mouseY ()]
 
 ;;; Return `true` while `key` is held down via `GroutInput`.
@@ -82,15 +82,15 @@ public isMouseDown = fun btn: wt/MouseButton -> Bool with [GroutInput].
     GroutInput.isMouseDown btn
 
 ;;; Return the accumulated horizontal scroll wheel delta for the current frame via `GroutInput`.
-public scrollX = fun () -> F32 with [GroutInput].
+public scrollX = fun -> F32 with [GroutInput].
     GroutInput.scrollX ()
 
 ;;; Return the accumulated vertical scroll wheel delta for the current frame via `GroutInput`.
-public scrollY = fun () -> F32 with [GroutInput].
+public scrollY = fun -> F32 with [GroutInput].
     GroutInput.scrollY ()
 
 ;;; Return the number of typed UTF-32 characters queued for the current frame via `GroutInput`.
-public charCount = fun () -> U32 with [GroutInput].
+public charCount = fun -> U32 with [GroutInput].
     GroutInput.charCount ()
 
 ;;; Return the `index`-th typed UTF-32 character queued for this frame via `GroutInput`.
@@ -112,7 +112,7 @@ public clipboardText = fun dst: ptr $R slice U8 -> U32 with [GroutWindow, /mem/W
 ;;; Discharge `GroutInput` directly against a freestanding `InputState`.
 public runWithInputState = fun
     input: ptr $Ri wt/InputState
-    body: fun () -> $Out with [GroutInput, ...$Rest]
+    body: fun -> $Out with [GroutInput, ...$Rest]
 -> Out with [/mem/Read Ri, ...Rest].
     do body () where
         GroutInput.isKeyDown key => input.isKeyDown key
@@ -129,7 +129,7 @@ public runWithInputState = fun
 ;;; Discharge both `GroutWindow` and `GroutInput` against a freestanding `WindowState`.
 public runWithWindowState = fun
     state: ptr $Rw wt/WindowState
-    body: fun () -> $Out with [GroutWindow, GroutInput, ...$Rest]
+    body: fun -> $Out with [GroutWindow, GroutInput, ...$Rest]
 -> Out with [/mem/ReadWrite Rw, ...Rest].
     do body () where
         GroutWindow.width () => state.width
@@ -163,7 +163,7 @@ public runWithWindowState = fun
 ;;; Run a windowing operation requiring `/thread/Affinity 'Main`, enforcing main-thread execution at compile time.
 public runWindowOnMainThread = fun
     state: ptr $Rw wt/WindowState
-    body: fun () -> $Out with [GroutWindow, GroutInput, /thread/Affinity 'Main, ...$Rest]
+    body: fun -> $Out with [GroutWindow, GroutInput, /thread/Affinity 'Main, ...$Rest]
 -> Out with [/mem/ReadWrite Rw, /thread/Affinity 'Main, ...Rest].
     (/thread/Affinity 'Main).check ()
     runWithWindowState state body
