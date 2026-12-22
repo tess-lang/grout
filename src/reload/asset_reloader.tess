@@ -7,7 +7,7 @@
 
 asset = ~/asset
 
-private statMtimeOrZero = fun R: Region, path: ptr $Rs slice U8 -> I128
+private statMtimeOrZero = fun R: Region, path: str $Rs -> I128
     with [/mem/Read Rs, /fs/FsRead R].
         when path.len == 0. return 0
         do
@@ -39,9 +39,9 @@ public AssetWatchInput = fun RM: Region -> Type.
 public AssetSourcePair = fun Rv: Region, Rs: Region -> Type.
     struct {
         ;;; Virtual path inside the `.tesspack` bundle.
-        .virtual_path: ptr Rv slice U8
+        .virtual_path: str Rv
         ;;; Source file path on disk or in `MemoryFs`.
-        .source_path: ptr Rs slice U8
+        .source_path: str Rs
     }
 
 ;;; Compilation artifact returned by `AssetCompiler.compilePack`.

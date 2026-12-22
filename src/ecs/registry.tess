@@ -149,12 +149,12 @@ public TypeRegistry = fun RM: Region -> Type.
             self.name_bytes.deinit ()
 
         ;;; Return the UTF-8 name slice at `(off, len)`.
-        nameSlice = fun self: ptr $R Self, off: U32, len: U32 -> ptr RM slice U8 with [/mem/Read R].
+        nameSlice = fun self: ptr $R Self, off: U32, len: U32 -> str RM with [/mem/Read R].
             sl = self.name_bytes.slice ()
             start = /instr/castWrap USize off
             sl[start ..< start + /instr/castWrap USize len]
 
-        private internName = fun self: ptr $R Self, name: ptr $RN slice U8 -> U32
+        private internName = fun self: ptr $R Self, name: str $RN -> U32
             with [/mem/ReadWrite R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 off = /instr/castWrap U32 (self.name_bytes.len ())
                 self.name_bytes.appendSlice name
@@ -219,7 +219,7 @@ public TypeRegistry = fun RM: Region -> Type.
                 self.relations.get idx catch /ctrl/fail 'OutOfBounds "unknown RelationId"
 
         ;;; Look up a registered component by exact stable name.
-        findComponentByName = fun self: ptr $R Self, name: ptr $RN slice U8 -> opt ComponentId
+        findComponentByName = fun self: ptr $R Self, name: str $RN -> opt ComponentId
             with [/mem/Read R, /mem/Read RN, /mem/Read RM].
                 nh = /hash/fnv1aBytes name
                 when self.comp_by_name.get nh is val idx.
@@ -229,7 +229,7 @@ public TypeRegistry = fun RM: Region -> Type.
                 null
 
         ;;; Look up a registered resource by exact stable name.
-        findResourceByName = fun self: ptr $R Self, name: ptr $RN slice U8 -> opt ResourceId
+        findResourceByName = fun self: ptr $R Self, name: str $RN -> opt ResourceId
             with [/mem/Read R, /mem/Read RN, /mem/Read RM].
                 nh = /hash/fnv1aBytes name
                 when self.res_by_name.get nh is val idx.
@@ -239,7 +239,7 @@ public TypeRegistry = fun RM: Region -> Type.
                 null
 
         ;;; Look up a registered relation by exact stable name.
-        findRelationByName = fun self: ptr $R Self, name: ptr $RN slice U8 -> opt Relation
+        findRelationByName = fun self: ptr $R Self, name: str $RN -> opt Relation
             with [/mem/Read R, /mem/Read RN, /mem/Read RM].
                 nh = /hash/fnv1aBytes name
                 when self.rel_by_name.get nh is val idx.
@@ -336,7 +336,7 @@ public TypeRegistry = fun RM: Region -> Type.
         ;;; Register a component from raw layout metadata (used across Wasm/SDK boundaries).
         registerComponentRaw = fun
             self: ptr $R Self
-            name: ptr $RN slice U8
+            name: str $RN
             layout_hash: U64
             size: U32
             align: U32
@@ -354,7 +354,7 @@ public TypeRegistry = fun RM: Region -> Type.
         registerComponent = fun
             self: ptr $R Self
             erase T: Type
-            name: ptr $RN slice U8
+            name: str $RN
         -> Component T with [
             /mem/ReadWrite R
             /mem/Read RN
@@ -372,7 +372,7 @@ public TypeRegistry = fun RM: Region -> Type.
         registerComponentWithDefault = fun
             self: ptr $R Self
             erase T: Type
-            name: ptr $RN slice U8
+            name: str $RN
             default_val: T
         -> Component T with [
             /mem/ReadWrite R
@@ -391,7 +391,7 @@ public TypeRegistry = fun RM: Region -> Type.
         registerHostComponent = fun
             self: ptr $R Self
             erase T: Type
-            name: ptr $RN slice U8
+            name: str $RN
         -> Component T with [
             /mem/ReadWrite R
             /mem/Read RN
@@ -490,7 +490,7 @@ public TypeRegistry = fun RM: Region -> Type.
         ;;; Register a portable resource from raw layout metadata.
         registerResourceRaw = fun
             self: ptr $R Self
-            name: ptr $RN slice U8
+            name: str $RN
             layout_hash: U64
             size: U32
             align: U32
@@ -508,7 +508,7 @@ public TypeRegistry = fun RM: Region -> Type.
         registerResource = fun
             self: ptr $R Self
             erase T: Type
-            name: ptr $RN slice U8
+            name: str $RN
         -> Resource T with [
             /mem/ReadWrite R
             /mem/Read RN
@@ -526,7 +526,7 @@ public TypeRegistry = fun RM: Region -> Type.
         registerResourceWithDefault = fun
             self: ptr $R Self
             erase T: Type
-            name: ptr $RN slice U8
+            name: str $RN
             default_val: T
         -> Resource T with [
             /mem/ReadWrite R
@@ -545,7 +545,7 @@ public TypeRegistry = fun RM: Region -> Type.
         registerHostResource = fun
             self: ptr $R Self
             erase T: Type
-            name: ptr $RN slice U8
+            name: str $RN
         -> Resource T with [
             /mem/ReadWrite R
             /mem/Read RN
@@ -606,7 +606,7 @@ public TypeRegistry = fun RM: Region -> Type.
         ;;; Register an event payload from raw layout metadata.
         registerEventRaw = fun
             self: ptr $R Self
-            name: ptr $RN slice U8
+            name: str $RN
             layout_hash: U64
             size: U32
             align: U32
@@ -624,7 +624,7 @@ public TypeRegistry = fun RM: Region -> Type.
         registerEvent = fun
             self: ptr $R Self
             erase E: Type
-            name: ptr $RN slice U8
+            name: str $RN
         -> Event E with [
             /mem/ReadWrite R
             /mem/Read RN
@@ -642,7 +642,7 @@ public TypeRegistry = fun RM: Region -> Type.
         registerHostEvent = fun
             self: ptr $R Self
             erase E: Type
-            name: ptr $RN slice U8
+            name: str $RN
         -> Event E with [
             /mem/ReadWrite R
             /mem/Read RN
@@ -658,7 +658,7 @@ public TypeRegistry = fun RM: Region -> Type.
         ;;; Register a named entity-to-entity relationship (`.exclusive` or `.multi`).
         registerRelation = fun
             self: ptr $R Self
-            name: ptr $RN slice U8
+            name: str $RN
             kind: RelationKind
         -> Relation with [
             /mem/ReadWrite R

@@ -67,7 +67,7 @@ private phaseVeto : ecs/SdkTagHandlerFn DamageEv = fun _entity, ev.
     .veto
 
 private buildSingleItemPack = fun
-    path: ptr $Rp slice U8
+    path: str $Rp
     item: ItemCfg
     out: ptr $Ro (/mem/ArrayList 'Shared U8)
 -> () with [/mem/Read Rp, /mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].

@@ -56,7 +56,7 @@ public ExtraEnvConfigFn = ptr 'Constant (fun (
 ) -> () with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err])
 
 ;;; Return `true` when `policy` permits capability namespace `cap` (not denied and present).
-public isCapPermitted = fun policy: ptr 'C (/ext/PolicySpec 'C), cap: ptr $Rc slice U8 -> Bool
+public isCapPermitted = fun policy: ptr 'C (/ext/PolicySpec 'C), cap: str $Rc -> Bool
     with [/mem/Read Rc, /mem/Read 'C].
         match policy.findCapRule cap.
             val rule => rule.policy != .deny
@@ -178,7 +178,7 @@ public ModPolicyEntry = struct {
     .policy: /ext/PolicySpec 'C = (/ext/PolicySpec 'C).init ()
 }
 
-WasmHandlerBoxList = /mem/ArrayList 'C (ptr 'C WasmHandlerBox)
+WasmHandlerBoxList = /mem/ArrayList 'C ptr 'C WasmHandlerBox
 GuestSlotList = /mem/ArrayList 'C GuestSlot
 PolicyEntryList = /mem/ArrayList 'C ModPolicyEntry
 
@@ -205,7 +205,7 @@ public WasmHostContext = newtype struct {
     ;;; Currently executing owner ID (used by `GroutEvents.onEvent`).
     .current_owner_id: U32 = 0
     ;;; Stack of active re-entrant ECS `EventContext` pointers.
-    .active_ev_ctxs: array 32 (opt ptr 'C EventContext) = [null] ** 32
+    .active_ev_ctxs: array 32 opt ptr 'C EventContext = [null] ** 32
     ;;; Current depth of `active_ev_ctxs`.
     .ev_depth: U32 = 0
     ;;; Shared ECS batch query cursor table.
@@ -281,7 +281,7 @@ public WasmHostContext = newtype struct {
         self.extra_env_user_data <- user_data
 
     ;;; Store or replace the explicit `/ext/PolicySpec 'C` for `mod_id`.
-    setModPolicy = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, policy: /ext/PolicySpec 'C -> ()
+    setModPolicy = fun self: ptr $R Self, mod_id: str $Rm, policy: /ext/PolicySpec 'C -> ()
         with [/mem/ReadWrite R, /mem/Read Rm, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
             i = local USize 0
             while i < self.policies.len ().
@@ -296,7 +296,7 @@ public WasmHostContext = newtype struct {
             self.policies.append ModPolicyEntry{ .mod_id = id_copy, .policy = policy }
 
     ;;; Look up an explicit `/ext/PolicySpec 'C` registered for `mod_id`, or `null`.
-    findModPolicy = fun self: ptr $R Self, mod_id: ptr $Rm slice U8 -> opt ptr 'C (/ext/PolicySpec 'C)
+    findModPolicy = fun self: ptr $R Self, mod_id: str $Rm -> opt ptr 'C (/ext/PolicySpec 'C)
         with [/mem/Read R, /mem/Read Rm, /mem/Read 'C].
             i = local USize 0
             while i < self.policies.len ().
@@ -335,7 +335,7 @@ public WasmHostContext = newtype struct {
             null
 
     ;;; Look up an active `GuestSlot` by `mod_id`.
-    findGuestSlotByModId = fun self: ptr $R Self, mod_id: ptr $Rm slice U8 -> opt ptr 'C GuestSlot
+    findGuestSlotByModId = fun self: ptr $R Self, mod_id: str $Rm -> opt ptr 'C GuestSlot
         with [/mem/Read R, /mem/Read Rm, /mem/Read 'C].
             i = local USize 0
             while i < self.guests.len ().
@@ -376,7 +376,7 @@ public WasmHostContext = newtype struct {
             _ = self.rt.growMemory self.ecs_mem_id pages @err_b orelse /ctrl/fail 'OutOfMemory "failed to grow Wasmtime ECS memory"
             ms = self.rt.memoryData self.ecs_mem_id orelse /ctrl/fail 'WasmMemoryError "failed to read grown ECS memory"
             mp = ms.ptr orelse /ctrl/fail 'WasmMemoryError "grown ECS memory pointer is null"
-            fresh_sl : ptr 'C slice U8 = /unsafe/eraseAction mp[0 ..< ms.len]
+            fresh_sl : str 'C = /unsafe/eraseAction mp[0 ..< ms.len]
             self.world.syncExternalBuffer fresh_sl
 
 ;; Low-level Wasmtime callback marshaling helpers
@@ -402,7 +402,7 @@ private setResAt = fun results: opt ptr 'C buffer WT/TessVal, idx: USize, v: WRT
             r[idx] <- WRT/toRawVal v
 
 ;;; Borrow a bounds-checked slice from the active Wasm caller's default Memory 0.
-public readCallerMem0 = fun caller: opt ptr 'C Opaque, ptr_off: U32, len: U32 -> ptr 'C slice U8
+public readCallerMem0 = fun caller: opt ptr 'C Opaque, ptr_off: U32, len: U32 -> str 'C
     with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
         when len == 0. return /mem/emptySlice 'C U8
         ms = WRT/callerMemory caller "memory" orelse /ctrl/fail 'WasmMemoryError "guest missing default 'memory' export"
@@ -473,7 +473,7 @@ private wasmEventTrampoline : ErasedHandlerFn = fun
     when comp_raw is val cp, box_p.comp_size > 0.
         ca = gptr.allocScratch box_p.comp_size 8
         comp_addr <- ca
-        src_sl : ptr 'C slice U8 = /unsafe/eraseAction. do
+        src_sl : str 'C = /unsafe/eraseAction. do
             sb : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) cp
             sb[0 ..< /instr/castWrap USize box_p.comp_size]
         gptr.writeMem0 ca src_sl
@@ -482,7 +482,7 @@ private wasmEventTrampoline : ErasedHandlerFn = fun
     when box_p.ev_size > 0.
         ea = gptr.allocScratch box_p.ev_size 8
         ev_addr <- ea
-        src_ev : ptr 'C slice U8 = /unsafe/eraseAction. do
+        src_ev : str 'C = /unsafe/eraseAction. do
             sb : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) event_raw
             sb[0 ..< /instr/castWrap USize box_p.ev_size]
         gptr.writeMem0 ea src_ev
@@ -494,7 +494,7 @@ private wasmEventTrampoline : ErasedHandlerFn = fun
         WRT/valU32 ev_addr
     ]
     res_arr = local [WRT/valU32 0]
-    disp_name : ptr 'Constant slice U8 = if gptr.hasExport "grout_dispatch_event".
+    disp_name : str 'Constant = if gptr.hasExport "grout_dispatch_event".
         "grout_dispatch_event"
     else
         "mosaic_dispatch_event"
@@ -502,13 +502,13 @@ private wasmEventTrampoline : ErasedHandlerFn = fun
         gptr.call disp_name args_arr[0 ..< 4] res_arr[0 ..< 1]
 
     when comp_raw is val cp, box_p.comp_size > 0.
-        dst_sl : ptr 'C slice U8 = /unsafe/eraseAction. do
+        dst_sl : str 'C = /unsafe/eraseAction. do
             db : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) cp
             db[0 ..< /instr/castWrap USize box_p.comp_size]
         gptr.readMem0 comp_addr dst_sl
 
     when box_p.ev_size > 0.
-        dst_ev : ptr 'C slice U8 = /unsafe/eraseAction. do
+        dst_ev : str 'C = /unsafe/eraseAction. do
             db : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) event_raw
             db[0 ..< /instr/castWrap USize box_p.ev_size]
         gptr.readMem0 ev_addr dst_ev
@@ -976,7 +976,7 @@ private cbInputCharAt : WT/TessHostCallback = fun env, caller, args, _na, res, _
 
 private resolvePolicySpec = fun
     hctx: ptr 'C WasmHostContext
-    mod_id: ptr $Rm slice U8
+    mod_id: str $Rm
     meta_pol: Ecs/PermissionPolicy
     fallback_buf: ptr $Rf (/ext/PolicySpec 'C)
 -> ptr 'C (/ext/PolicySpec 'C) with [
@@ -1143,15 +1143,15 @@ public configureGroutEnv = fun
 
 private instantiateRawViaEnv = fun
     hctx: ptr 'C WasmHostContext
-    mod_id: ptr $Rm slice U8
-    wasm_bytes: ptr $Rw slice U8
-    sidecar_abi: opt ptr $Rj slice U8
+    mod_id: str $Rm
+    wasm_bytes: str $Rw
+    sidecar_abi: opt str $Rj
     policy: ptr 'C (/ext/PolicySpec 'C)
     wire_plan: opt ptr 'C (Mod/AbiWirePlan 'C)
     consumer_mf: opt ptr 'C (/ext/AbiManifest 'C)
     owner_id: U32
     guest_id: U32
-    env_out: ptr $Re (opt ptr 'C (EvB/EnvBuilder 'C))
+    env_out: ptr $Re opt ptr 'C (EvB/EnvBuilder 'C)
 -> EvB/WasmGuest 'C with [
     /mem/Read Rm
     /mem/Read Rw
@@ -1198,7 +1198,7 @@ public runModWasmBackend = fun
         (Mod/ModWasmBackend 'C).instantiateMod mod_id wasm_bytes abi_mf wire_plan meta_pol owner_id _dep_rank => do
             gid = hctx.next_guest_id
             hctx.next_guest_id <- gid + 1
-            no_sidecar : opt ptr 'Constant slice U8 = null
+            no_sidecar : opt str 'Constant = null
             env_box = local (opt ptr 'C (EvB/EnvBuilder 'C)) null
             fb_pol = local (/ext/PolicySpec 'C).init ()
             defer fb_pol.deinit ()
@@ -1289,7 +1289,7 @@ public runGuestSwapBackend = fun
                 defer rrep.deinit ()
                 rrep.requireOk ()
 
-            no_sidecar : opt ptr 'Constant slice U8 = null
+            no_sidecar : opt str 'Constant = null
             wp = orch.modWirePlan mod_id
             env_box = local (opt ptr 'C (EvB/EnvBuilder 'C)) null
             fb_pol = local (/ext/PolicySpec 'C).init ()
@@ -1553,7 +1553,7 @@ public WasmHost = newtype struct {
         st.ecs_mem_id <- mem_id
         ms = (@st.rt).memoryData mem_id orelse /ctrl/fail 'WasmMemoryError "failed to inspect shared ECS Wasm memory"
         mp = ms.ptr orelse /ctrl/fail 'WasmMemoryError "shared ECS Wasm memory pointer is null"
-        ecs_sl : ptr 'C slice U8 = /unsafe/eraseAction mp[0 ..< ms.len]
+        ecs_sl : str 'C = /unsafe/eraseAction mp[0 ..< ms.len]
         st.world <- World.initWithBuffer WorldId.sim_first ecs_sl
 
         hb = /mem/create 'C EvB/HookHostBridge
@@ -1758,7 +1758,7 @@ public WasmHost = newtype struct {
     ;;; Register a Wasm32 mod (auto-reading embedded `tess.mod` + `tess.abi` custom sections).
     registerWasmMod = fun
         self: ptr $R Self
-        wasm_bytes: ptr $Rw slice U8
+        wasm_bytes: str $Rw
         policy: /ext/PolicySpec 'C
     -> Mod/ModHandle with [/mem/Read R, /mem/Read Rw, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
         pol_loc = local policy
@@ -1778,7 +1778,7 @@ public WasmHost = newtype struct {
     registerWasmModWithManifest = fun
         self: ptr $R Self
         manifest: Mod/ModManifest 'C
-        wasm_bytes: ptr $Rw slice U8
+        wasm_bytes: str $Rw
         policy: /ext/PolicySpec 'C
     -> Mod/ModHandle with [/mem/Read R, /mem/Read Rw, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
         pol_loc = local policy
@@ -1816,7 +1816,7 @@ public WasmHost = newtype struct {
                     (self.app ()).startupWithBackend ()
 
     ;;; Unload a mod cleanly using Meta-World `DependsOn` / `OwnedBy` queries.
-    unloadMod = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, cascade: Bool -> USize
+    unloadMod = fun self: ptr $R Self, mod_id: str $Rm, cascade: Bool -> USize
         with [
             /mem/Read R
             /mem/Read Rm
@@ -1831,14 +1831,14 @@ public WasmHost = newtype struct {
                 (self.app ()).unloadModWithBackend mod_id cascade
 
     ;;; Look up the live `WasmGuest` instance for loaded mod `mod_id`.
-    findGuest = fun self: ptr $R Self, mod_id: ptr $Rm slice U8 -> opt ptr 'C (EvB/WasmGuest 'C)
+    findGuest = fun self: ptr $R Self, mod_id: str $Rm -> opt ptr 'C (EvB/WasmGuest 'C)
         with [/mem/Read R, /mem/Read Rm, /mem/Read 'C, /ctrl/Err].
             when (self.hostContext ()).findGuestSlotByModId mod_id is val sp.
                 return sp.guest
             null
 
     ;;; Call a void export on loaded Wasm mod `mod_id`.
-    callModVoid = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, export_name: ptr $Re slice U8 -> ()
+    callModVoid = fun self: ptr $R Self, mod_id: str $Rm, export_name: str $Re -> ()
         with [
             /mem/Read R
             /mem/Read Rm
@@ -1862,7 +1862,7 @@ public WasmHost = newtype struct {
             gptr.callVoid export_name
 
     ;;; Call `on_tick(dt: F32)` (or `tick(dt: F32)`) on loaded Wasm mod `mod_id`.
-    callModTick = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, dt: F32 -> ()
+    callModTick = fun self: ptr $R Self, mod_id: str $Rm, dt: F32 -> ()
         with [
             /mem/Read R
             /mem/Read Rm
@@ -1890,7 +1890,7 @@ public WasmHost = newtype struct {
                 gptr.call "tick" args_arr[0 ..< 1] empty_r[0 ..< 0]
 
     ;;; Call a zero-arg `I32`-returning export on loaded Wasm mod `mod_id`.
-    callModI32 = fun self: ptr $R Self, mod_id: ptr $Rm slice U8, export_name: ptr $Re slice U8 -> I32
+    callModI32 = fun self: ptr $R Self, mod_id: str $Rm, export_name: str $Re -> I32
         with [
             /mem/Read R
             /mem/Read Rm
@@ -1975,7 +1975,7 @@ public WasmHost = newtype struct {
     ;;; Trigger an immediate hot reload of `mod_id` via `/grout/reload/GuestReloader`.
     reloadModNow = fun
         self: ptr $R Self
-        mod_id: ptr $Rm slice U8
+        mod_id: str $Rm
     -> Reload/GuestReloadEvent 'C with [
         /mem/Read R
         /mem/Read Rm

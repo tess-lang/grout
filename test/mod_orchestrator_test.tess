@@ -37,8 +37,8 @@ private appendUleb32 = fun buf: ptr $Rb (/mem/ArrayList $R U8), v_in: U32 -> ()
 
 private appendCustomSection = fun
     out: ptr $Ro (/mem/ArrayList $R U8)
-    sec_name: ptr $Rn slice U8
-    payload: ptr $Rp slice U8
+    sec_name: str $Rn
+    payload: str $Rp
 -> () with [
     /mem/Read Rn
     /mem/Read Rp
@@ -58,12 +58,12 @@ private appendCustomSection = fun
 
 private buildSyntheticWasm = fun
     R: Region
-    abi_json: ptr $Ra slice U8
-    mod_json: ptr $Rm slice U8
+    abi_json: str $Ra
+    mod_json: str $Rm
 -> /mem/ArrayList R U8 with [/mem/Read Ra, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R U8).empty
     unwind defer out.deinit ()
-    magic = local (array 8 U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    magic = local (array _ U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
     out.appendSlice magic[0 ..< 8]
     when abi_json.len > 0.
         appendCustomSection @out "tess.abi" abi_json
@@ -71,23 +71,23 @@ private buildSyntheticWasm = fun
         appendCustomSection @out "tess.mod" mod_json
     out
 
-private writeU16Le = fun dst: ptr $R slice U8, off: USize, v: U16 -> () with [/mem/Write R].
+private writeU16Le = fun dst: str $R, off: USize, v: U16 -> () with [/mem/Write R].
     dst[off] <- /instr/castWrap U8 v
     dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
 
-private writeU32Le = fun dst: ptr $R slice U8, off: USize, v: U32 -> () with [/mem/Write R].
+private writeU32Le = fun dst: str $R, off: USize, v: U32 -> () with [/mem/Write R].
     dst[off] <- /instr/castWrap U8 v
     dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
     dst[off + 2] <- /instr/castWrap U8 (v bshr 16)
     dst[off + 3] <- /instr/castWrap U8 (v bshr 24)
 
-private writeU64Le = fun dst: ptr $R slice U8, off: USize, v: U64 -> () with [/mem/Write R].
+private writeU64Le = fun dst: str $R, off: USize, v: U64 -> () with [/mem/Write R].
     writeU32Le dst off (/instr/castWrap U32 v)
     writeU32Le dst (off + 4) (/instr/castWrap U32 (v bshr 32))
 
 private buildDummyPack = fun
-    path: ptr $Rp slice U8
-    payload: ptr $Rd slice U8
+    path: str $Rp
+    payload: str $Rd
     out: ptr $Ro (/mem/ArrayList 'Shared U8)
 -> () with [
     /mem/Read Rp
@@ -136,7 +136,7 @@ private buildDummyPack = fun
     when payload.len > 0.
         /mem/move s[data_off ..< data_off + payload.len] payload
 
-private mod_a_abi_json : ptr 'Constant slice U8 =
+private mod_a_abi_json : str 'Constant =
     \\{
     \\  "schema_version": 2,
     \\  "module": "mod_a",
@@ -160,7 +160,7 @@ private mod_a_abi_json : ptr 'Constant slice U8 =
     \\  "lifecycle": { "on_load": false, "on_unload": true, "on_reload": false, "export_state": false, "import_state": false, "on_init": false }
     \\}
 
-private mod_b_abi_json : ptr 'Constant slice U8 =
+private mod_b_abi_json : str 'Constant =
     \\{
     \\  "schema_version": 2,
     \\  "module": "mod_b",
@@ -194,7 +194,7 @@ private mod_b_abi_json : ptr 'Constant slice U8 =
     \\  "lifecycle": { "on_load": false, "on_unload": true, "on_reload": false, "export_state": false, "import_state": false, "on_init": false }
     \\}
 
-private mod_b_bad_sig_abi_json : ptr 'Constant slice U8 =
+private mod_b_bad_sig_abi_json : str 'Constant =
     \\{
     \\  "schema_version": 2,
     \\  "module": "mod_b_bad",

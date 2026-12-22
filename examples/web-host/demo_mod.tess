@@ -85,10 +85,10 @@ private waveBoost = fun x: F32 -> F32.
 public wave_shader = shader.
     uniforms = shared 'Uniform [/attr/binding 0 0] FrameUniforms
     vertex_index = shared 'Input [/attr/builtin .vertexIndex] U32
-    position = shared 'Output [/attr/builtin .position] (vec 4 F32)
-    vs_uv = shared 'Output [/attr/location 0] (vec 2 F32)
-    fs_uv = shared 'Input [/attr/location 0] (vec 2 F32)
-    out_color = shared 'Output [/attr/location 0] (vec 4 F32)
+    position = shared 'Output [/attr/builtin .position] vec 4 F32
+    vs_uv = shared 'Output [/attr/location 0] vec 2 F32
+    fs_uv = shared 'Input [/attr/location 0] vec 2 F32
+    out_color = shared 'Output [/attr/location 0] vec 4 F32
 
     public vert = fun -> () with [
         /attr/stage .vertex

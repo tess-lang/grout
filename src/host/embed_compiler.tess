@@ -22,8 +22,8 @@ public EmbedCompiler = newtype struct {
 } with
     ;;; Initialize an in-process Wasm32/asset compiler configured with `stdlib_root` and `manifest_path`.
     init = fun
-        stdlib_root: ptr $Rs slice U8
-        manifest_path: ptr $Rm slice U8
+        stdlib_root: str $Rs
+        manifest_path: str $Rm
         mode: Emb/BuildMode
     -> Self with [/mem/Read Rs, /mem/Read Rm, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
         c = local (Emb/Compiler 'C).init ()
@@ -53,8 +53,8 @@ public EmbedCompiler = newtype struct {
     ;;; Register a per-mod `package.tess` manifest path so in-process reloads embed that mod's `tess.mod` section.
     registerModManifest = fun
         self: ptr $R Self
-        mod_id: ptr $Ri slice U8
-        manifest_path: ptr $Rm slice U8
+        mod_id: str $Ri
+        manifest_path: str $Rm
     -> () with [
         /mem/ReadWrite R
         /mem/Read Ri
@@ -76,7 +76,7 @@ public EmbedCompiler = newtype struct {
             .manifest_path = (/mem/ArrayList 'C U8).fromSlice manifest_path
         }
 
-    private findModManifest = fun self: ptr $R Self, mod_id: ptr $Ri slice U8 -> opt ptr 'C slice U8
+    private findModManifest = fun self: ptr $R Self, mod_id: str $Ri -> opt str 'C
         with [/mem/Read R, /mem/Read Ri, /mem/Read 'C].
             i = local USize 0
             while i < self.mod_manifests.len ().
@@ -87,7 +87,7 @@ public EmbedCompiler = newtype struct {
             null
 
     ;;; Override the embedded `tess.mod` JSON payload for subsequent compilations.
-    setModManifestJson = fun self: ptr $R Self, json_bytes: ptr $Rj slice U8 -> ()
+    setModManifestJson = fun self: ptr $R Self, json_bytes: str $Rj -> ()
         with [/mem/ReadWrite R, /mem/Read Rj, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
             self.compiler.setModManifestJson json_bytes
 

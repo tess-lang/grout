@@ -29,7 +29,7 @@ private WrongConfig = struct {
 }
 
 private embedded_relic : ptr 'Constant RelicDef = /comptime/embedAsset "fixtures/relic.asset.tess"
-private embedded_note : ptr 'Constant slice U8 = "embedded-readme"
+private embedded_note : str 'Constant = "embedded-readme"
 
 private test_heap = shared (array 262144 U8) undefined
 
@@ -44,23 +44,23 @@ private withHeap = fun
     /testing/expect. fl.initSlice test_heap[0 ..< 262144]
     fl.run body
 
-private writeU16Le = fun dst: ptr $R slice U8, off: USize, v: U16 -> () with [/mem/Write R].
+private writeU16Le = fun dst: str $R, off: USize, v: U16 -> () with [/mem/Write R].
     dst[off] <- /instr/castWrap U8 v
     dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
 
-private writeU32Le = fun dst: ptr $R slice U8, off: USize, v: U32 -> () with [/mem/Write R].
+private writeU32Le = fun dst: str $R, off: USize, v: U32 -> () with [/mem/Write R].
     dst[off] <- /instr/castWrap U8 v
     dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
     dst[off + 2] <- /instr/castWrap U8 (v bshr 16)
     dst[off + 3] <- /instr/castWrap U8 (v bshr 24)
 
-private writeU64Le = fun dst: ptr $R slice U8, off: USize, v: U64 -> () with [/mem/Write R].
+private writeU64Le = fun dst: str $R, off: USize, v: U64 -> () with [/mem/Write R].
     writeU32Le dst off (/instr/castWrap U32 v)
     writeU32Le dst (off + 4) (/instr/castWrap U32 (v bshr 32))
 
 ;;; Build a valid 1-entry `.tesspack` containing a typed `ItemConfig` at `path`.
 private buildSingleItemPack = fun
-    path: ptr $Rp slice U8
+    path: str $Rp
     item: ItemConfig
     out: ptr $Ro (/mem/ArrayList 'Shared U8)
 -> () with [/mem/Read Rp, /mem/ReadWrite Ro, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].

@@ -34,7 +34,7 @@ private platformFromGlfw = fun code: I32 -> wt/WindowPlatform.
     else .any
 
 private withCStr = fun
-    s: ptr $Rs slice U8
+    s: str $Rs
     body: fun opt ptr 'C buffer [/attr/sentinel 0] U8 -> $Out with [...$Rest]
 -> Out with [/mem/Read Rs, ...Rest].
     ;; Stack-copy short window titles/hints with a trailing NUL sentinel; long strings truncate cleanly.
@@ -49,7 +49,7 @@ private withCStr = fun
         /refl/bitCast (opt ptr 'C buffer [/attr/sentinel 0] U8) @buf[0]
     body c_ptr
 
-private setOptStringHint = fun hint: I32, opt_str: opt ptr 'Constant slice U8 -> () with [
+private setOptStringHint = fun hint: I32, opt_str: opt str 'Constant -> () with [
     /host/Interop
 ].
     when opt_str is val s.
@@ -231,7 +231,7 @@ public GlfwWindow = newtype struct {
     ;;; Active windowing platform.
     .platform: wt/WindowPlatform = .any
     ;;; Cached standard GLFW cursors indexed by `CursorShape` backing value.
-    .cursors: array 8 (opt ptr 'C G/GLFWcursor) = [null : opt ptr 'C G/GLFWcursor] ** 8
+    .cursors: array 8 opt ptr 'C G/GLFWcursor = [null : opt ptr 'C G/GLFWcursor] ** 8
     ;;; Last applied cursor shape to avoid redundant OS cursor calls.
     .active_cursor: wt/CursorShape = .default
     ;;; Heap-allocated per-window callback staging state attached via `glfwSetWindowUserPointer`.
@@ -330,7 +330,7 @@ public GlfwWindow = newtype struct {
     createVulkanSurfaceRaw = fun
         self: ptr $R Self
         vk_instance: opt ptr 'C Opaque
-        out_surface: ptr $Rs (opt ptr 'C Opaque)
+        out_surface: ptr $Rs opt ptr 'C Opaque
     -> I32 with [/mem/Read R, /mem/Write Rs, /thread/Affinity 'Main, /host/Interop].
         (/thread/Affinity 'Main).check ()
         G/glfwCreateWindowSurface vk_instance self.handle null (asCPtr out_surface)
@@ -369,7 +369,7 @@ public GlfwWindow = newtype struct {
             G/glfwSetWindowShouldClose self.handle (boolHint close)
 
     ;;; Update the OS window title on the main thread.
-    setTitle = fun self: ptr $R Self, title: ptr $Rt slice U8 -> () with [
+    setTitle = fun self: ptr $R Self, title: str $Rt -> () with [
         /mem/Read R
         /mem/Read Rt
         /thread/Affinity 'Main
@@ -432,7 +432,7 @@ public GlfwWindow = newtype struct {
             G/glfwSetCursor self.handle self.cursors[idx]
 
     ;;; Copy UTF-8 `text` into the OS clipboard on the main thread (up to 1024 bytes, UTF-8 safe).
-    setClipboardText = fun self: ptr $R Self, text: ptr $Rt slice U8 -> () with [
+    setClipboardText = fun self: ptr $R Self, text: str $Rt -> () with [
         /mem/Read R
         /mem/Read Rt
         /thread/Affinity 'Main
@@ -454,7 +454,7 @@ public GlfwWindow = newtype struct {
             G/glfwSetClipboardString self.handle cp
 
     ;;; Read UTF-8 text from the OS clipboard into `dst`, returning the number of bytes written.
-    clipboardText = fun self: ptr $R Self, dst: ptr $Rd slice U8 -> U32 with [
+    clipboardText = fun self: ptr $R Self, dst: str $Rd -> U32 with [
         /mem/Read R
         /mem/Write Rd
         /mem/Read 'C

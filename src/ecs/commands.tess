@@ -299,7 +299,7 @@ public CommandQueue = fun RM: Region -> Type.
             self: ptr $R Self
             e: EntityId
             comp_id: ComponentId
-            bytes: ptr $RB slice U8
+            bytes: str $RB
         -> () with [/mem/ReadWrite R, /mem/Read RB, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             sz = /instr/castWrap U32 bytes.len
             off = /instr/castWrap U32 (self.payloads.len ())
@@ -352,7 +352,7 @@ public CommandQueue = fun RM: Region -> Type.
                 }
 
         ;;; Borrow the staged payload byte slice for `(off, size)`.
-        payloadSlice = fun self: ptr $R Self, off: U32, size: U32 -> ptr RM slice U8
+        payloadSlice = fun self: ptr $R Self, off: U32, size: U32 -> str RM
             with [/mem/Read R].
                 when size == 0. return /mem/emptySlice RM U8
                 all = self.payloads.slice ()

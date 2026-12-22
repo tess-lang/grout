@@ -111,7 +111,7 @@ private appendU64Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U64 -> ()
         appendU32Le out (/instr/castWrap U32 v)
         appendU32Le out (/instr/castWrap U32 (v bshr 32))
 
-private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
+private readU8Checked = fun src: str $R, pos: ptr $Rp USize -> U8
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         when pos.* >= src.len.
             /ctrl/fail 'CorruptSchema "unexpected end of TypeSchema binary stream"
@@ -119,13 +119,13 @@ private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
         pos.* <- pos.* + 1
         b
 
-private readU16LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U16
+private readU16LeChecked = fun src: str $R, pos: ptr $Rp USize -> U16
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         b0 = readU8Checked src pos
         b1 = readU8Checked src pos
         U16 b0 bor (U16 b1 bshl 8)
 
-private readU32LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U32
+private readU32LeChecked = fun src: str $R, pos: ptr $Rp USize -> U32
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         b0 = readU8Checked src pos
         b1 = readU8Checked src pos
@@ -133,13 +133,13 @@ private readU32LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U32
         b3 = readU8Checked src pos
         U32 b0 bor (U32 b1 bshl 8) bor (U32 b2 bshl 16) bor (U32 b3 bshl 24)
 
-private readU64LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U64
+private readU64LeChecked = fun src: str $R, pos: ptr $Rp USize -> U64
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         lo = readU32LeChecked src pos
         hi = readU32LeChecked src pos
         U64 lo bor (U64 hi bshl 32)
 
-private readBytesChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize, len: USize -> ptr R slice U8
+private readBytesChecked = fun src: str $R, pos: ptr $Rp USize, len: USize -> str R
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         when len > src.len - pos.*.
             /ctrl/fail 'CorruptSchema "TypeSchema payload slice exceeds input bounds"
@@ -209,7 +209,7 @@ public TypeSchema = fun RM: Region -> Type.
             self.string_pool.deinit ()
             self.default_pool.deinit ()
 
-        private internStr = fun self: ptr $R Self, s: ptr $Rs slice U8 -> U32
+        private internStr = fun self: ptr $R Self, s: str $Rs -> U32
             with [/mem/ReadWrite R, /mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 off = /instr/castWrap U32 (self.string_pool.len ())
                 when s.len > 0.
@@ -217,7 +217,7 @@ public TypeSchema = fun RM: Region -> Type.
                 off
 
         ;;; Construct a `TypeSchema` from compile-time `/refl/*` metadata for type `T`.
-        fromType = fun erase T: Type, stable_name: ptr $Rn slice U8 -> Self
+        fromType = fun erase T: Type, stable_name: str $Rn -> Self
             with [/mem/Read Rn, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 tm = metaFor T
                 sc = local Self{
@@ -259,7 +259,7 @@ public TypeSchema = fun RM: Region -> Type.
                 sc
 
         ;;; Construct a `TypeSchema` for `T` and capture exact per-field default bytes from `default_val` (e.g. `T{}` / `T{ .../refl/defaults }`).
-        fromTypeWithDefault = fun erase T: Type, stable_name: ptr $Rn slice U8, default_val: T -> Self
+        fromTypeWithDefault = fun erase T: Type, stable_name: str $Rn, default_val: T -> Self
             with [/mem/Read Rn, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 sc = local fromType T stable_name
                 unwind defer sc.deinit ()
@@ -289,7 +289,7 @@ public TypeSchema = fun RM: Region -> Type.
 
         ;;; Construct a minimal raw schema (0 fields) for dynamic or guest-registered types.
         fromRaw = fun
-            stable_name: ptr $Rn slice U8
+            stable_name: str $Rn
             layout_hash: U64
             size: U32
             align: U32
@@ -332,7 +332,7 @@ public TypeSchema = fun RM: Region -> Type.
                 out.default_pool.appendSlice (self.default_pool.slice ())
                 out
 
-        private poolSlice = fun self: ptr $R Self, off: U32, len: U32 -> ptr RM slice U8
+        private poolSlice = fun self: ptr $R Self, off: U32, len: U32 -> str RM
             with [/mem/Read R].
                 when len == 0. return /mem/emptySlice RM U8
                 sl = self.string_pool.slice ()
@@ -340,11 +340,11 @@ public TypeSchema = fun RM: Region -> Type.
                 sl[start ..< start + /instr/castWrap USize len]
 
         ;;; Return the stable registered name of this schema.
-        name = fun self: ptr $R Self -> ptr RM slice U8 with [/mem/Read R].
+        name = fun self: ptr $R Self -> str RM with [/mem/Read R].
             self.poolSlice self.name_off self.name_len
 
         ;;; Return the reflected `/refl/typeName` string of this schema.
-        typeName = fun self: ptr $R Self -> ptr RM slice U8 with [/mem/Read R].
+        typeName = fun self: ptr $R Self -> str RM with [/mem/Read R].
             self.poolSlice self.type_name_off self.type_name_len
 
         ;;; Return the number of reflected fields.
@@ -360,22 +360,22 @@ public TypeSchema = fun RM: Region -> Type.
             self.fields.get idx catch /ctrl/fail 'OutOfBounds "field index out of bounds"
 
         ;;; Return the UTF-8 name of field `f`.
-        fieldName = fun self: ptr $R Self, f: FieldSchema -> ptr RM slice U8 with [/mem/Read R].
+        fieldName = fun self: ptr $R Self, f: FieldSchema -> str RM with [/mem/Read R].
             self.poolSlice f.name_off f.name_len
 
         ;;; Return the reflected type name of field `f`.
-        fieldTypeName = fun self: ptr $R Self, f: FieldSchema -> ptr RM slice U8 with [/mem/Read R].
+        fieldTypeName = fun self: ptr $R Self, f: FieldSchema -> str RM with [/mem/Read R].
             self.poolSlice f.type_name_off f.type_name_len
 
         ;;; Return the captured default byte slice for field `f` (empty if not captured).
-        fieldDefaultBytes = fun self: ptr $R Self, f: FieldSchema -> ptr RM slice U8 with [/mem/Read R].
+        fieldDefaultBytes = fun self: ptr $R Self, f: FieldSchema -> str RM with [/mem/Read R].
             when f.default_len == 0. return /mem/emptySlice RM U8
             sl = self.default_pool.slice ()
             start = /instr/castWrap USize f.default_off
             sl[start ..< start + /instr/castWrap USize f.default_len]
 
         ;;; Return the captured default bytes for the whole struct (empty if not captured).
-        defaultInstanceBytes = fun self: ptr $R Self -> ptr RM slice U8 with [/mem/Read R].
+        defaultInstanceBytes = fun self: ptr $R Self -> str RM with [/mem/Read R].
             when not self.has_default_instance or self.default_instance_len == 0.
                 return /mem/emptySlice RM U8
             sl = self.default_pool.slice ()
@@ -383,7 +383,7 @@ public TypeSchema = fun RM: Region -> Type.
             sl[start ..< start + /instr/castWrap USize self.default_instance_len]
 
         ;;; Find a field descriptor by exact UTF-8 field name.
-        findFieldByName = fun self: ptr $R Self, target: ptr $Rt slice U8 -> opt FieldSchema
+        findFieldByName = fun self: ptr $R Self, target: str $Rt -> opt FieldSchema
             with [/mem/Read R, /mem/Read Rt, /mem/Read RM].
                 sl = self.fields.slice ()
                 i = local USize 0
@@ -440,7 +440,7 @@ public TypeSchema = fun RM: Region -> Type.
                     i <- i + 1
 
         ;;; Decode a `TypeSchema` from `src` starting at `pos.*`, advancing `pos.*`.
-        decodeBinary = fun src: ptr $R slice U8, pos: ptr $Rp USize -> Self
+        decodeBinary = fun src: str $R, pos: ptr $Rp USize -> Self
             with [/mem/Read R, /mem/ReadWrite Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 nm_len = USize (readU32LeChecked src pos)
                 nm = readBytesChecked src pos nm_len

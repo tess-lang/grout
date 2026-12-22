@@ -330,32 +330,32 @@ public RenderPassDesc = struct {
 public GroutGfx = effect [/attr/abi "grout.gfx"].
     ;;; Register a compiled SPIR-V 1.6 shader binary and reflection manifest, returning a `ShaderHandle`.
     registerShader : fun
-        name: ptr $Rn slice U8
+        name: str $Rn
         target: /gpu/ShaderTarget
         spv_hash: U64
-        spv_bytes: ptr $Rs slice U8
-        manifest_json: ptr $Rm slice U8
+        spv_bytes: str $Rs
+        manifest_json: str $Rm
     -> ShaderHandle with [/mem/Read Rn, /mem/Read Rs, /mem/Read Rm]
     ;;; Replace an existing shader's SPIR-V bytecode and manifest in place for live `HotPipeline` reload.
     replaceShader : fun
         handle: ShaderHandle
         spv_hash: U64
-        spv_bytes: ptr $Rs slice U8
-        manifest_json: ptr $Rm slice U8
+        spv_bytes: str $Rs
+        manifest_json: str $Rm
     -> Bool with [/mem/Read Rs, /mem/Read Rm]
     ;;; Release a registered shader handle.
     destroyShader : fun handle: ShaderHandle -> ()
     ;;; Allocate a GPU buffer matching `desc`.
     createBuffer : fun desc: BufferDesc -> BufferHandle
     ;;; Upload raw `data` bytes into `handle` starting at byte `offset`.
-    writeBuffer : fun handle: BufferHandle, offset: U32, data: ptr $R slice U8 -> ()
+    writeBuffer : fun handle: BufferHandle, offset: U32, data: str $R -> ()
         with [/mem/Read R]
     ;;; Release a GPU buffer handle.
     destroyBuffer : fun handle: BufferHandle -> ()
     ;;; Allocate a 2D GPU texture matching `desc`.
     createTexture : fun desc: TextureDesc -> TextureHandle
     ;;; Upload tightly packed RGBA/texel `pixels` into `handle`.
-    writeTexture : fun handle: TextureHandle, width: U32, height: U32, pixels: ptr $R slice U8 -> ()
+    writeTexture : fun handle: TextureHandle, width: U32, height: U32, pixels: str $R -> ()
         with [/mem/Read R]
     ;;; Upload a sub-rectangle `(x, y, width, height)` of texel `pixels` with row stride `bytes_per_row` into `handle`.
     writeTextureRegion : fun
@@ -365,7 +365,7 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
         width: U32
         height: U32
         bytes_per_row: U32
-        pixels: ptr $R slice U8
+        pixels: str $R
     -> () with [/mem/Read R]
     ;;; Release a GPU texture handle.
     destroyTexture : fun handle: TextureHandle -> ()
@@ -395,7 +395,7 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
     ;;; Bind `group` to descriptor set / `@group(set_index)` inside the active pass.
     setBindGroup : fun set_index: U32, group: BindGroupHandle -> ()
     ;;; Upload inline push-constant bytes at `offset` (Vulkan native push constants / WebGPU uniform fallback).
-    setPushConstants : fun offset: U32, data: ptr $R slice U8 -> ()
+    setPushConstants : fun offset: U32, data: str $R -> ()
         with [/mem/Read R]
     ;;; Bind vertex buffer `buffer` at input `slot` starting at byte `offset`.
     setVertexBuffer : fun slot: U32, \buffer: BufferHandle, offset: U32 -> ()
@@ -412,7 +412,7 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
     ;;; Close the active compute pass.
     endComputePass : fun -> ()
 
-private spirvWordsAsBytes = fun words: ptr $R slice U32 -> ptr R slice U8.
+private spirvWordsAsBytes = fun words: ptr $R slice U32 -> str R.
     when words.len == 0. return /mem/emptySlice R U8
     /unsafe/eraseAction (/mem/sliceAsBytes words)
 
@@ -628,7 +628,7 @@ public GfxRecorder = fun RM: Region -> Type.
         ;;; Look up an alive recorded shader by `name`.
         findShaderByNamePtr = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
         -> opt ptr RM RecordedShader with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
             i = local USize 0
             while i < self.shaders.len ().
@@ -662,7 +662,7 @@ public GfxRecorder = fun RM: Region -> Type.
             self.commands.len ()
 
         ;;; Borrow the raw bytes from the most recent `writeBuffer` upload.
-        lastWriteBytes = fun self: ptr $Rs Self -> ptr RM slice U8 with [
+        lastWriteBytes = fun self: ptr $Rs Self -> str RM with [
             /mem/Read Rs
             /mem/Read RM
         ].

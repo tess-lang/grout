@@ -9,7 +9,7 @@ wt = ~/window/types
 ;;; Configuration describing a browser HTML `<canvas>` surface bound to a WebGPU context.
 public WebCanvasConfig = struct {
     ;;; CSS selector identifying the target `<canvas>` element.
-    .selector: ptr 'Constant slice U8 = "#tess-canvas"
+    .selector: str 'Constant = "#tess-canvas"
     ;;; Initial CSS logical width in pixels.
     .css_width: U32 = 960
     ;;; Initial CSS logical height in pixels.
@@ -70,7 +70,7 @@ public applyBrowserResize = fun state: ptr $R wt/WindowState, info: BrowserSurfa
     state.platform <- .web_canvas
 
 ;;; Map a browser `KeyboardEvent.code` string (for example `"KeyW"`, `"Space"`, `"ArrowUp"`) to a portable `KeyCode`.
-public domCodeToKeyCode = fun code: ptr $R slice U8 -> wt/KeyCode with [/mem/Read R].
+public domCodeToKeyCode = fun code: str $R -> wt/KeyCode with [/mem/Read R].
     when /str/eql code "Space". return wt/key_space
     when /str/eql code "Enter". return wt/key_enter
     when /str/eql code "Escape". return wt/key_escape

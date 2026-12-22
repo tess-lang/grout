@@ -41,7 +41,7 @@ private WorldTime = struct {
 }
 
 private HostMetrics = struct {
-    .label: ptr 'Constant slice U8 = "host"
+    .label: str 'Constant = "host"
     .calls: U32 = 0
 }
 

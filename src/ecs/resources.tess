@@ -102,7 +102,7 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
             world_id: WorldId
             reg: ptr $RR Reg
             res_id: ResourceId
-            bytes: ptr $RB slice U8
+            bytes: str $RB
         -> () with [
             /mem/ReadWrite R
             /mem/ReadWrite RMem
@@ -252,7 +252,7 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
             self: ptr $R Self
             slab: ptr $RMem Slab
             res_id: ResourceId
-        -> opt ptr RSlab slice U8 with [/mem/Read R, /mem/Read RMem, /mem/Read RM].
+        -> opt str RSlab with [/mem/Read R, /mem/Read RMem, /mem/Read RM].
             when self.by_id.get res_id is val idx.
                 sp = self.slots.get (/instr/castWrap USize idx) catch unreachable
                 when sp.present, sp.is_portable.

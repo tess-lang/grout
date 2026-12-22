@@ -20,13 +20,13 @@ public GroutWindow = effect [/attr/abi "grout.window"].
     ;;; Signal that the window should close at the end of the current frame.
     requestClose : fun -> ()
     ;;; Update the window title (or HTML document title in browser hosts).
-    setTitle : fun title: ptr $R slice U8 -> () with [/mem/Read R]
+    setTitle : fun title: str $R -> () with [/mem/Read R]
     ;;; Request an OS/browser pointer cursor shape hint for the window surface.
     setCursorShape : fun shape: wt/CursorShape -> ()
     ;;; Write UTF-8 `text` to the platform clipboard.
-    setClipboardText : fun text: ptr $R slice U8 -> () with [/mem/Read R]
+    setClipboardText : fun text: str $R -> () with [/mem/Read R]
     ;;; Read UTF-8 text from the platform clipboard into `dst`, returning the number of bytes written.
-    clipboardText : fun dst: ptr $R slice U8 -> U32 with [/mem/Write R]
+    clipboardText : fun dst: str $R -> U32 with [/mem/Write R]
     ;;; Poll pending OS or browser window/input events.
     pollEvents : fun -> ()
 
@@ -102,11 +102,11 @@ public setCursorShape = fun shape: wt/CursorShape -> () with [GroutWindow].
     GroutWindow.setCursorShape shape
 
 ;;; Write UTF-8 `text` to the platform clipboard via `GroutWindow`.
-public setClipboardText = fun text: ptr $R slice U8 -> () with [GroutWindow, /mem/Read R].
+public setClipboardText = fun text: str $R -> () with [GroutWindow, /mem/Read R].
     GroutWindow.setClipboardText text
 
 ;;; Read UTF-8 text from the platform clipboard into `dst` via `GroutWindow`.
-public clipboardText = fun dst: ptr $R slice U8 -> U32 with [GroutWindow, /mem/Write R].
+public clipboardText = fun dst: str $R -> U32 with [GroutWindow, /mem/Write R].
     GroutWindow.clipboardText dst
 
 ;;; Discharge `GroutInput` directly against a freestanding `InputState`.

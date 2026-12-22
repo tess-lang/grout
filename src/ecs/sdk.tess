@@ -56,41 +56,41 @@ public GroutEcs = effect [/attr/abi "grout.ecs"].
     ;;; Return the `WorldId` of the active simulation world bound to this execution context.
     activeWorld : fun -> WorldId
     ;;; Register a portable component type by stable name and layout metadata.
-    registerComponent : fun name: ptr $R slice U8, layout_hash: U64, size: U32, align: U32 -> ComponentId
+    registerComponent : fun name: str $R, layout_hash: U64, size: U32, align: U32 -> ComponentId
         with [/mem/Read R]
     ;;; Register a portable singleton resource type by stable name and layout metadata.
-    registerResource : fun name: ptr $R slice U8, layout_hash: U64, size: U32, align: U32 -> ResourceId
+    registerResource : fun name: str $R, layout_hash: U64, size: U32, align: U32 -> ResourceId
         with [/mem/Read R]
     ;;; Register a portable event payload type by stable name and layout metadata.
-    registerEvent : fun name: ptr $R slice U8, layout_hash: U64, size: U32, align: U32 -> EventId
+    registerEvent : fun name: str $R, layout_hash: U64, size: U32, align: U32 -> EventId
         with [/mem/Read R]
     ;;; Register a named entity-to-entity relationship.
-    registerRelation : fun name: ptr $R slice U8, kind: RelationKind -> Relation
+    registerRelation : fun name: str $R, kind: RelationKind -> Relation
         with [/mem/Read R]
     ;;; Reserve a fresh `EntityId` and stage its spawn.
     spawn : fun -> EntityId
     ;;; Stage despawning entity `e`.
     despawn : fun e: EntityId -> ()
     ;;; Stage adding or upserting raw component bytes for `cid` on entity `e`.
-    addRaw : fun e: EntityId, cid: ComponentId, data: ptr $R slice U8 -> ()
+    addRaw : fun e: EntityId, cid: ComponentId, data: str $R -> ()
         with [/mem/Read R]
     ;;; Stage removing component `cid` from entity `e`.
     removeRaw : fun e: EntityId, cid: ComponentId -> ()
     ;;; Copy component `cid` bytes from alive entity `e` into `out_buf`, returning byte count copied (`0` if absent/tag).
-    readRaw : fun e: EntityId, cid: ComponentId, out_buf: ptr $R slice U8 -> U32
+    readRaw : fun e: EntityId, cid: ComponentId, out_buf: str $R -> U32
         with [/mem/Write R]
     ;;; Overwrite component `cid` on alive entity `e` in place, returning `true` on success.
-    writeRaw : fun e: EntityId, cid: ComponentId, data: ptr $R slice U8 -> Bool
+    writeRaw : fun e: EntityId, cid: ComponentId, data: str $R -> Bool
         with [/mem/Read R]
     ;;; Return `true` when `e` is alive and has component `cid`.
     hasComp : fun e: EntityId, cid: ComponentId -> Bool
     ;;; Return the 32-bit slab byte offset of `cid` on entity `e` (`0` if absent or tag).
     getCompOffset : fun e: EntityId, cid: ComponentId -> U32
     ;;; Insert or overwrite raw bytes for portable singleton resource `rid`.
-    insertResourceRaw : fun rid: ResourceId, data: ptr $R slice U8 -> ()
+    insertResourceRaw : fun rid: ResourceId, data: str $R -> ()
         with [/mem/Read R]
     ;;; Copy portable singleton resource `rid` bytes into `out_buf`, returning byte count copied (`0` if absent).
-    readResourceRaw : fun rid: ResourceId, out_buf: ptr $R slice U8 -> U32
+    readResourceRaw : fun rid: ResourceId, out_buf: str $R -> U32
         with [/mem/Write R]
     ;;; Remove portable singleton resource `rid`, returning `true` if it was present.
     removeResourceRaw : fun rid: ResourceId -> Bool
@@ -164,7 +164,7 @@ public sliceFromSlabBase = fun
         typed_buf[0 ..< /instr/castWrap USize count]
 
 ;;; Register a portable component `T` through `GroutEcs`.
-public sdkRegisterComponent = fun erase T: Type, name: ptr $R slice U8 -> Component T
+public sdkRegisterComponent = fun erase T: Type, name: str $R -> Component T
     with [GroutEcs, /mem/Read R, /ctrl/Err].
         /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T). "SDK component type must have a portable layout"
         cid = GroutEcs.registerComponent
@@ -175,7 +175,7 @@ public sdkRegisterComponent = fun erase T: Type, name: ptr $R slice U8 -> Compon
         (Component T).fromId cid
 
 ;;; Register a portable singleton resource `T` through `GroutEcs`.
-public sdkRegisterResource = fun erase T: Type, name: ptr $R slice U8 -> Resource T
+public sdkRegisterResource = fun erase T: Type, name: str $R -> Resource T
     with [GroutEcs, /mem/Read R, /ctrl/Err].
         /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T). "SDK resource type must have a portable layout"
         rid = GroutEcs.registerResource
@@ -186,7 +186,7 @@ public sdkRegisterResource = fun erase T: Type, name: ptr $R slice U8 -> Resourc
         (Resource T).fromId rid
 
 ;;; Register a portable event `E` through `GroutEcs`.
-public sdkRegisterEvent = fun erase E: Type, name: ptr $R slice U8 -> Event E
+public sdkRegisterEvent = fun erase E: Type, name: str $R -> Event E
     with [GroutEcs, /mem/Read R, /ctrl/Err].
         /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout E). "SDK event type must have a portable layout"
         eid = GroutEcs.registerEvent
@@ -197,7 +197,7 @@ public sdkRegisterEvent = fun erase E: Type, name: ptr $R slice U8 -> Event E
         (Event E).fromId eid
 
 ;;; Register a relationship through `GroutEcs`.
-public sdkRegisterRelation = fun name: ptr $R slice U8, kind: RelationKind -> Relation
+public sdkRegisterRelation = fun name: str $R, kind: RelationKind -> Relation
     with [GroutEcs, /mem/Read R].
         GroutEcs.registerRelation name kind
 

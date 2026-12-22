@@ -70,7 +70,7 @@ private EventHalfBuf = fun RM: Region -> Type.
             self.metas.clear ()
             self.bytes.clear ()
 
-        push = fun self: ptr $R Self, seq: U64, payload: ptr $Rp slice U8 -> ()
+        push = fun self: ptr $R Self, seq: U64, payload: str $Rp -> ()
             with [/mem/ReadWrite R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 off = /instr/castWrap U32 (self.bytes.len ())
                 when payload.len > 0.
@@ -96,7 +96,7 @@ private EventHalfBuf = fun RM: Region -> Type.
             self: ptr $R Self
             since_seq: U64
             target_idx: U32
-            out_buf: ptr $Ro slice U8
+            out_buf: str $Ro
         -> U64 with [/mem/Read R, /mem/Read RM, /mem/Write Ro, /ctrl/Err].
             n = self.metas.len ()
             seen = local U32 0
@@ -159,7 +159,7 @@ public EventQueueStore = fun RM: Region -> Type.
             self.by_event.deinit ()
 
         ;;; Append raw event bytes for `event_id` to the current frame's buffer.
-        sendRaw = fun self: ptr $R Self, event_id: EventId, payload: ptr $Rp slice U8 -> ()
+        sendRaw = fun self: ptr $R Self, event_id: EventId, payload: str $Rp -> ()
             with [/mem/ReadWrite R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 match self.by_event.get event_id.
                     val idx => do
@@ -189,7 +189,7 @@ public EventQueueStore = fun RM: Region -> Type.
             event_id: EventId
             since_seq: U64
             idx: U32
-            out_buf: ptr $Ro slice U8
+            out_buf: str $Ro
         -> U64 with [/mem/Read R, /mem/Read RM, /mem/Write Ro, /ctrl/Err].
             cidx = self.by_event.get event_id orelse return 0
             cp = self.channels.getPtr (/instr/castWrap USize cidx) catch unreachable
@@ -241,7 +241,7 @@ public StagedSendQueue = fun RM: Region -> Type.
         isEmpty = fun self: ptr $R Self -> Bool with [/mem/Read R].
             self.items.len () == 0
 
-        push = fun self: ptr $R Self, event_id: EventId, payload: ptr $Rp slice U8 -> ()
+        push = fun self: ptr $R Self, event_id: EventId, payload: str $Rp -> ()
             with [/mem/ReadWrite R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 off = /instr/castWrap U32 (self.bytes.len ())
                 when payload.len > 0.
@@ -391,7 +391,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
             self.resources.getOffset res_id
 
         ;;; Copy portable resource `res_id` bytes into `out_buf`, returning bytes copied (`0` if absent).
-        readResourceRaw = fun self: ptr $R Self, res_id: ResourceId, out_buf: ptr $Ro slice U8 -> U32
+        readResourceRaw = fun self: ptr $R Self, res_id: ResourceId, out_buf: str $Ro -> U32
             with [/mem/Read R, /mem/Read RM, /mem/Read RSlab, /mem/Write Ro, /ctrl/Err].
                 when self.resources.readRaw self.slab res_id is val src.
                     when src.len == 0. return 0
@@ -451,7 +451,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
                     self.commands.remove e comp
 
         ;;; Stage adding raw component bytes for `comp_id` on entity `e`.
-        addRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, bytes: ptr $RB slice U8 -> ()
+        addRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, bytes: str $RB -> ()
             with [/mem/Read R, /mem/Read RB, /mem/ReadWrite RM, /ctrl/Err].
                 self.cmd_alloc.run fun.
                     self.commands.addRaw e comp_id bytes
@@ -481,7 +481,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
                     self.commands.unlinkAll src rel
 
         ;;; Stage emitting a raw queued event into the world's double-buffered `EventQueueStore`.
-        sendRaw = fun self: ptr $R Self, ev_id: EventId, payload: ptr $Rp slice U8 -> ()
+        sendRaw = fun self: ptr $R Self, ev_id: EventId, payload: str $Rp -> ()
             with [/mem/Read R, /mem/Read Rp, /mem/ReadWrite RM, /ctrl/Err].
                 self.cmd_alloc.run fun.
                     self.staged_sends.push ev_id payload
@@ -506,7 +506,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
             ev_id: EventId
             since_seq: U64
             idx: U32
-            out_buf: ptr $Ro slice U8
+            out_buf: str $Ro
         -> U64 with [/mem/Read R, /mem/Read RM, /mem/Write Ro, /ctrl/Err].
             self.queues.readAtSince ev_id since_seq idx out_buf
 
@@ -547,7 +547,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
             self: ptr $R Self
             ev_id: EventId
             target: EntityId
-            payload_bytes: ptr $RP slice U8
+            payload_bytes: str $RP
             prop: Propagation
         -> EventResult with [
             /mem/Read R
@@ -609,7 +609,7 @@ public EventContext = fun RM: Region, RSlab: Region -> Type.
         fireGlobalRaw = fun
             self: ptr $R Self
             ev_id: EventId
-            payload_bytes: ptr $RP slice U8
+            payload_bytes: str $RP
         -> EventResult with [
             /mem/Read R
             /mem/ReadWrite RP
@@ -823,9 +823,9 @@ public EventBus = fun RM: Region, RSlab: Region -> Type.
         .built_arch_count: U32 = 0
         .plan_rebuilds: U64 = 0
         .plan_cache_hits: U64 = 0
-        .scratch_buf: ptr RM slice U8 = /mem/emptySlice RM U8
+        .scratch_buf: str RM = /mem/emptySlice RM U8
         .scratch: ScratchAlloc = ScratchAlloc.init (/mem/emptySlice RM U8)
-        .cmd_buf: ptr RM slice U8 = /mem/emptySlice RM U8
+        .cmd_buf: str RM = /mem/emptySlice RM U8
         .cmd_alloc: ScratchAlloc = ScratchAlloc.init (/mem/emptySlice RM U8)
     } with
         ;;; Initialize an empty `EventBus` (scratch buffers allocate lazily on first dispatch).

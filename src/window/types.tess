@@ -231,19 +231,19 @@ public WindowFlags = struct {
 ;;; Optional platform-specific string hints applied before desktop window creation.
 public WindowStrings = struct {
     ;;; macOS Cocoa frame autosave name.
-    .cocoa_frame_name: opt ptr 'Constant slice U8 = null
+    .cocoa_frame_name: opt str 'Constant = null
     ;;; Linux X11 `WM_CLASS` class name.
-    .x11_class_name: opt ptr 'Constant slice U8 = null
+    .x11_class_name: opt str 'Constant = null
     ;;; Linux X11 `WM_CLASS` instance name.
-    .x11_instance_name: opt ptr 'Constant slice U8 = null
+    .x11_instance_name: opt str 'Constant = null
     ;;; Linux Wayland `xdg_toplevel` `app_id`.
-    .wayland_app_id: opt ptr 'Constant slice U8 = null
+    .wayland_app_id: opt str 'Constant = null
 }
 
 ;;; Portable window creation configuration for desktop GLFW and browser canvas hosts.
 public WindowConfig = struct {
     ;;; Initial window title or HTML document/canvas label.
-    .title: ptr 'Constant slice U8 = "Tess Grout Window"
+    .title: str 'Constant = "Tess Grout Window"
     ;;; Initial logical width in screen coordinates / CSS pixels.
     .width: U32 = 1280
     ;;; Initial logical height in screen coordinates / CSS pixels.
@@ -466,14 +466,14 @@ public WindowState = newtype struct {
         self.fb_height <- h
 
     ;;; Update the stored window title.
-    setTitle = fun self: ptr $R Self, title: ptr $Rt slice U8 -> () with [
+    setTitle = fun self: ptr $R Self, title: str $Rt -> () with [
         /mem/Write R
         /mem/Read Rt
     ].
         self.title <- ecs/ShortName.fromSlice title
 
     ;;; Update the stored clipboard text (truncated to 256 UTF-8 bytes).
-    setClipboardText = fun self: ptr $R Self, text: ptr $Rt slice U8 -> () with [
+    setClipboardText = fun self: ptr $R Self, text: str $Rt -> () with [
         /mem/Write R
         /mem/Read Rt
     ].
@@ -485,7 +485,7 @@ public WindowState = newtype struct {
         self.clipboard_len <- /instr/castWrap U16 n
 
     ;;; Copy stored clipboard bytes into `dst`, returning the number of bytes written.
-    readClipboardText = fun self: ptr $R Self, dst: ptr $Rd slice U8 -> U32 with [
+    readClipboardText = fun self: ptr $R Self, dst: str $Rd -> U32 with [
         /mem/Read R
         /mem/Write Rd
     ].

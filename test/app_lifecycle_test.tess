@@ -38,8 +38,8 @@ private appendUleb32 = fun buf: ptr $Rb (/mem/ArrayList $R U8), v_in: U32 -> ()
 
 private appendCustomSec = fun
     out: ptr $Ro (/mem/ArrayList $R U8)
-    name: ptr 'Constant slice U8
-    pay: ptr $Rp slice U8
+    name: str 'Constant
+    pay: str $Rp
 -> () with [/mem/Read Rp, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     body = local (/mem/ArrayList R U8).empty
     defer body.deinit ()
@@ -52,18 +52,18 @@ private appendCustomSec = fun
 
 private buildMinimalGuestWasm = fun
     R: Region
-    abi_json: ptr $Ra slice U8
-    mod_json: ptr $Rm slice U8
+    abi_json: str $Ra
+    mod_json: str $Rm
 -> /mem/ArrayList R U8 with [/mem/Read Ra, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R U8).empty
     unwind defer out.deinit ()
-    magic = local (array 8 U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    magic = local (array _ U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
     out.appendSlice magic[0 ..< 8]
     appendCustomSec @out "tess.abi" abi_json
     appendCustomSec @out "tess.mod" mod_json
     out
 
-private guest_abi_json : ptr 'Constant slice U8 =
+private guest_abi_json : str 'Constant =
     \\{
     \\  "schema_version": 2,
     \\  "module": "guest_mod",
@@ -96,7 +96,7 @@ private AppTrace = struct {
     .guest_dropped: Bool = false
 }
 
-private appendEv = fun tr: ptr 'Shared AppTrace, s: ptr 'Constant slice U8 -> ()
+private appendEv = fun tr: ptr 'Shared AppTrace, s: str 'Constant -> ()
     with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
         when tr.events.len () > 0. tr.events.append (U8 '|')
         tr.events.appendSlice s

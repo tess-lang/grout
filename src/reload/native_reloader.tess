@@ -12,11 +12,11 @@ asset = ~/asset
 
 private dupBytes = fun
     R: Region
-    src: ptr $Rs slice U8
+    src: str $Rs
 -> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     (/mem/ArrayList R U8).fromSlice src
 
-private statMtimeOrZero = fun R: Region, path: ptr $Rs slice U8 -> I128
+private statMtimeOrZero = fun R: Region, path: str $Rs -> I128
     with [/mem/Read Rs, /fs/FsRead R].
         when path.len == 0. return 0
         do
@@ -31,7 +31,7 @@ public native_module_abi_version : U32 = 1
 public default_handoff_cap_bytes : USize = 65536
 
 ;;; Return the canonical dynamic shared library file extension for `os` (`".so"`, `".dylib"`, or `".dll"`).
-public sharedLibExtension = fun os: /host/HostOs -> ptr 'Constant slice U8.
+public sharedLibExtension = fun os: /host/HostOs -> str 'Constant.
     match os.
         .macos => ".dylib"
         .windows => ".dll"
@@ -40,10 +40,10 @@ public sharedLibExtension = fun os: /host/HostOs -> ptr 'Constant slice U8.
 ;;; Build a versioned shared-library output path `<cache_dir>/<name>_v<gen><ext>`.
 public buildVersionedLibPath = fun
     RM: Region
-    cache_dir: ptr $Rc slice U8
-    name: ptr $Rn slice U8
+    cache_dir: str $Rc
+    name: str $Rn
     generation: U64
-    ext: ptr $Re slice U8
+    ext: str $Re
 -> /mem/ArrayList RM U8 with [
     /mem/Read Rc
     /mem/Read Rn
@@ -69,17 +69,17 @@ public buildVersionedLibPath = fun
 ;;; C-ABI symbol names resolved by `NativeReloader` from a `--emit=sharedlib` host module.
 public NativeSymbolNames = struct {
     ;;; Optional `fun -> U32` returning the module's ABI contract version.
-    .abi_version: ptr 'Constant slice U8 = "tess_host_mod_abi_version"
+    .abi_version: str 'Constant = "tess_host_mod_abi_version"
     ;;; Optional `fun shell: opt ptr 'C Opaque -> I32` invoked on initial load (`0` = ok).
-    .on_load: ptr 'Constant slice U8 = "tess_host_mod_on_load"
+    .on_load: str 'Constant = "tess_host_mod_on_load"
     ;;; Optional `fun shell: opt ptr 'C Opaque -> I32` invoked prior to unloading (`0` = ok).
-    .on_unload: ptr 'Constant slice U8 = "tess_host_mod_on_unload"
+    .on_unload: str 'Constant = "tess_host_mod_on_unload"
     ;;; Optional `fun shell: opt ptr 'C Opaque, state_ptr: opt ptr 'C buffer U8, state_len: USize -> I32` invoked after swap (`0` = ok).
-    .on_reload: ptr 'Constant slice U8 = "tess_host_mod_on_reload"
+    .on_reload: str 'Constant = "tess_host_mod_on_reload"
     ;;; Optional `fun shell: opt ptr 'C Opaque, out_buf: opt ptr 'C buffer U8, cap: USize, out_len: opt ptr 'C USize -> I32` capturing state before unload.
-    .export_state: ptr 'Constant slice U8 = "tess_host_mod_export_state"
+    .export_state: str 'Constant = "tess_host_mod_export_state"
     ;;; Optional `fun shell: opt ptr 'C Opaque, dt: F32 -> I32` per-tick host module entry point.
-    .step: ptr 'Constant slice U8 = "tess_host_mod_step"
+    .step: str 'Constant = "tess_host_mod_step"
 }
 
 ;;; Thin persistent host shell owning long-lived references and state handoff storage across native `.so`/`.dll` reloads.
@@ -126,9 +126,9 @@ public PersistentShell = fun RM: Region -> Type.
 ;;; so `NativeReloader` remains 100% freestanding and mock-testable on `native` and `wasm32`.
 public DynLibLoader = effect RM: Region.
     ;;; Load dynamic library at `path`, returning a non-zero opaque handle token or `null` on failure.
-    dlOpen : fun path: ptr RM slice U8 -> opt U64 with [/mem/ReadWrite RM, /mem/Alloc RM]
+    dlOpen : fun path: str RM -> opt U64 with [/mem/ReadWrite RM, /mem/Alloc RM]
     ;;; Look up exported symbol `symbol` inside loaded library `handle`, returning a non-zero token or `null`.
-    dlSym : fun handle: U64, symbol: ptr RM slice U8 -> opt U64 with [
+    dlSym : fun handle: U64, symbol: str RM -> opt U64 with [
         /mem/ReadWrite RM
         /mem/Alloc RM
     ]
@@ -146,7 +146,7 @@ public DynLibLoader = effect RM: Region.
     callLifecycle : fun sym_token: U64, shell_ptr: opt ptr 'C Opaque -> I32
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
     ;;; Invoke resolved `on_reload` symbol `sym_token` passing `state_bytes` (`fun shell, ptr, len -> I32`).
-    callOnReload : fun sym_token: U64, shell_ptr: opt ptr 'C Opaque, state_bytes: ptr RM slice U8 -> I32
+    callOnReload : fun sym_token: U64, shell_ptr: opt ptr 'C Opaque, state_bytes: str RM -> I32
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
     ;;; Invoke resolved `export_state` symbol `sym_token`, writing captured bytes into `out_state`; return status (`0` = ok).
     callExportState : fun
@@ -163,8 +163,8 @@ public DynLibLoader = effect RM: Region.
 public SharedLibCompiler = effect RM: Region.
     ;;; Compile `source_path` to a shared library at `out_lib_path`; append diagnostics to `diag_out` and return `true` on success.
     compileSharedLib : fun
-        source_path: ptr RM slice U8
-        out_lib_path: ptr RM slice U8
+        source_path: str RM
+        out_lib_path: str RM
         diag_out: ptr RM (/mem/ArrayList RM U8)
     -> Bool with [/mem/ReadWrite RM, /mem/Alloc RM, /fs/FsRead RM, /fs/FsWrite RM, /ctrl/Err]
 
@@ -249,9 +249,9 @@ public CliSharedLibCompiler = fun RM: Region -> Type.
     } with
         ;;; Initialize a `CliSharedLibCompiler` targeting `tess_bin`.
         init = fun
-            tess_bin: ptr $R1 slice U8
-            stdlib_root: ptr $R2 slice U8
-            manifest_path: ptr $R3 slice U8
+            tess_bin: str $R1
+            stdlib_root: str $R2
+            manifest_path: str $R3
         -> Self with [
             /mem/Read R1
             /mem/Read R2
@@ -372,7 +372,7 @@ public NativeReloaderConfig = struct {
     ;;; Expected C-ABI contract version (`native_module_abi_version` by default).
     .expected_abi_version: U32 = native_module_abi_version
     ;;; Shared library filename extension (`".so"`, `".dylib"`, or `".dll"`).
-    .lib_ext: ptr 'Constant slice U8 = ".so"
+    .lib_ext: str 'Constant = ".so"
     ;;; Whether to remove superseded versioned `.so`/`.dylib`/`.dll` files after `dlClose`.
     .cleanup_old_files: Bool = true
 }
@@ -475,7 +475,7 @@ private resolveAllSymbols = fun
     handle: U64
     names: NativeSymbolNames
 -> ResolvedNativeSyms with [/mem/ReadWrite RM, /mem/Alloc RM, DynLibLoader RM, /ctrl/Err].
-    lookup = fun sym: ptr 'Constant slice U8 -> U64 with [
+    lookup = fun sym: str 'Constant -> U64 with [
         /mem/ReadWrite RM
         /mem/Alloc RM
         DynLibLoader RM
@@ -531,7 +531,7 @@ public NativeReloader = fun RM: Region -> Type.
                 i <- i + 1
             self.entries.deinit ()
 
-        private findSlot = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt USize
+        private findSlot = fun self: ptr $Rs Self, name: str $Rn -> opt USize
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 i = local USize 0
                 while i < self.entries.len ().
@@ -628,7 +628,7 @@ public NativeReloader = fun RM: Region -> Type.
         ;;; Invoke the `step` callback on loaded native module `name`, returning its status code.
         callStep = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             shell: ptr $Rsh (PersistentShell RM)
             dt: F32
         -> I32 with [
@@ -649,8 +649,8 @@ public NativeReloader = fun RM: Region -> Type.
         ;;; Dynamically resolve an arbitrary exported symbol from loaded native module `name`.
         resolveSymbol = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
-            symbol: ptr $Rsym slice U8
+            name: str $Rn
+            symbol: str $Rsym
         -> opt U64 with [
             /mem/Read Rs
             /mem/Read Rn
@@ -668,7 +668,7 @@ public NativeReloader = fun RM: Region -> Type.
             (DynLibLoader RM).dlSym ep.lib_handle (sb.slice ())
 
         ;;; Return reload statistics for native module `name`, or `null` if unknown.
-        moduleStats = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt NativeModuleStats
+        moduleStats = fun self: ptr $Rs Self, name: str $Rn -> opt NativeModuleStats
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 slot = self.findSlot name orelse return null
                 ep = self.entries.getPtr slot catch unreachable
@@ -680,13 +680,13 @@ public NativeReloader = fun RM: Region -> Type.
                 }
 
         ;;; Return the active versioned shared-library path for native module `name`.
-        currentLibPath = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> ptr RM slice U8
+        currentLibPath = fun self: ptr $Rs Self, name: str $Rn -> str RM
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 slot = self.findSlot name orelse return /mem/emptySlice RM U8
                 (self.entries.getPtr slot catch unreachable).current_lib_path.slice ()
 
         ;;; Return the most recent error message recorded for native module `name`.
-        lastError = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> ptr RM slice U8
+        lastError = fun self: ptr $Rs Self, name: str $Rn -> str RM
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 slot = self.findSlot name orelse return /mem/emptySlice RM U8
                 (self.entries.getPtr slot catch unreachable).last_error.slice ()
@@ -854,7 +854,7 @@ public NativeReloader = fun RM: Region -> Type.
         reloadModuleNow = fun
             self: ptr $Rs Self
             shell: ptr $Rsh (PersistentShell RM)
-            name: ptr $Rn slice U8
+            name: str $Rn
         -> NativeReloadEvent RM with [
             /mem/Read Rn
             /mem/ReadWrite Rs
@@ -945,7 +945,7 @@ public NativeReloader = fun RM: Region -> Type.
         unloadModule = fun
             self: ptr $Rs Self
             shell: ptr $Rsh (PersistentShell RM)
-            name: ptr $Rn slice U8
+            name: str $Rn
         -> Bool with [
             /mem/Read Rn
             /mem/ReadWrite Rs

@@ -10,22 +10,22 @@ asset = ~/asset
 mod = ~/mod
 
 ;;; Canonical hook point name for the application startup schedule.
-public schedule_startup : ptr 'Constant slice U8 = "app.startup"
+public schedule_startup : str 'Constant = "app.startup"
 
 ;;; Canonical hook point name for the fixed-timestep simulation schedule.
-public schedule_fixed_update : ptr 'Constant slice U8 = "app.fixed_update"
+public schedule_fixed_update : str 'Constant = "app.fixed_update"
 
 ;;; Canonical hook point name for the variable-timestep frame update schedule.
-public schedule_frame_update : ptr 'Constant slice U8 = "app.frame_update"
+public schedule_frame_update : str 'Constant = "app.frame_update"
 
 ;;; Canonical hook point name for the render submission schedule.
-public schedule_render : ptr 'Constant slice U8 = "app.render"
+public schedule_render : str 'Constant = "app.render"
 
 ;;; Canonical hook point name for the live hot-reload notification schedule.
-public schedule_reload : ptr 'Constant slice U8 = "app.reload"
+public schedule_reload : str 'Constant = "app.reload"
 
 ;;; Canonical hook point name for the graceful shutdown schedule.
-public schedule_shutdown : ptr 'Constant slice U8 = "app.shutdown"
+public schedule_shutdown : str 'Constant = "app.shutdown"
 
 ;;; Enumeration of the six concrete Layer 2 realtime application schedules.
 public ScheduleKind = enum [/attr/backing U8] {
@@ -44,7 +44,7 @@ public ScheduleKind = enum [/attr/backing U8] {
 }
 
 ;;; Return the canonical Hook Chain point name for a `ScheduleKind`.
-public scheduleName = fun kind: ScheduleKind -> ptr 'Constant slice U8.
+public scheduleName = fun kind: ScheduleKind -> str 'Constant.
     match kind.
         .startup => schedule_startup
         .fixed_update => schedule_fixed_update
@@ -340,7 +340,7 @@ public App = fun RM: Region, RSlab: Region -> Type.
         ;;; Create and register a new Simulation World in this app and its Host `MetaWorld`.
         createSimWorld = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             owner: opt ecs/EntityId
         -> ecs/WorldId with [
             /mem/Read Rs
@@ -403,7 +403,7 @@ public App = fun RM: Region, RSlab: Region -> Type.
             dep_rank: I32
             priority: I32
             guest_id: U32
-            export_name: ptr $Re slice U8
+            export_name: str $Re
         -> /ext/HookHandle with [
             /mem/Read Rs
             /mem/Read Re
@@ -575,7 +575,7 @@ public App = fun RM: Region, RSlab: Region -> Type.
                         /ctrl/fail 'NoGuestDispatcher "guest hook encountered without an active GuestHookDispatch handler"
 
         ;;; Cleanly unload mod `mod_id` through the orchestrator using Meta-World `DependsOn`/`OwnedBy` queries.
-        unloadModWithBackend = fun self: ptr $Rs Self, mod_id: ptr $Ri slice U8, cascade: Bool -> USize
+        unloadModWithBackend = fun self: ptr $Rs Self, mod_id: str $Ri, cascade: Bool -> USize
             with [
                 /mem/Read Rs
                 /mem/Read Ri
@@ -588,7 +588,7 @@ public App = fun RM: Region, RSlab: Region -> Type.
                 st.orchestrator.unloadMod (self.hostRefs ()) mod_id cascade
 
         ;;; Cleanly unload a native mod without an active Wasm backend.
-        unloadMod = fun self: ptr $Rs Self, mod_id: ptr $Ri slice U8, cascade: Bool -> USize
+        unloadMod = fun self: ptr $Rs Self, mod_id: str $Ri, cascade: Bool -> USize
             with [/mem/Read Rs, /mem/Read Ri, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 mod/runNativeOnly RM fun.
                     self.unloadModWithBackend mod_id cascade

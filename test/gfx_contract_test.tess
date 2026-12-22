@@ -30,8 +30,8 @@ private ComputeUniforms = struct [/attr/std140] {
 
 private inline_compute_shader = shader.
     u_buf = shared 'Uniform [/attr/binding 0 0] ComputeUniforms
-    out_buf = shared 'Storage [/attr/binding 0 1] (buffer (vec 4 F32))
-    gid = shared 'Input [/attr/builtin .globalInvocationId] (vec 3 U32)
+    out_buf = shared 'Storage [/attr/binding 0 1] buffer vec 4 F32
+    gid = shared 'Input [/attr/builtin .globalInvocationId] vec 3 U32
 
     public compMain = fun -> () with [
         /attr/stage .compute
@@ -53,8 +53,8 @@ private QuadUniforms = struct [/attr/std140] {
 private inline_quad_shader = shader.
     u_buf = shared 'Uniform [/attr/binding 0 0] QuadUniforms
     vid = shared 'Input [/attr/builtin .vertexIndex] U32
-    pos = shared 'Output [/attr/builtin .position] (vec 4 F32)
-    out_c = shared 'Output [/attr/location 0] (vec 4 F32)
+    pos = shared 'Output [/attr/builtin .position] vec 4 F32
+    out_c = shared 'Output [/attr/location 0] vec 4 F32
 
     public vert = fun -> () with [
         /attr/stage .vertex
@@ -184,7 +184,7 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun -> () with [
         /testing/expectEqual (U32 0) sp.replace_count
 
         ;; Exercise `/grout/reload/ShaderPipelineSwapper` via `runRecorderShaderSwapper` (live shader replacement).
-        spv_bytes: ptr 'Constant slice U8 = /unsafe/eraseAction do
+        spv_bytes: str 'Constant = /unsafe/eraseAction do
             b: ptr 'Constant buffer U8 = /refl/bitCast comp_blob.spirv.ptr
             b[0 ..< comp_blob.spirv.len * 4]
         new_hash = comp_blob.spv_hash bxor 0x1234_5678

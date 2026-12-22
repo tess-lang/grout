@@ -4,7 +4,7 @@
 ;;; and `/grout/window`, and tracks the package version.
 
 ;;; Semantic version string of the `grout` package.
-public grout_version : ptr 'Constant slice U8 = "0.1.0"
+public grout_version : str 'Constant = "0.1.0"
 
 public ecs = ~/ecs
 public asset = ~/asset

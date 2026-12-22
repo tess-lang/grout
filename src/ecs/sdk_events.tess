@@ -98,18 +98,18 @@ public GroutEvents = effect [/attr/abi "grout.events"].
     ;;; Bind world-level (global) handler table `slot` on `(ev_id, prio)` with payload size `ev_size`.
     onGlobalEvent : fun ev_id: EventId, prio: Priority, slot: U32, ev_size: U32 -> ()
     ;;; Synchronously fire event `ev_id` on `target`, mutating `payload` bytes in place.
-    fireRaw : fun ev_id: EventId, target: EntityId, payload: ptr $Rp slice U8, prop: ptr $Rq slice U8 -> U32
+    fireRaw : fun ev_id: EventId, target: EntityId, payload: str $Rp, prop: str $Rq -> U32
         with [/mem/ReadWrite Rp, /mem/Read Rq]
     ;;; Synchronously fire global (world-level) event `ev_id`, mutating `payload` bytes in place.
-    fireGlobalRaw : fun ev_id: EventId, payload: ptr $Rp slice U8 -> U32
+    fireGlobalRaw : fun ev_id: EventId, payload: str $Rp -> U32
         with [/mem/ReadWrite Rp]
     ;;; Enqueue raw event bytes onto the double-buffered channel for `ev_id`.
-    sendRaw : fun ev_id: EventId, payload: ptr $Rp slice U8 -> ()
+    sendRaw : fun ev_id: EventId, payload: str $Rp -> ()
         with [/mem/Read Rp]
     ;;; Return the number of unread queued events for `ev_id` with `seq >= since_seq`.
     readCount : fun ev_id: EventId, since_seq: U64 -> U32
     ;;; Copy the `idx`-th unread queued event (`seq >= since_seq`) into `out_buf`, returning `seq + 1` or `0`.
-    readAt : fun ev_id: EventId, since_seq: U64, idx: U32, out_buf: ptr $Ro slice U8 -> U64
+    readAt : fun ev_id: EventId, since_seq: U64, idx: U32, out_buf: str $Ro -> U64
         with [/mem/Write Ro]
     ;;; Clear both buffers of the queued event channel for `ev_id`.
     clearQueue : fun ev_id: EventId -> ()

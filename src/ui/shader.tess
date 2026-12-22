@@ -46,25 +46,25 @@ public ui_shader = shader.
     vertex_index = shared 'Input [/attr/builtin .vertexIndex] U32
     instance_index = shared 'Input [/attr/builtin .instanceIndex] U32
 
-    position = shared 'Output [/attr/builtin .position] (vec 4 F32)
-    vs_px = shared 'Output [/attr/location 0] (vec 2 F32)
-    vs_uv = shared 'Output [/attr/location 1] (vec 4 F32)
-    vs_rect = shared 'Output [/attr/location 2, /attr/flat] (vec 4 F32)
-    vs_fill = shared 'Output [/attr/location 3, /attr/flat] (vec 4 F32)
-    vs_border = shared 'Output [/attr/location 4, /attr/flat] (vec 4 F32)
-    vs_radii = shared 'Output [/attr/location 5, /attr/flat] (vec 4 F32)
-    vs_params = shared 'Output [/attr/location 6, /attr/flat] (vec 4 F32)
+    position = shared 'Output [/attr/builtin .position] vec 4 F32
+    vs_px = shared 'Output [/attr/location 0] vec 2 F32
+    vs_uv = shared 'Output [/attr/location 1] vec 4 F32
+    vs_rect = shared 'Output [/attr/location 2, /attr/flat] vec 4 F32
+    vs_fill = shared 'Output [/attr/location 3, /attr/flat] vec 4 F32
+    vs_border = shared 'Output [/attr/location 4, /attr/flat] vec 4 F32
+    vs_radii = shared 'Output [/attr/location 5, /attr/flat] vec 4 F32
+    vs_params = shared 'Output [/attr/location 6, /attr/flat] vec 4 F32
     vs_aa = shared 'Output [/attr/location 7, /attr/flat] F32
 
-    fs_px = shared 'Input [/attr/location 0] (vec 2 F32)
-    fs_uv = shared 'Input [/attr/location 1] (vec 4 F32)
-    fs_rect = shared 'Input [/attr/location 2, /attr/flat] (vec 4 F32)
-    fs_fill = shared 'Input [/attr/location 3, /attr/flat] (vec 4 F32)
-    fs_border = shared 'Input [/attr/location 4, /attr/flat] (vec 4 F32)
-    fs_radii = shared 'Input [/attr/location 5, /attr/flat] (vec 4 F32)
-    fs_params = shared 'Input [/attr/location 6, /attr/flat] (vec 4 F32)
+    fs_px = shared 'Input [/attr/location 0] vec 2 F32
+    fs_uv = shared 'Input [/attr/location 1] vec 4 F32
+    fs_rect = shared 'Input [/attr/location 2, /attr/flat] vec 4 F32
+    fs_fill = shared 'Input [/attr/location 3, /attr/flat] vec 4 F32
+    fs_border = shared 'Input [/attr/location 4, /attr/flat] vec 4 F32
+    fs_radii = shared 'Input [/attr/location 5, /attr/flat] vec 4 F32
+    fs_params = shared 'Input [/attr/location 6, /attr/flat] vec 4 F32
     fs_aa = shared 'Input [/attr/location 7, /attr/flat] F32
-    out_color = shared 'Output [/attr/location 0] (vec 4 F32)
+    out_color = shared 'Output [/attr/location 0] vec 4 F32
 
     public vert = fun -> () with [
         /attr/stage .vertex

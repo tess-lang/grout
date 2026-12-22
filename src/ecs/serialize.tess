@@ -22,7 +22,7 @@ RelationStore = ~/ecs/relation/RelationStore
 ResourceStore = ~/ecs/resources/ResourceStore
 
 ;;; Eight-byte snapshot file header magic (`"KITWORLD"`).
-public snapshot_magic : ptr 'Constant slice U8 = "KITWORLD"
+public snapshot_magic : str 'Constant = "KITWORLD"
 
 ;;; Current snapshot binary format version.
 public snapshot_version : U32 = 1
@@ -43,7 +43,7 @@ private appendU32Le = /bits/appendLeU32
 
 private appendU64Le = /bits/appendLeU64
 
-private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
+private readU8Checked = fun src: str $R, pos: ptr $Rp USize -> U8
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         when pos.* >= src.len.
             /ctrl/fail 'CorruptSnapshot "unexpected end of world snapshot"
@@ -51,7 +51,7 @@ private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
         pos.* <- pos.* + 1
         b
 
-private readU32LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U32
+private readU32LeChecked = fun src: str $R, pos: ptr $Rp USize -> U32
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         when pos.* > src.len or 4 > src.len - pos.*.
             /ctrl/fail 'CorruptSnapshot "unexpected end of world snapshot"
@@ -59,7 +59,7 @@ private readU32LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U32
         pos.* <- pos.* + 4
         v
 
-private readU64LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U64
+private readU64LeChecked = fun src: str $R, pos: ptr $Rp USize -> U64
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         when pos.* > src.len or 8 > src.len - pos.*.
             /ctrl/fail 'CorruptSnapshot "unexpected end of world snapshot"
@@ -67,7 +67,7 @@ private readU64LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U64
         pos.* <- pos.* + 8
         v
 
-private readBytesChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize, len: USize -> ptr R slice U8
+private readBytesChecked = fun src: str $R, pos: ptr $Rp USize, len: USize -> str R
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         when len > src.len - pos.*.
             /ctrl/fail 'CorruptSnapshot "snapshot payload extends past end of buffer"
@@ -87,7 +87,7 @@ private sortCompIdsAsc = fun ids: ptr $R slice ComponentId -> () with [/mem/Read
         i <- i + 1
 
 ;;; Validate and parse the 24-byte `"KITWORLD"` snapshot header without modifying any world.
-public inspectSnapshotHeader = fun bytes: ptr $R slice U8 -> SnapshotHeader
+public inspectSnapshotHeader = fun bytes: str $R -> SnapshotHeader
     with [/mem/Read R, /ctrl/Err].
         when bytes.len < 24.
             /ctrl/fail 'CorruptSnapshot "snapshot buffer smaller than 24-byte header"
@@ -309,7 +309,7 @@ public deserializeWorldStores = fun
     archetypes: ptr $RA (ArchetypeStore RM RSlab)
     relations: ptr $RRel (RelationStore RM)
     resources: ptr $RRes (ResourceStore RM RSlab)
-    bytes: ptr $RB slice U8
+    bytes: str $RB
     remap_out: ptr $RMap (/mem/HashMap RM EntityId EntityId)
 -> SnapshotHeader with [
     /mem/Read RB

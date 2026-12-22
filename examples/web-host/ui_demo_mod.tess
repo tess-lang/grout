@@ -26,7 +26,7 @@ private g_bridge = shared gui/GroutUiInputBridge undefined
 private g_input = shared sc/FrameInput undefined
 private g_initialized = shared false
 private g_ui_font = shared st/FontId.default
-private g_font_staging = shared (opt ptr 'Shared slice U8) null
+private g_font_staging = shared (opt str 'Shared) null
 
 ;; Interactive demo state.
 private g_dark_theme = shared true
@@ -35,7 +35,7 @@ private g_clicks = shared U32 0
 private g_checked = shared true
 private g_slider_val = shared F32 0.65
 private g_dd_sel = shared USize 0
-private g_dd_opts : array 3 (ptr 'Constant slice U8) = ["Alpha", "Beta", "Gamma"]
+private g_dd_opts : array _ str 'Constant = ["Alpha", "Beta", "Gamma"]
 private g_text = shared (/mem/ArrayList 'Shared U8) undefined
 private g_last_stats = shared gui/UiRenderStats undefined
 
@@ -100,10 +100,10 @@ public ui_text_len = fun -> U32 with [/mem/Read 'Shared].
     /instr/castWrap U32 (g_text.len ())
 
 private formatCountLabel = fun
-    prefix: ptr 'Constant slice U8
+    prefix: str 'Constant
     n_in: U32
-    buf: ptr $Rb slice U8
--> ptr Rb slice U8 with [/mem/ReadWrite Rb].
+    buf: str $Rb
+-> str Rb with [/mem/ReadWrite Rb].
     pos = local USize 0
     pi = local USize 0
     while pi < prefix.len and pos < buf.len.

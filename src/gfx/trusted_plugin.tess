@@ -42,7 +42,7 @@ public PluginRenderFn = ptr 'Constant (fun F32 -> () with PluginEffects)
 ;;; Portable lifecycle callback table exported by a trusted native plugin (mirroring Wasm guest exports).
 public TrustedPluginCallbacks = struct {
     ;;; Human-readable plugin identifier matching its `ModManifest.id`.
-    .id: ptr 'Constant slice U8 = ""
+    .id: str 'Constant = ""
     ;;; Optional startup callback mirroring Wasm `on_load`.
     .on_load: opt PluginLifecycleFn = null
     ;;; Optional per-frame update callback mirroring Wasm `on_frame`.
@@ -173,7 +173,7 @@ public invokeTrustedUnload = fun
 public makeDualModeExtension = fun
     RM: Region
     native_desc: mod/NativeExtensionDesc RM
-    wasm_source_path: ptr $Rp slice U8
+    wasm_source_path: str $Rp
 -> reload/DualModeExtension RM with [
     /mem/Read Rp
     /mem/ReadWrite RM

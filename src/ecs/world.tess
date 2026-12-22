@@ -133,7 +133,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
             Self{ .state = st }
 
         ;;; Create a `World` backed by an external `RSlab` linear memory slice.
-        initWithBuffer = fun world_id: WorldId, buf: ptr RSlab slice U8 -> Self with [
+        initWithBuffer = fun world_id: WorldId, buf: str RSlab -> Self with [
             /mem/ReadWrite RM
             /mem/Alloc RM
             /ctrl/Err
@@ -229,12 +229,12 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 (self.statePtr ()).slab.basePtr ()
 
         ;;; Synchronize an external `RSlab` buffer after host linear memory growth.
-        syncExternalBuffer = fun self: ptr $R Self, buf: ptr RSlab slice U8 -> ()
+        syncExternalBuffer = fun self: ptr $R Self, buf: str RSlab -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 (self.statePtr ()).slab.syncExternalBacking buf
 
         ;;; Register a portable component type `T` with comptime `/refl` schema metadata.
-        registerComponent = fun self: ptr $R Self, erase T: Type, name: ptr $RN slice U8 -> Component T
+        registerComponent = fun self: ptr $R Self, erase T: Type, name: str $RN -> Component T
             with [/mem/Read R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 (self.statePtr ()).registry.registerComponent T name
 
@@ -242,7 +242,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
         registerComponentWithDefault = fun
             self: ptr $R Self
             erase T: Type
-            name: ptr $RN slice U8
+            name: str $RN
             default_val: T
         -> Component T with [
             /mem/Read R
@@ -254,14 +254,14 @@ public World = fun RM: Region, RSlab: Region -> Type.
             (self.statePtr ()).registry.registerComponentWithDefault T name default_val
 
         ;;; Register a host-only component type `T` (excluded from pure snapshots).
-        registerHostComponent = fun self: ptr $R Self, erase T: Type, name: ptr $RN slice U8 -> Component T
+        registerHostComponent = fun self: ptr $R Self, erase T: Type, name: str $RN -> Component T
             with [/mem/Read R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 (self.statePtr ()).registry.registerHostComponent T name
 
         ;;; Register a component from raw layout metadata.
         registerComponentRaw = fun
             self: ptr $R Self
-            name: ptr $RN slice U8
+            name: str $RN
             layout_hash: U64
             size: U32
             align: U32
@@ -275,7 +275,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
             (self.statePtr ()).registry.registerComponentRaw name layout_hash size align
 
         ;;; Register a portable (slab-backed, serializable) singleton resource type `T`.
-        registerResource = fun self: ptr $R Self, erase T: Type, name: ptr $RN slice U8 -> Resource T
+        registerResource = fun self: ptr $R Self, erase T: Type, name: str $RN -> Resource T
             with [/mem/Read R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 (self.statePtr ()).registry.registerResource T name
 
@@ -283,20 +283,20 @@ public World = fun RM: Region, RSlab: Region -> Type.
         registerResourceWithDefault = fun
             self: ptr $R Self
             erase T: Type
-            name: ptr $RN slice U8
+            name: str $RN
             default_val: T
         -> Resource T with [/mem/Read R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             (self.statePtr ()).registry.registerResourceWithDefault T name default_val
 
         ;;; Register a host-only singleton resource type `T` (stored in `RM`, skipped in pure snapshots).
-        registerHostResource = fun self: ptr $R Self, erase T: Type, name: ptr $RN slice U8 -> Resource T
+        registerHostResource = fun self: ptr $R Self, erase T: Type, name: str $RN -> Resource T
             with [/mem/Read R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 (self.statePtr ()).registry.registerHostResource T name
 
         ;;; Register a portable resource from raw layout metadata.
         registerResourceRaw = fun
             self: ptr $R Self
-            name: ptr $RN slice U8
+            name: str $RN
             layout_hash: U64
             size: U32
             align: U32
@@ -304,19 +304,19 @@ public World = fun RM: Region, RSlab: Region -> Type.
             (self.statePtr ()).registry.registerResourceRaw name layout_hash size align
 
         ;;; Register a portable event payload type `E`.
-        registerEvent = fun self: ptr $R Self, erase E: Type, name: ptr $RN slice U8 -> Event E
+        registerEvent = fun self: ptr $R Self, erase E: Type, name: str $RN -> Event E
             with [/mem/Read R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 (self.statePtr ()).registry.registerEvent E name
 
         ;;; Register a host-only event payload type `E`.
-        registerHostEvent = fun self: ptr $R Self, erase E: Type, name: ptr $RN slice U8 -> Event E
+        registerHostEvent = fun self: ptr $R Self, erase E: Type, name: str $RN -> Event E
             with [/mem/Read R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 (self.statePtr ()).registry.registerHostEvent E name
 
         ;;; Register an event payload from raw layout metadata.
         registerEventRaw = fun
             self: ptr $R Self
-            name: ptr $RN slice U8
+            name: str $RN
             layout_hash: U64
             size: U32
             align: U32
@@ -324,7 +324,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
             (self.statePtr ()).registry.registerEventRaw name layout_hash size align
 
         ;;; Register a named entity-to-entity relationship.
-        registerRelation = fun self: ptr $R Self, name: ptr $RN slice U8, kind: RelationKind -> Relation
+        registerRelation = fun self: ptr $R Self, name: str $RN, kind: RelationKind -> Relation
             with [/mem/Read R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 (self.statePtr ()).registry.registerRelation name kind
 
@@ -345,7 +345,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 st.resources.insert st.slab st.world_id @st.registry res value
 
         ;;; Insert or overwrite a portable singleton resource from raw bytes in `RSlab`.
-        insertResourceRaw = fun self: ptr $R Self, res_id: ResourceId, bytes: ptr $RB slice U8 -> ()
+        insertResourceRaw = fun self: ptr $R Self, res_id: ResourceId, bytes: str $RB -> ()
             with [
                 /mem/Read R
                 /mem/Read RB
@@ -375,7 +375,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 (self.statePtr ()).resources.getHost res
 
         ;;; Borrow raw bytes in `RSlab` of a live portable singleton resource.
-        readResourceRaw = fun self: ptr $R Self, res_id: ResourceId -> opt ptr RSlab slice U8
+        readResourceRaw = fun self: ptr $R Self, res_id: ResourceId -> opt str RSlab
             with [/mem/Read R, /mem/Read RM, /ctrl/Err].
                 st = self.statePtr ()
                 st.resources.readRaw st.slab res_id
@@ -442,7 +442,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 st.commands.remove e comp
 
         ;;; Stage adding raw component bytes for `comp_id` on entity `e`.
-        addRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, bytes: ptr $RB slice U8 -> ()
+        addRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, bytes: str $RB -> ()
             with [/mem/Read R, /mem/Read RB, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 st = self.statePtr ()
                 st.commands.addRaw e comp_id bytes
@@ -624,7 +624,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 false
 
         ;;; Read raw component bytes for `comp_id` on entity `e` into `out_buf`, returning bytes copied.
-        readCompRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, out_buf: ptr $Ro slice U8 -> U32
+        readCompRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, out_buf: str $Ro -> U32
             with [/mem/Read R, /mem/Read RM, /mem/Read RSlab, /mem/Write Ro, /ctrl/Err].
                 st = self.statePtr ()
                 when st.entities.getSlotPtr e is val sp, sp.state == .alive.
@@ -638,7 +638,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 0
 
         ;;; Overwrite an existing component `comp_id` on an alive entity in place, returning `true` on success.
-        writeCompRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, data: ptr $Rd slice U8 -> Bool
+        writeCompRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, data: str $Rd -> Bool
             with [/mem/Read R, /mem/Read Rd, /mem/Read RM, /mem/Write RSlab, /ctrl/Err].
                 st = self.statePtr ()
                 when st.entities.getSlotPtr e is val sp, sp.state == .alive.
@@ -771,7 +771,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
             self: ptr $R Self
             ev_id: EventId
             target: EntityId
-            payload_bytes: ptr $RP slice U8
+            payload_bytes: str $RP
             prop: Propagation
         -> EventResult with [
             /mem/Read R
@@ -849,7 +849,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
         fireGlobalRaw = fun
             self: ptr $R Self
             ev_id: EventId
-            payload_bytes: ptr $RP slice U8
+            payload_bytes: str $RP
         -> EventResult with [
             /mem/Read R
             /mem/ReadWrite RP
@@ -917,7 +917,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
             res
 
         ;;; Enqueue raw event bytes onto the double-buffered channel for `ev_id`.
-        sendRaw = fun self: ptr $R Self, ev_id: EventId, payload: ptr $Rp slice U8 -> ()
+        sendRaw = fun self: ptr $R Self, ev_id: EventId, payload: str $Rp -> ()
             with [/mem/Read R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 (@(self.statePtr ()).bus.queues).sendRaw ev_id payload
 
@@ -941,7 +941,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
             ev_id: EventId
             since_seq: U64
             idx: U32
-            out_buf: ptr $Ro slice U8
+            out_buf: str $Ro
         -> U64 with [/mem/Read R, /mem/Read RM, /mem/Write Ro, /ctrl/Err].
             (@(self.statePtr ()).bus.queues).readAtSince ev_id since_seq idx out_buf
 
@@ -1130,7 +1130,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
         ;;; Deserialize a `"KITWORLD"` binary snapshot into this world, recording `old -> new` entity remappings.
         deserializeWorld = fun
             self: ptr $R Self
-            bytes: ptr $RB slice U8
+            bytes: str $RB
             remap_out: ptr $RMap (/mem/HashMap RM EntityId EntityId)
         -> SnapshotHeader with [
             /mem/Read R
@@ -1170,7 +1170,7 @@ public serializeWorld = fun
 ;;; Deserialize a `"KITWORLD"` binary snapshot into `world`, populating `remap_out` with `old -> new` IDs.
 public deserializeWorld = fun
     world: ptr $Rw (World $RM $RSlab)
-    bytes: ptr $RB slice U8
+    bytes: str $RB
     remap_out: ptr $RMap (/mem/HashMap RM EntityId EntityId)
 -> SnapshotHeader with [
     /mem/Read Rw

@@ -273,7 +273,7 @@ public glfwGetVersion =
 ;;; Retrieve and clear the last GLFW error code and optional description pointer.
 public glfwGetError =
     external "c"/"glfwGetError"
-        fun description: opt ptr 'C (opt ptr 'C buffer [/attr/sentinel 0] U8) -> I32
+        fun description: opt ptr 'C opt ptr 'C buffer [/attr/sentinel 0] U8 -> I32
         with [/host/Interop]
 
 ;;; Return the active GLFW runtime platform constant (`GLFW_PLATFORM_*`).
@@ -457,7 +457,7 @@ public glfwVulkanSupported = external "c"/"glfwVulkanSupported" fun -> I32 with 
 ;;; Return the required Vulkan instance extension names and write their count to `count`.
 public glfwGetRequiredInstanceExtensions =
     external "c"/"glfwGetRequiredInstanceExtensions"
-        fun count: opt ptr 'C U32 -> opt ptr 'C buffer (opt ptr 'C buffer [/attr/sentinel 0] U8)
+        fun count: opt ptr 'C U32 -> opt ptr 'C buffer opt ptr 'C buffer [/attr/sentinel 0] U8
         with [/host/Interop]
 
 ;;; Create a Vulkan `VkSurfaceKHR` for `window` using opaque C pointers (avoids coupling `grout` to Vulkan headers).
@@ -467,6 +467,6 @@ public glfwCreateWindowSurface =
             vk_instance: opt ptr 'C Opaque
             window: opt ptr 'C GLFWwindow
             allocator: opt ptr 'C Opaque
-            surface: opt ptr 'C (opt ptr 'C Opaque)
+            surface: opt ptr 'C opt ptr 'C Opaque
         -> I32
         with [/host/Interop]

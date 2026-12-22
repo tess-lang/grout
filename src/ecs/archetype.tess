@@ -243,7 +243,7 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
             slab: ptr $RMem Slab
             col_idx: U32
             row: U32
-        -> ptr RSlab slice U8 with [/mem/Read R, /mem/Read RMem, /mem/Read RM].
+        -> str RSlab with [/mem/Read R, /mem/Read RMem, /mem/Read RM].
             col = self.columns.get (/instr/castWrap USize col_idx) catch unreachable
             when col.elem_size == 0 or col.slab_offset == 0.
                 return /mem/emptySlice RSlab U8
@@ -255,7 +255,7 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
             slab: ptr $RMem Slab
             col_idx: U32
             row: U32
-            src_bytes: ptr $RB slice U8
+            src_bytes: str $RB
         -> () with [/mem/Read R, /mem/Read RMem, /mem/Read RB, /mem/Read RM, /mem/Write RSlab].
             col = self.columns.get (/instr/castWrap USize col_idx) catch unreachable
             when col.elem_size == 0. return
@@ -535,7 +535,7 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
             slab: ptr $RMem Slab
             world_id: WorldId
             extra_comp_id: opt ComponentId
-            extra_bytes: ptr $RB slice U8
+            extra_bytes: str $RB
         -> MigrateResult with [
             /mem/ReadWrite R
             /mem/ReadWrite RMem

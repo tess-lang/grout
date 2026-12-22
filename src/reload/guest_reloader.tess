@@ -12,11 +12,11 @@ mig = ~/reload/migrate
 
 private dupBytes = fun
     R: Region
-    src: ptr $Rs slice U8
+    src: str $Rs
 -> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     (/mem/ArrayList R U8).fromSlice src
 
-private statMtimeOrZero = fun R: Region, path: ptr $Rs slice U8 -> I128
+private statMtimeOrZero = fun R: Region, path: str $Rs -> I128
     with [/mem/Read Rs, /fs/FsRead R].
         when path.len == 0. return 0
         do
@@ -26,7 +26,7 @@ private statMtimeOrZero = fun R: Region, path: ptr $Rs slice U8 -> I128
 
 private readFileIntoList = fun
     R: Region
-    path: ptr $Rp slice U8
+    path: str $Rp
 -> /mem/ArrayList R U8 with [/mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /fs/FsRead R, /ctrl/Err].
     raw = /fs/readFile R path
     defer when raw.len > 0. /mem/free raw
@@ -61,17 +61,17 @@ public CompiledWasm = fun RM: Region -> Type.
 public GuestCompiler = effect RM: Region.
     ;;; Compile in-memory Tess `source_bytes` (read from `source_path`) into a Wasm32 guest artifact.
     compileWasmSource : fun
-        source_path: ptr RM slice U8
-        source_bytes: ptr RM slice U8
-        mod_id: ptr RM slice U8
+        source_path: str RM
+        source_bytes: str RM
+        mod_id: str RM
     -> CompiledWasm RM with [/mem/ReadWrite RM, /mem/Alloc RM, /fs/FsRead RM, /ctrl/Err]
 
 ;;; Algebraic effect abstracting Wasmtime/JS instance staging, state transfer, and atomic swap.
 public GuestSwapBackend = effect RM: Region.
     ;;; Compile and link a candidate Wasm instance on an isolated linker before tearing down the old instance.
     stageWasm : fun
-        mod_id: ptr RM slice U8
-        wasm_bytes: ptr RM slice U8
+        mod_id: str RM
+        wasm_bytes: str RM
         abi_manifest: ptr RM (/ext/AbiManifest RM)
         policy: ecs/PermissionPolicy
         owner_id: U32
@@ -83,20 +83,20 @@ public GuestSwapBackend = effect RM: Region.
     exportState : fun guest_id: U32, out_state: ptr RM (/mem/ArrayList RM U8) -> Bool
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
     ;;; Invoke a zero-argument lifecycle or phase export on `guest_id` (e.g. `"on_unload"`, `"mod_declare"`, `"on_reload"`).
-    callLifecycle : fun guest_id: U32, export_name: ptr 'Constant slice U8 -> ()
+    callLifecycle : fun guest_id: U32, export_name: str 'Constant -> ()
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
     ;;; Commit the swap from `old_guest_id` to `new_guest_id`, dropping the old instance and linker.
-    commitSwap : fun mod_id: ptr RM slice U8, old_guest_id: U32, new_guest_id: U32 -> ()
+    commitSwap : fun mod_id: str RM, old_guest_id: U32, new_guest_id: U32 -> ()
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
     ;;; Restore captured state bytes onto the newly swapped `guest_id` via `import_state`.
-    importState : fun guest_id: U32, state_bytes: ptr RM slice U8 -> ()
+    importState : fun guest_id: U32, state_bytes: str RM -> ()
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
 
 ;;; Algebraic effect invoked between `on_unload` and `commitSwap` to run `/refl` `FieldSchema` migrations.
 public ReloadMigrationHook = effect RM: Region.
     ;;; Migrate live ECS worlds or exported state snapshots for `mod_id`; return number of schemas migrated.
     migrateBeforeSwap : fun
-        mod_id: ptr RM slice U8
+        mod_id: str RM
         new_manifest: ptr RM (/ext/AbiManifest RM)
         exported_state: ptr RM (/mem/ArrayList RM U8)
     -> U32 with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
@@ -112,7 +112,7 @@ public runNoopMigrationHook = fun
 ;;; Algebraic effect receiving changed inline shaders decoded from a reloaded `.wasm`'s `tess.shaders` section.
 public ShaderPipelineSwapper = effect RM: Region.
     ;;; Rebuild and atomically swap GPU pipelines for `entry` (unwinding `/ctrl/Err` rolls back to the prior pipeline).
-    swapShader : fun mod_id: ptr RM slice U8, entry: /ext/EmbeddedShaderEntry RM -> ()
+    swapShader : fun mod_id: str RM, entry: /ext/EmbeddedShaderEntry RM -> ()
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
 
 ;;; Discharge `ShaderPipelineSwapper RM` as a no-op for headless or non-GPU hosts.
@@ -263,7 +263,7 @@ private GuestWatchEntry = fun RM: Region -> Type.
                 null
 
 private isCapabilityAllowedByPolicy = fun
-    cap_name: ptr $Rc slice U8
+    cap_name: str $Rc
     policy: ecs/PermissionPolicy
 -> Bool with [/mem/Read Rc].
     when /str/eql cap_name "tess.hook" or /str/eql cap_name "grout.mod" or /str/eql cap_name "grout.time".
@@ -375,7 +375,7 @@ public GuestReloader = fun RM: Region -> Type.
                 i <- i + 1
             self.entries.deinit ()
 
-        private findWatchSlot = fun self: ptr $Rs Self, mod_id: ptr $Ri slice U8 -> opt USize
+        private findWatchSlot = fun self: ptr $Rs Self, mod_id: str $Ri -> opt USize
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 i = local USize 0
                 while i < self.entries.len ().
@@ -387,9 +387,9 @@ public GuestReloader = fun RM: Region -> Type.
         ;;; Register a source file (and optional dependency paths) for live hot reload of `mod_id`.
         watchMod = fun
             self: ptr $Rs Self
-            mod_id: ptr $Rm slice U8
-            source_path: ptr $Rp slice U8
-            dep_paths: ptr $Rd slice (ptr $Rd2 slice U8)
+            mod_id: str $Rm
+            source_path: str $Rp
+            dep_paths: ptr $Rd slice str $Rd2
         -> () with [
             /mem/Read Rm
             /mem/Read Rp
@@ -448,8 +448,8 @@ public GuestReloader = fun RM: Region -> Type.
         ;;; Seed initial inline shader hashes from a mod's initial `.wasm` binary so unchanged shaders skip swaps on first reload.
         seedShadersFromWasm = fun
             self: ptr $Rs Self
-            mod_id: ptr $Rm slice U8
-            wasm_bytes: ptr $Rw slice U8
+            mod_id: str $Rm
+            wasm_bytes: str $Rw
         -> U32 with [
             /mem/Read Rm
             /mem/Read Rw
@@ -475,7 +475,7 @@ public GuestReloader = fun RM: Region -> Type.
             /instr/castWrap U32 (shaders.len ())
 
         ;;; Stop watching `mod_id`, returning `true` if it was actively watched.
-        unwatchMod = fun self: ptr $Rs Self, mod_id: ptr $Rm slice U8 -> Bool
+        unwatchMod = fun self: ptr $Rs Self, mod_id: str $Rm -> Bool
             with [/mem/Read Rm, /mem/ReadWrite Rs, /mem/ReadWrite RM].
                 idx = self.findWatchSlot mod_id orelse return false
                 ep = self.entries.getPtr idx catch unreachable
@@ -483,7 +483,7 @@ public GuestReloader = fun RM: Region -> Type.
                 true
 
         ;;; Return reload statistics for watched mod `mod_id`, or `null` if not watched.
-        watchStats = fun self: ptr $Rs Self, mod_id: ptr $Rm slice U8 -> opt GuestWatchStats
+        watchStats = fun self: ptr $Rs Self, mod_id: str $Rm -> opt GuestWatchStats
             with [/mem/Read Rm, /mem/Read Rs, /mem/Read RM].
                 idx = self.findWatchSlot mod_id orelse return null
                 ep = self.entries.getPtr idx catch unreachable
@@ -495,7 +495,7 @@ public GuestReloader = fun RM: Region -> Type.
                 }
 
         ;;; Return the most recent error message recorded for watched mod `mod_id`.
-        lastError = fun self: ptr $Rs Self, mod_id: ptr $Rm slice U8 -> ptr RM slice U8
+        lastError = fun self: ptr $Rs Self, mod_id: str $Rm -> str RM
             with [/mem/Read Rm, /mem/Read Rs, /mem/Read RM].
                 idx = self.findWatchSlot mod_id orelse return /mem/emptySlice RM U8
                 (self.entries.getPtr idx catch unreachable).last_error.slice ()
@@ -546,7 +546,7 @@ public GuestReloader = fun RM: Region -> Type.
             compiled.deinit ()
 
             ;; Register watch entry and seed initial shader hashes.
-            dep_slices = local (/mem/ArrayList RM (ptr RM slice U8)).empty
+            dep_slices = local (/mem/ArrayList RM str RM).empty
             defer dep_slices.deinit ()
             di = local USize 0
             while di < desc.dep_paths.len ().
@@ -619,7 +619,7 @@ public GuestReloader = fun RM: Region -> Type.
                 return ev
 
             ;; Parse candidate Schema v2 `AbiManifest` and validate against policy & reload compatibility.
-            sidecar_opt : opt ptr RM slice U8 = if compiled.abi_json.len () > 0.
+            sidecar_opt : opt str RM = if compiled.abi_json.len () > 0.
                 compiled.abi_json.slice ()
             else
                 null
@@ -762,19 +762,19 @@ public GuestReloader = fun RM: Region -> Type.
 
             has_import_state = new_abi_box.lifecycle.import_state
             reload_hook_opt = new_abi_box.reloadHookName ()
-            declare_exp_opt : opt ptr 'Constant slice U8 = if new_abi_box.hasExport "mod_declare".
+            declare_exp_opt : opt str 'Constant = if new_abi_box.hasExport "mod_declare".
                 "mod_declare"
             else if new_abi_box.hasExport "declare".
                 "declare"
             else
                 null
-            wire_exp_opt : opt ptr 'Constant slice U8 = if new_abi_box.hasExport "mod_wire".
+            wire_exp_opt : opt str 'Constant = if new_abi_box.hasExport "mod_wire".
                 "mod_wire"
             else if new_abi_box.hasExport "wire".
                 "wire"
             else
                 null
-            ready_exp_opt : opt ptr 'Constant slice U8 = if new_abi_box.hasExport "mod_ready".
+            ready_exp_opt : opt str 'Constant = if new_abi_box.hasExport "mod_ready".
                 "mod_ready"
             else if new_abi_box.hasExport "ready".
                 "ready"
@@ -861,7 +861,7 @@ public GuestReloader = fun RM: Region -> Type.
             self: ptr $Rs Self
             host: mod/HostRefs RM
             orch: ptr $Ro (mod/ModOrchestrator RM)
-            mod_id: ptr $Rm slice U8
+            mod_id: str $Rm
         -> GuestReloadEvent RM with [
             /mem/Read Rm
             /mem/ReadWrite Rs
@@ -1040,8 +1040,8 @@ public LibTessCCompiler = newtype struct {
 } with
     ;;; Create a new in-process `libtess` compiler configured with `stdlib_root` and optional `manifest_path`.
     init = fun
-        stdlib_root: ptr 'C slice U8
-        manifest_path: ptr 'C slice U8
+        stdlib_root: str 'C
+        manifest_path: str 'C
         release_safe: Bool
     -> Self with [/mem/Read 'C, /host/Interop, /ctrl/Err].
         h = c_tess_compiler_new () orelse /ctrl/fail 'LibTessInitFailed "tess_compiler_new returned null"
@@ -1061,8 +1061,8 @@ public LibTessCCompiler = newtype struct {
     ;;; Compile in-memory Tess `source_bytes` to `.wasm` + `.tess-abi.json` in process.
     compileSource = fun
         self: ptr $Rs Self
-        source_path: ptr 'C slice U8
-        source_bytes: ptr 'C slice U8
+        source_path: str 'C
+        source_bytes: str 'C
     -> CompiledWasm 'C with [
         /mem/Read Rs
         /mem/ReadWrite 'C
@@ -1087,17 +1087,17 @@ public LibTessCCompiler = newtype struct {
 
         blen = c_tess_result_binary_len res
         when blen > 0, c_tess_result_binary_ptr res is val bp.
-            sl : ptr 'C slice U8 = /unsafe/eraseAction bp[0 ..< blen]
+            sl : str 'C = /unsafe/eraseAction bp[0 ..< blen]
             out.wasm_bytes.appendSlice sl
 
         mlen = c_tess_result_manifest_len res
         when mlen > 0, c_tess_result_manifest_ptr res is val mp.
-            sl : ptr 'C slice U8 = /unsafe/eraseAction mp[0 ..< mlen]
+            sl : str 'C = /unsafe/eraseAction mp[0 ..< mlen]
             out.abi_json.appendSlice sl
 
         dlen = c_tess_result_diag_len res
         when dlen > 0, c_tess_result_diag_ptr res is val dp.
-            sl : ptr 'C slice U8 = /unsafe/eraseAction dp[0 ..< dlen]
+            sl : str 'C = /unsafe/eraseAction dp[0 ..< dlen]
             out.diagnostics.appendSlice sl
 
         out
@@ -1127,10 +1127,10 @@ public CliGuestCompiler = fun RM: Region -> Type.
     } with
         ;;; Initialize a `CliGuestCompiler` targeting `tess_bin` and `scratch_dir`.
         init = fun
-            tess_bin: ptr $R1 slice U8
-            stdlib_root: ptr $R2 slice U8
-            manifest_path: ptr $R3 slice U8
-            scratch_dir: ptr $R4 slice U8
+            tess_bin: str $R1
+            stdlib_root: str $R2
+            manifest_path: str $R3
+            scratch_dir: str $R4
         -> Self with [
             /mem/Read R1
             /mem/Read R2

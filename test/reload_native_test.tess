@@ -21,14 +21,14 @@ private withHeap = fun
     /testing/expect. fl.initSlice test_heap[0 ..< 262144]
     fl.run body
 
-private dupStr = fun s: ptr $Rs slice U8 -> /mem/ArrayList 'Shared U8
+private dupStr = fun s: str $Rs -> /mem/ArrayList 'Shared U8
     with [/mem/Read Rs, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
         out = local (/mem/ArrayList 'Shared U8).empty
         unwind defer out.deinit ()
         out.appendSlice s
         out
 
-private appendTrace = fun buf: ptr $Rb (/mem/ArrayList 'Shared U8), tag: ptr 'Constant slice U8 -> ()
+private appendTrace = fun buf: ptr $Rb (/mem/ArrayList 'Shared U8), tag: str 'Constant -> ()
     with [/mem/ReadWrite Rb, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
         when buf.len () > 0. buf.append (U8 '>')
         buf.appendSlice tag

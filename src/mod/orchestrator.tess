@@ -12,7 +12,7 @@ man = ~/mod/manifest
 
 private dupBytes = fun
     R: Region
-    src: ptr $Rs slice U8
+    src: str $Rs
 -> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     (/mem/ArrayList R U8).fromSlice src
 
@@ -27,8 +27,8 @@ private valTypeSlicesMatch = fun a: ptr $Ra slice /ext/ValType, b: ptr $Rb slice
 
 private buildPrefixedExportName = fun
     R: Region
-    abi_name: ptr $Ra slice U8
-    op_name: ptr $Ro slice U8
+    abi_name: str $Ra
+    op_name: str $Ro
 -> /mem/ArrayList R U8 with [/mem/Read Ra, /mem/Read Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R U8).empty
     unwind defer out.deinit ()
@@ -109,7 +109,7 @@ public ModDiagKind = enum [/attr/backing U8] {
 }
 
 ;;; Return a canonical short identifier string for a `ModDiagKind`.
-public modDiagKindName = fun k: ModDiagKind -> ptr 'Constant slice U8.
+public modDiagKindName = fun k: ModDiagKind -> str 'Constant.
     match k.
         .duplicate_mod_id => "duplicate_mod_id"
         .missing_dependency => "missing_dependency"
@@ -187,8 +187,8 @@ public OrchestratorReport = fun R: Region -> Type.
         addDiag = fun
             self: ptr $Rs Self
             kind: ModDiagKind
-            mod_id: ptr $Rm slice U8
-            detail: ptr $Rd slice U8
+            mod_id: str $Rm
+            detail: str $Rd
         -> () with [
             /mem/Read Rm
             /mem/Read Rd
@@ -307,8 +307,8 @@ public AbiWirePlan = fun R: Region -> Type.
         ;;; Look up a resolved route by `(abi_name, op_name)`, or `null`.
         findRoute = fun
             self: ptr $Rs Self
-            abi_name: ptr $Ra slice U8
-            op_name: ptr $Ro slice U8
+            abi_name: str $Ra
+            op_name: str $Ro
         -> opt ptr R (CrossGuestRoute R) with [
             /mem/Read Rs
             /mem/Read Ra
@@ -332,8 +332,8 @@ public ModWasmBackend = effect RM: Region.
     ;;; Validate and instantiate a Wasm mod using its binary, parsed `AbiManifest`, resolved Tier-1
     ;;; `AbiWirePlan`, `PermissionPolicy`, `owner_id`, and `dep_rank`, returning a non-zero `guest_id`.
     instantiateMod : fun
-        mod_id: ptr RM slice U8
-        wasm_bytes: ptr RM slice U8
+        mod_id: str RM
+        wasm_bytes: str RM
         abi_manifest: ptr RM (/ext/AbiManifest RM)
         wire_plan: ptr RM (AbiWirePlan RM)
         policy: ecs/PermissionPolicy
@@ -341,10 +341,10 @@ public ModWasmBackend = effect RM: Region.
         dep_rank: I32
     -> U32 with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
     ;;; Invoke a zero-argument lifecycle or phase export on `guest_id` (such as `"mod_declare"`).
-    callModPhase : fun guest_id: U32, export_name: ptr 'Constant slice U8 -> ()
+    callModPhase : fun guest_id: U32, export_name: str 'Constant -> ()
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
     ;;; Invoke a Tier-2 late-bound guest service export `(I32, I32) -> I32` on `guest_id`.
-    callModServiceI32 : fun guest_id: U32, export_name: ptr RM slice U8, arg0: I32, arg1: I32 -> I32
+    callModServiceI32 : fun guest_id: U32, export_name: str RM, arg0: I32, arg1: I32 -> I32
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
     ;;; Drop the live Wasm instance and detach bridge state for `guest_id`.
     dropMod : fun guest_id: U32 -> () with [/mem/ReadWrite RM, /mem/Alloc RM]
@@ -371,19 +371,19 @@ public GroutMod = effect [/attr/abi "grout.mod"].
     ;;; Return the current `ModPhase` discriminant (`0=declare`, `1=wire`, `2=ready`, `3=running`).
     currentPhase : fun -> U32
     ;;; Return `true` when mod `id` is currently loaded and active.
-    isModLoaded : fun id: ptr $R slice U8 -> Bool with [/mem/Read R]
+    isModLoaded : fun id: str $R -> Bool with [/mem/Read R]
     ;;; Define (or look up) a named Hook Chain point during `.declare`, returning its `HookPointId` raw value.
-    defineHookPoint : fun name: ptr $R slice U8, in_size: U32, out_size: U32 -> U32 with [/mem/Read R]
+    defineHookPoint : fun name: str $R, in_size: U32, out_size: U32 -> U32 with [/mem/Read R]
     ;;; Attach a guest hook export (`phase`: `0=before`, `1=around`, `2=after`) onto `point_name`.
-    attachHook : fun point_name: ptr $Rp slice U8, phase: U8, priority: I32, export_name: ptr $Re slice U8 -> U64
+    attachHook : fun point_name: str $Rp, phase: U8, priority: I32, export_name: str $Re -> U64
         with [/mem/Read Rp, /mem/Read Re]
     ;;; Publish a Tier-2 late-bound guest service endpoint during `.declare`, returning `true` on success.
-    publishService : fun service_name: ptr $Rn slice U8, export_name: ptr $Re slice U8 -> Bool
+    publishService : fun service_name: str $Rn, export_name: str $Re -> Bool
         with [/mem/Read Rn, /mem/Read Re]
     ;;; Return `true` when Tier-2 service `service_name` has been published by any active mod.
-    hasService : fun service_name: ptr $Rn slice U8 -> Bool with [/mem/Read Rn]
+    hasService : fun service_name: str $Rn -> Bool with [/mem/Read Rn]
     ;;; Invoke a Tier-2 late-bound service `(arg0, arg1) -> I32` published by a native or Wasm peer.
-    callServiceI32 : fun service_name: ptr $Rn slice U8, arg0: I32, arg1: I32 -> I32 with [/mem/Read Rn]
+    callServiceI32 : fun service_name: str $Rn, arg0: I32, arg1: I32 -> I32 with [/mem/Read Rn]
 
 ;;; References to the host Meta-World, HookRegistry, and AssetServer operated on by `ModOrchestrator`.
 public HostRefs = fun RM: Region -> Type.
@@ -494,7 +494,7 @@ public ModSummary = fun RM: Region -> Type.
 public syncAssetRegistry = fun
     meta: ptr $Rm (ecs/MetaWorld $RM)
     assets: ptr $Ra (asset/AssetServer RM)
-    reg_entity: ptr $Re (opt ecs/EntityId)
+    reg_entity: ptr $Re opt ecs/EntityId
 -> () with [
     /mem/Read Rm
     /mem/Read Ra
@@ -538,7 +538,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
         ;;; Pointer to orchestrator registry-sealed flag.
         .sealed: ptr RM Bool
         ;;; Pointer to optional Meta-World `AssetRegistry` summary entity.
-        .asset_reg_entity: ptr RM (opt ecs/EntityId)
+        .asset_reg_entity: ptr RM opt ecs/EntityId
         ;;; Currently executing startup phase.
         .phase: ModPhase = .declare
         ;;; Owner ID of the mod currently executing.
@@ -579,7 +579,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
             self.host.assets
 
         ;;; Return `true` when mod `id` is currently loaded and active.
-        isModLoaded = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> Bool
+        isModLoaded = fun self: ptr $Rs Self, id: str $Ri -> Bool
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 i = local USize 0
                 while i < self.summaries.len ().
@@ -589,7 +589,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
                 false
 
         ;;; Return the SemVer of active mod `id`, or `null` if not loaded.
-        modVersion = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt man/SemVer
+        modVersion = fun self: ptr $Rs Self, id: str $Ri -> opt man/SemVer
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 i = local USize 0
                 while i < self.summaries.len ().
@@ -599,7 +599,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
                 null
 
         ;;; Return the topological `dep_rank` of active mod `id`, or `null` if not loaded.
-        modDepRank = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt I32
+        modDepRank = fun self: ptr $Rs Self, id: str $Ri -> opt I32
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 i = local USize 0
                 while i < self.summaries.len ().
@@ -608,7 +608,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
                     i <- i + 1
                 null
 
-        private findAnchorPtr = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt ptr RM (HookPointAnchor RM)
+        private findAnchorPtr = fun self: ptr $Rs Self, name: str $Rn -> opt ptr RM (HookPointAnchor RM)
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 i = local USize 0
                 while i < self.hook_anchors.len ().
@@ -620,7 +620,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
         ;;; Define (or look up) a raw named Hook Chain point during `.declare` (fails if registries are sealed).
         defineHookPoint = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             in_size: U32
             out_size: U32
         -> /ext/HookPointId with [
@@ -648,7 +648,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
             self: ptr $Rs Self
             In: Type
             Out: Type
-            name: ptr $Rn slice U8
+            name: str $Rn
         -> /ext/HookPoint In Out with [
             /mem/Read Rs
             /mem/Read Rn
@@ -661,7 +661,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
 
         private recordHookInMeta = fun
             self: ptr $Rs Self
-            point_name: ptr $Rn slice U8
+            point_name: str $Rn
             point_id: /ext/HookPointId
             phase: /ext/HookPhase
             priority: I32
@@ -703,7 +703,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
             self: ptr $Rs Self
             In: Type
             Out: Type
-            point_name: ptr $Rn slice U8
+            point_name: str $Rn
             priority: I32
             f: ptr 'Constant (fun In -> In with [/ctrl/Err])
         -> /ext/HookHandle with [
@@ -727,7 +727,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
             self: ptr $Rs Self
             In: Type
             Out: Type
-            point_name: ptr $Rn slice U8
+            point_name: str $Rn
             priority: I32
             ctx: ptr RM $Ctx
             f: ptr 'Constant (fun ptr RM Ctx, In -> In with [
@@ -756,7 +756,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
             self: ptr $Rs Self
             In: Type
             Out: Type
-            point_name: ptr $Rn slice U8
+            point_name: str $Rn
             priority: I32
             f: ptr 'Constant (fun U32, In -> Out with [/ext/HookNext, /ctrl/Err])
         -> /ext/HookHandle with [
@@ -780,7 +780,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
             self: ptr $Rs Self
             In: Type
             Out: Type
-            point_name: ptr $Rn slice U8
+            point_name: str $Rn
             priority: I32
             ctx: ptr RM $Ctx
             f: ptr 'Constant (fun ptr RM Ctx, U32, In -> Out with [
@@ -810,7 +810,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
             self: ptr $Rs Self
             In: Type
             Out: Type
-            point_name: ptr $Rn slice U8
+            point_name: str $Rn
             priority: I32
             f: ptr 'Constant (fun In, Out -> Out with [/ctrl/Err])
         -> /ext/HookHandle with [
@@ -834,7 +834,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
             self: ptr $Rs Self
             In: Type
             Out: Type
-            point_name: ptr $Rn slice U8
+            point_name: str $Rn
             priority: I32
             ctx: ptr RM $Ctx
             f: ptr 'Constant (fun ptr RM Ctx, In, Out -> Out with [
@@ -861,11 +861,11 @@ public ModPhaseCtx = fun RM: Region -> Type.
         ;;; Attach a guest-implemented hook export onto `point_name`, recording `RegisteredHook`, `OwnedBy`, and `OverridesHook`.
         attachGuestHook = fun
             self: ptr $Rs Self
-            point_name: ptr $Rn slice U8
+            point_name: str $Rn
             phase: /ext/HookPhase
             priority: I32
             guest_id: U32
-            export_name: ptr $Re slice U8
+            export_name: str $Re
         -> /ext/HookHandle with [
             /mem/Read Rs
             /mem/Read Rn
@@ -885,7 +885,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
         ;;; Publish a native Tier-2 late-bound service during `.declare` (returns `false` if already published).
         publishNativeService = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             native_ptr: opt ptr RM Opaque
             i32_fn: opt NativeServiceI32Fn RM
         -> Bool with [/mem/Read Rs, /mem/Read Rn, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
@@ -906,9 +906,9 @@ public ModPhaseCtx = fun RM: Region -> Type.
         ;;; Publish a Wasm guest Tier-2 late-bound service endpoint during `.declare`.
         publishGuestService = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             guest_id: U32
-            export_name: ptr $Re slice U8
+            export_name: str $Re
         -> Bool with [
             /mem/Read Rs
             /mem/Read Rn
@@ -934,7 +934,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
             true
 
         ;;; Return `true` when Tier-2 service `name` is published.
-        hasService = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> Bool
+        hasService = fun self: ptr $Rs Self, name: str $Rn -> Bool
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 i = local USize 0
                 while i < self.services.len ().
@@ -944,7 +944,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
                 false
 
         ;;; Look up the opaque native context pointer for a `.native` Tier-2 service, or `null`.
-        findNativeServicePtr = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt ptr RM Opaque
+        findNativeServicePtr = fun self: ptr $Rs Self, name: str $Rn -> opt ptr RM Opaque
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 i = local USize 0
                 while i < self.services.len ().
@@ -957,7 +957,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
         ;;; Invoke a Tier-2 late-bound `(I32, I32) -> I32` service transparently across native and Wasm providers.
         callServiceI32 = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             arg0: I32
             arg1: I32
         -> I32 with [
@@ -983,8 +983,8 @@ public ModPhaseCtx = fun RM: Region -> Type.
         ;;; Mount heap-owned `.tesspack` bytes on `AssetServer` under this mod's ownership (`LoadedPack` + `OwnedBy`).
         mountPackBytes = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
-            bytes: ptr $Rb slice U8
+            name: str $Rn
+            bytes: str $Rb
             priority: I32
         -> asset/MountId with [
             /mem/Read Rs
@@ -1014,7 +1014,7 @@ public ModPhaseCtx = fun RM: Region -> Type.
         ;;; Mount a compile-time embedded `'Constant` `.tesspack` view under this mod's ownership.
         mountEmbeddedPack = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             pv: /asset/PackView 'Constant
             priority: I32
         -> asset/MountId with [
@@ -1177,9 +1177,9 @@ private CapProviderEntry = fun RM: Region -> Type.
 
 private findPhaseExport = fun
     abi: ptr $Ra (/ext/AbiManifest $RM)
-    primary: ptr 'Constant slice U8
-    fallback: ptr 'Constant slice U8
--> opt ptr 'Constant slice U8 with [/mem/Read Ra, /mem/Read RM].
+    primary: str 'Constant
+    fallback: str 'Constant
+-> opt str 'Constant with [/mem/Read Ra, /mem/Read RM].
     if abi.hasExport primary. primary
     else if abi.hasExport fallback. fallback
     else null
@@ -1347,7 +1347,7 @@ public ModOrchestrator = fun RM: Region -> Type.
                     /ctrl/fail 'ModManifestMissing "Wasm mod has no embedded 'tess.mod' section and no explicit manifest was provided")
             unwind defer manifest.deinit ()
 
-            sidecar_opt : opt ptr RM slice U8 = if d.sidecar_abi_json.len () > 0.
+            sidecar_opt : opt str RM = if d.sidecar_abi_json.len () > 0.
                 d.sidecar_abi_json.slice ()
             else
                 null
@@ -1380,7 +1380,7 @@ public ModOrchestrator = fun RM: Region -> Type.
             h
 
         ;;; Look up the slot index of an active mod by string `id`, or `null`.
-        findModSlot = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt USize
+        findModSlot = fun self: ptr $Rs Self, id: str $Ri -> opt USize
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 i = local USize 0
                 while i < self.mods.len ().
@@ -1390,7 +1390,7 @@ public ModOrchestrator = fun RM: Region -> Type.
                 null
 
         ;;; Return `true` when mod `id` is currently active.
-        isModActive = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> Bool
+        isModActive = fun self: ptr $Rs Self, id: str $Ri -> Bool
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 self.findModSlot id != null
 
@@ -1405,45 +1405,45 @@ public ModOrchestrator = fun RM: Region -> Type.
             cnt
 
         ;;; Return the Meta-World `EntityId` for active mod `id`, or `null`.
-        modEntity = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt ecs/EntityId
+        modEntity = fun self: ptr $Rs Self, id: str $Ri -> opt ecs/EntityId
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 idx = self.findModSlot id orelse return null
                 (self.mods.getPtr idx catch unreachable).entity
 
         ;;; Return the assigned `owner_id` for active mod `id`, or `null`.
-        modOwnerId = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt U32
+        modOwnerId = fun self: ptr $Rs Self, id: str $Ri -> opt U32
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 idx = self.findModSlot id orelse return null
                 (self.mods.getPtr idx catch unreachable).owner_id
 
         ;;; Return the computed topological `dep_rank` for active mod `id`, or `null`.
-        modDepRank = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt I32
+        modDepRank = fun self: ptr $Rs Self, id: str $Ri -> opt I32
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 idx = self.findModSlot id orelse return null
                 (self.mods.getPtr idx catch unreachable).dep_rank
 
         ;;; Return the assigned Wasm `guest_id` for active mod `id`, or `null`.
-        modGuestId = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt U32
+        modGuestId = fun self: ptr $Rs Self, id: str $Ri -> opt U32
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 idx = self.findModSlot id orelse return null
                 mp = self.mods.getPtr idx catch unreachable
                 if mp.kind == .wasm. mp.guest_id else null
 
         ;;; Borrow the resolved Tier-1 `AbiWirePlan` for active Wasm mod `id`, or `null`.
-        modWirePlan = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt ptr RM (AbiWirePlan RM)
+        modWirePlan = fun self: ptr $Rs Self, id: str $Ri -> opt ptr RM (AbiWirePlan RM)
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 idx = self.findModSlot id orelse return null
                 mp = self.mods.getPtr idx catch unreachable
                 if mp.has_wire_plan. @mp.wire_plan else null
 
         ;;; Return the `PermissionPolicy` attached to active mod `id`, or `null`.
-        modPolicy = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt ecs/PermissionPolicy
+        modPolicy = fun self: ptr $Rs Self, id: str $Ri -> opt ecs/PermissionPolicy
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 idx = self.findModSlot id orelse return null
                 (self.mods.getPtr idx catch unreachable).policy
 
         ;;; Borrow the parsed Schema v2 `AbiManifest` for active Wasm mod `id`, or `null`.
-        modAbiManifest = fun self: ptr $Rs Self, id: ptr $Ri slice U8 -> opt ptr RM (/ext/AbiManifest RM)
+        modAbiManifest = fun self: ptr $Rs Self, id: str $Ri -> opt ptr RM (/ext/AbiManifest RM)
             with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
                 idx = self.findModSlot id orelse return null
                 mp = self.mods.getPtr idx catch unreachable
@@ -1461,7 +1461,7 @@ public ModOrchestrator = fun RM: Region -> Type.
         detachOwnerForReload = fun
             self: ptr $Rs Self
             host: HostRefs RM
-            mod_id: ptr $Ri slice U8
+            mod_id: str $Ri
         -> () with [
             /mem/Read Ri
             /mem/ReadWrite Rs
@@ -1500,9 +1500,9 @@ public ModOrchestrator = fun RM: Region -> Type.
         commitWasmReload = fun
             self: ptr $Rs Self
             host: HostRefs RM
-            mod_id: ptr $Ri slice U8
+            mod_id: str $Ri
             new_guest_id: U32
-            new_wasm_bytes: ptr $Rw slice U8
+            new_wasm_bytes: str $Rw
             new_abi_in: /ext/AbiManifest RM
         -> () with [
             /mem/Read Ri
@@ -1534,10 +1534,10 @@ public ModOrchestrator = fun RM: Region -> Type.
         ;;; Find a phase export name (`primary` or `fallback`) on an active Wasm mod's `AbiManifest`.
         findModPhaseExport = fun
             self: ptr $Rs Self
-            mod_id: ptr $Ri slice U8
-            primary: ptr 'Constant slice U8
-            fallback: ptr 'Constant slice U8
-        -> opt ptr 'Constant slice U8 with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
+            mod_id: str $Ri
+            primary: str 'Constant
+            fallback: str 'Constant
+        -> opt str 'Constant with [/mem/Read Rs, /mem/Read Ri, /mem/Read RM].
             idx = self.findModSlot mod_id orelse return null
             mp = self.mods.getPtr idx catch unreachable
             unless mp.has_abi_manifest. return null
@@ -1554,7 +1554,7 @@ public ModOrchestrator = fun RM: Region -> Type.
                 null => false
 
         ;;; Return `true` when Tier-2 service `name` is currently published.
-        hasService = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> Bool
+        hasService = fun self: ptr $Rs Self, name: str $Rn -> Bool
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 sh = self.shared orelse return false
                 i = local USize 0
@@ -1569,7 +1569,7 @@ public ModOrchestrator = fun RM: Region -> Type.
             self.topo_order.slice ()
 
         ;;; Borrow the mod identifier at slot index `slot`.
-        modIdAt = fun self: ptr $Rs Self, slot: USize -> ptr RM slice U8
+        modIdAt = fun self: ptr $Rs Self, slot: USize -> str RM
             with [/mem/Read Rs, /mem/Read RM].
                 (self.mods.getPtr slot catch unreachable).manifest.idSlice ()
 
@@ -1815,7 +1815,7 @@ public ModOrchestrator = fun RM: Region -> Type.
 
                 rep
 
-        private findCapProviderSlot = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> opt USize
+        private findCapProviderSlot = fun self: ptr $Rs Self, abi_name: str $Ra -> opt USize
             with [/mem/Read Rs, /mem/Read Ra, /mem/Read RM].
                 i = local USize 0
                 while i < self.cap_providers.len ().
@@ -2270,7 +2270,7 @@ public ModOrchestrator = fun RM: Region -> Type.
         unloadMod = fun
             self: ptr $Rs Self
             host: HostRefs RM
-            mod_id: ptr $Ri slice U8
+            mod_id: str $Ri
             cascade: Bool
         -> USize with [
             /mem/Read Ri

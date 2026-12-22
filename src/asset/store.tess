@@ -87,9 +87,9 @@ public MountInfo = struct {
 public AssetBytes = fun RM: Region -> Type.
     newtype union [/attr/tagged] {
         ;;; Immutable compile-time embedded bytes in `'Constant`.
-        .embedded: ptr 'Constant slice U8
+        .embedded: str 'Constant
         ;;; Heap-owned reloadable bytes in `RM`.
-        .owned: ptr RM slice U8
+        .owned: str RM
     } with
         ;;; Return the byte length of this view.
         len = fun self: Self -> USize.
@@ -102,13 +102,13 @@ public AssetBytes = fun RM: Region -> Type.
             self.len () == 0
 
         ;;; Return `true` when the bytes equal `other`.
-        eql = fun self: Self, other: ptr $Ro slice U8 -> Bool with [/mem/Read RM, /mem/Read Ro].
+        eql = fun self: Self, other: str $Ro -> Bool with [/mem/Read RM, /mem/Read Ro].
             match self.
                 .embedded s => /mem/eql s other
                 .owned s => /mem/eql s other
 
         ;;; Return `true` when the bytes contain substring `needle`.
-        contains = fun self: Self, needle: ptr $Rn slice U8 -> Bool with [
+        contains = fun self: Self, needle: str $Rn -> Bool with [
             /mem/Read RM
             /mem/Read Rn
         ].
@@ -117,7 +117,7 @@ public AssetBytes = fun RM: Region -> Type.
                 .owned s => /str/contains s needle
 
         ;;; Copy the asset bytes into `dst`, returning the number of bytes copied.
-        copyTo = fun self: Self, dst: ptr $Rd slice U8 -> USize with [
+        copyTo = fun self: Self, dst: str $Rd -> USize with [
             /mem/Read RM
             /mem/Write Rd
             /ctrl/Err
@@ -168,7 +168,7 @@ private AlignedBlock16 = struct [/attr/align 16] {
 
 private allocAlignedCopy = fun
     RM: Region
-    src: ptr $Rs slice U8
+    src: str $Rs
 -> ptr RM slice AlignedBlock16 with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
     n_blocks : USize = if src.len == 0. 1 else (src.len + 15) / 16
     blocks = /mem/alloc RM AlignedBlock16 n_blocks
@@ -182,7 +182,7 @@ private allocAlignedCopy = fun
 private blocksAsByteSlice = fun
     blocks: ptr $RM slice AlignedBlock16
     byte_len: USize
--> ptr RM slice U8.
+-> str RM.
     when byte_len == 0. return /mem/emptySlice RM U8
     /unsafe/eraseAction do
         b : ptr RM buffer U8 = /refl/bitCast blocks.ptr
@@ -202,9 +202,9 @@ private MountSlot = fun RM: Region -> Type.
         .byte_len: USize = 0
         .embedded_pack: opt (/asset/PackView 'Constant) = null
         .owned_pack: opt (/asset/PackView RM) = null
-        .embedded_blob: ptr 'Constant slice U8 = /mem/emptySlice 'Constant U8
+        .embedded_blob: str 'Constant = /mem/emptySlice 'Constant U8
         .embedded_typed_ptr: opt ptr 'Constant Opaque = null
-        .owned_blob: ptr RM slice U8 = /mem/emptySlice RM U8
+        .owned_blob: str RM = /mem/emptySlice RM U8
         .blob_path: OwnedStr = OwnedStr.empty
         .blob_id: /asset/AssetId = /asset/AssetId.invalid
         .blob_is_typed: Bool = false
@@ -307,7 +307,7 @@ public AssetServer = fun RM: Region -> Type.
         ;;; Mount a pre-opened `'Constant` `/asset/PackView` (e.g., from `/comptime/embedAsset`).
         mountEmbeddedPack = fun
             self: ptr $R Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             pv: /asset/PackView 'Constant
             priority: I32
         -> MountId with [
@@ -342,8 +342,8 @@ public AssetServer = fun RM: Region -> Type.
         ;;; Validate and mount raw `'Constant` `.tesspack` bytes with zero copies.
         mountEmbeddedPackBytes = fun
             self: ptr $R Self
-            name: ptr $Rn slice U8
-            bytes: ptr 'Constant slice U8
+            name: str $Rn
+            bytes: str 'Constant
             priority: I32
         -> MountId with [
             /mem/ReadWrite R
@@ -358,8 +358,8 @@ public AssetServer = fun RM: Region -> Type.
         ;;; Copy `.tesspack` bytes into a 16-byte-aligned `RM` buffer, validate, and mount.
         mountPackBytes = fun
             self: ptr $R Self
-            name: ptr $Rn slice U8
-            bytes: ptr $Rb slice U8
+            name: str $Rn
+            bytes: str $Rb
             priority: I32
         -> MountId with [
             /mem/ReadWrite R
@@ -400,7 +400,7 @@ public AssetServer = fun RM: Region -> Type.
         mountEmbeddedTyped = fun
             self: ptr $R Self
             erase T: Type
-            path: ptr $Rp slice U8
+            path: str $Rp
             asset_ptr: ptr 'Constant T
             priority: I32
         -> MountId with [
@@ -421,7 +421,7 @@ public AssetServer = fun RM: Region -> Type.
             unwind defer bp.deinit ()
             bp.appendSlice norm
             sz = /refl/sizeOf T
-            raw_bytes : ptr 'Constant slice U8 = if sz == 0.
+            raw_bytes : str 'Constant = if sz == 0.
                 /mem/emptySlice 'Constant U8
             else
                 /unsafe/eraseAction do
@@ -455,8 +455,8 @@ public AssetServer = fun RM: Region -> Type.
         ;;; Mount raw `'Constant` bytes under a virtual `res://` path with zero copies.
         mountEmbeddedRaw = fun
             self: ptr $R Self
-            path: ptr $Rp slice U8
-            bytes: ptr 'Constant slice U8
+            path: str $Rp
+            bytes: str 'Constant
             priority: I32
         -> MountId with [
             /mem/ReadWrite R
@@ -499,8 +499,8 @@ public AssetServer = fun RM: Region -> Type.
         ;;; Copy raw bytes into an `RM`-owned buffer and mount under a virtual `res://` path.
         mountOwnedRaw = fun
             self: ptr $R Self
-            path: ptr $Rp slice U8
-            bytes: ptr $Rb slice U8
+            path: str $Rp
+            bytes: str $Rb
             priority: I32
         -> MountId with [
             /mem/ReadWrite R
@@ -578,7 +578,7 @@ public AssetServer = fun RM: Region -> Type.
         reloadPackBytes = fun
             self: ptr $R Self
             mount_id: MountId
-            new_bytes: ptr $Rb slice U8
+            new_bytes: str $Rb
         -> U32 with [
             /mem/ReadWrite R
             /mem/Read Rb
@@ -617,7 +617,7 @@ public AssetServer = fun RM: Region -> Type.
         reloadOwnedRaw = fun
             self: ptr $R Self
             mount_id: MountId
-            new_bytes: ptr $Rb slice U8
+            new_bytes: str $Rb
         -> U32 with [
             /mem/ReadWrite R
             /mem/Read Rb
@@ -655,7 +655,7 @@ public AssetServer = fun RM: Region -> Type.
                 gen
 
         ;;; Explicitly invalidate an asset by virtual path (with or without `"res://"` prefix).
-        invalidatePath = fun self: ptr $R Self, path: ptr $Rp slice U8 -> U32
+        invalidatePath = fun self: ptr $R Self, path: str $Rp -> U32
             with [/mem/ReadWrite R, /mem/Read Rp, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 self.invalidateId (/asset/AssetId.fromPath path)
 
@@ -685,7 +685,7 @@ public AssetServer = fun RM: Region -> Type.
             self.asset_gens.get id orelse U32 0
 
         ;;; Return the current generation counter for virtual `path`.
-        pathGeneration = fun self: ptr $R Self, path: ptr $Rp slice U8 -> U32
+        pathGeneration = fun self: ptr $R Self, path: str $Rp -> U32
             with [/mem/Read R, /mem/Read Rp, /mem/Read RM].
                 self.assetGeneration (/asset/AssetId.fromPath path)
 
@@ -752,7 +752,7 @@ public AssetServer = fun RM: Region -> Type.
             if cand.priority != best.priority. cand.priority > best.priority
             else cand.order > best.order
 
-        private findBestSlotByPath = fun self: ptr $R Self, path: ptr $Rp slice U8 -> opt USize
+        private findBestSlotByPath = fun self: ptr $R Self, path: str $Rp -> opt USize
             with [/mem/Read R, /mem/Read Rp, /mem/Read RM].
                 target_id = /asset/AssetId.fromPath path
                 best = local (opt USize) null
@@ -797,7 +797,7 @@ public AssetServer = fun RM: Region -> Type.
                 best
 
         ;;; Return `true` when any active mount provides `path`.
-        contains = fun self: ptr $R Self, path: ptr $Rp slice U8 -> Bool
+        contains = fun self: ptr $R Self, path: str $Rp -> Bool
             with [/mem/Read R, /mem/Read Rp, /mem/Read RM].
                 self.findBestSlotByPath path != null
 
@@ -807,7 +807,7 @@ public AssetServer = fun RM: Region -> Type.
                 self.findBestSlotById id != null
 
         ;;; Resolve raw asset bytes for virtual `path` (accepting optional `"res://"` prefix).
-        getBytes = fun self: ptr $R Self, path: ptr $Rp slice U8 -> AssetBytes RM
+        getBytes = fun self: ptr $R Self, path: str $Rp -> AssetBytes RM
             with [/mem/Read R, /mem/Read Rp, /mem/Read RM, /ctrl/Err].
                 idx = self.findBestSlotByPath path orelse /ctrl/fail 'AssetNotFound "asset path not found in AssetServer"
                 sp = self.mounts.getPtr idx catch unreachable
@@ -857,7 +857,7 @@ public AssetServer = fun RM: Region -> Type.
                 /unsafe/eraseAction (/refl/bitCast (ptr 'Constant T) raw_p)
 
         ;;; Resolve a zero-copy typed `AssetRef RM T` for virtual `path` (accepts `"res://"`).
-        getTyped = fun self: ptr $R Self, erase T: Type, path: ptr $Rp slice U8 -> AssetRef RM T
+        getTyped = fun self: ptr $R Self, erase T: Type, path: str $Rp -> AssetRef RM T
             with [/mem/Read R, /mem/Read Rp, /mem/Read RM, /ctrl/Err].
                 idx = self.findBestSlotByPath path orelse /ctrl/fail 'AssetNotFound "asset path not found in AssetServer"
                 sp = self.mounts.getPtr idx catch unreachable

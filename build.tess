@@ -6,25 +6,25 @@
 
 private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
 
-private glfw_common_srcs : array 13 (ptr 'Constant slice U8) = [
+private glfw_common_srcs : array _ str 'Constant = [
     "context.c", "egl_context.c", "init.c", "input.c", "monitor.c"
     "null_init.c", "null_joystick.c", "null_monitor.c", "null_window.c"
     "osmesa_context.c", "platform.c", "vulkan.c", "window.c"
 ]
 
-private glfw_linux_srcs : array 13 (ptr 'Constant slice U8) = [
+private glfw_linux_srcs : array _ str 'Constant = [
     "linux_joystick.c", "posix_module.c", "posix_poll.c", "posix_thread.c"
     "posix_time.c", "xkb_unicode.c", "glx_context.c"
     "x11_init.c", "x11_monitor.c", "x11_window.c"
     "wl_init.c", "wl_monitor.c", "wl_window.c"
 ]
 
-private glfw_macos_srcs : array 8 (ptr 'Constant slice U8) = [
+private glfw_macos_srcs : array _ str 'Constant = [
     "cocoa_init.m", "cocoa_joystick.m", "cocoa_monitor.m", "cocoa_window.m"
     "cocoa_time.c", "nsgl_context.m", "posix_module.c", "posix_thread.c"
 ]
 
-private glfw_win32_srcs : array 8 (ptr 'Constant slice U8) = [
+private glfw_win32_srcs : array _ str 'Constant = [
     "win32_init.c", "win32_joystick.c", "win32_module.c", "win32_monitor.c"
     "win32_thread.c", "win32_time.c", "win32_window.c", "wgl_context.c"
 ]
@@ -32,13 +32,13 @@ private glfw_win32_srcs : array 8 (ptr 'Constant slice U8) = [
 private compileGlfwObj = fun
     ctx: ptr $R (/build/BuildCtx R)
     host_os: /host/HostOs
-    glfw_inc: ptr $Ri slice U8
-    glfw_src_dir: ptr $Rs slice U8
-    x11_dir: ptr $Rx slice U8
-    wl_dir: ptr $Rw slice U8
-    wlp_dir: ptr $Rp slice U8
-    obj_dir: ptr $Ro slice U8
-    sname: ptr 'Constant slice U8
+    glfw_inc: str $Ri
+    glfw_src_dir: str $Rs
+    x11_dir: str $Rx
+    wl_dir: str $Rw
+    wlp_dir: str $Rp
+    obj_dir: str $Ro
+    sname: str 'Constant
     objs: ptr $Rl (/mem/ArrayList R (OwnedStr R))
 -> () with [
     /mem/Read Ri
@@ -261,8 +261,8 @@ private testGlfw = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
 private copyIfStale = fun
     ctx: ptr $R (/build/BuildCtx R)
-    src: ptr $Rs slice U8
-    dst: ptr $Rd slice U8
+    src: str $Rs
+    dst: str $Rd
 -> () with [/mem/Read Rs, /mem/Read Rd, ...(/build/NativeBuildEffects R)].
     ins = local [src]
     when ctx.isStaleOne dst ins[0 ..< 1].
@@ -491,7 +491,7 @@ private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
 
 private runTestTarget = fun
     ctx: ptr $R (/build/BuildCtx R)
-    target: ptr $Rt slice U8
+    target: str $Rt
 -> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()
@@ -560,7 +560,7 @@ private testNativeSo = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
 
 private checkTarget = fun
     ctx: ptr $R (/build/BuildCtx R)
-    target: ptr $Rt slice U8
+    target: str $Rt
 -> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()

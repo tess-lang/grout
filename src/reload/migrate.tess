@@ -108,7 +108,7 @@ public ResourceMigrationResult = fun T: Type -> Type.
         .report: MigrationReport = MigrationReport{}
     }
 
-private readUintLe = fun src: ptr $R slice U8, off: USize, sz: USize -> U64 with [/mem/Read R].
+private readUintLe = fun src: str $R, off: USize, sz: USize -> U64 with [/mem/Read R].
     if sz == 1.
         U64 src[off]
     else if sz == 2.
@@ -130,7 +130,7 @@ private readUintLe = fun src: ptr $R slice U8, off: USize, sz: USize -> U64 with
     else
         0
 
-private readSintLe = fun src: ptr $R slice U8, off: USize, sz: USize -> I64 with [/mem/Read R].
+private readSintLe = fun src: str $R, off: USize, sz: USize -> I64 with [/mem/Read R].
     raw = readUintLe src off sz
     if sz == 1.
         I64 (/instr/castWrap I8 raw)
@@ -143,7 +143,7 @@ private readSintLe = fun src: ptr $R slice U8, off: USize, sz: USize -> I64 with
     else
         0
 
-private writeUintLe = fun dst: ptr $R slice U8, off: USize, sz: USize, v: U64 -> ()
+private writeUintLe = fun dst: str $R, off: USize, sz: USize, v: U64 -> ()
     with [/mem/Write R].
         when sz >= 1. dst[off] <- /instr/castWrap U8 v
         when sz >= 2. dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
@@ -180,7 +180,7 @@ private f16BitsToF32 = fun h: U16 -> F32.
         sign bor (e32 bshl 23) bor (mant bshl 13)
     /refl/bitCast F32 bits
 
-private readFloatAsF64 = fun src: ptr $R slice U8, off: USize, sz: USize -> F64 with [/mem/Read R].
+private readFloatAsF64 = fun src: str $R, off: USize, sz: USize -> F64 with [/mem/Read R].
     if sz == 2.
         h = /instr/castWrap U16 (readUintLe src off 2)
         F64 (f16BitsToF32 h)
@@ -419,8 +419,8 @@ public FieldMigrationPlan = fun RM: Region -> Type.
         ;;; Transform one raw value `src` into `dst` according to this precomputed plan.
         migrateValue = fun
             self: ptr $Rs Self
-            src: ptr $Rsrc slice U8
-            dst: ptr $Rdst slice U8
+            src: str $Rsrc
+            dst: str $Rdst
         -> () with [
             /mem/Read Rs
             /mem/Read Rsrc
@@ -628,7 +628,7 @@ public migrateComponentSchema = fun
 public migrateComponent = fun
     world: ptr $Rw (ecs/World $RM $RSlab)
     erase T: Type
-    stable_name: ptr $Rn slice U8
+    stable_name: str $Rn
     default_val: T
     policy: MigrationPolicy
 -> ComponentMigrationResult T with [
@@ -739,7 +739,7 @@ public migrateResourceSchema = fun
 public migrateResource = fun
     world: ptr $Rw (ecs/World $RM $RSlab)
     erase T: Type
-    stable_name: ptr $Rn slice U8
+    stable_name: str $Rn
     default_val: T
     policy: MigrationPolicy
 -> ResourceMigrationResult T with [
@@ -760,7 +760,7 @@ public migrateResource = fun
         .report = rep
     }
 
-private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
+private readU8Checked = fun src: str $R, pos: ptr $Rp USize -> U8
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         when pos.* >= src.len.
             /ctrl/fail 'CorruptSnapshot "unexpected end of world snapshot"
@@ -768,7 +768,7 @@ private readU8Checked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U8
         pos.* <- pos.* + 1
         b
 
-private readU32LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U32
+private readU32LeChecked = fun src: str $R, pos: ptr $Rp USize -> U32
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         b0 = readU8Checked src pos
         b1 = readU8Checked src pos
@@ -776,13 +776,13 @@ private readU32LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U32
         b3 = readU8Checked src pos
         U32 b0 bor (U32 b1 bshl 8) bor (U32 b2 bshl 16) bor (U32 b3 bshl 24)
 
-private readU64LeChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize -> U64
+private readU64LeChecked = fun src: str $R, pos: ptr $Rp USize -> U64
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         lo = readU32LeChecked src pos
         hi = readU32LeChecked src pos
         U64 lo bor (U64 hi bshl 32)
 
-private readBytesChecked = fun src: ptr $R slice U8, pos: ptr $Rp USize, len: USize -> ptr R slice U8
+private readBytesChecked = fun src: str $R, pos: ptr $Rp USize, len: USize -> str R
     with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
         when len > src.len - pos.*.
             /ctrl/fail 'CorruptSnapshot "snapshot payload extends past end of buffer"
@@ -819,7 +819,7 @@ private accumulatePlanStats = fun
 ;;; singleton resource whose embedded snapshot `TypeSchema` differs from `world`'s registered schema.
 public deserializeWorldMigrating = fun
     world: ptr $Rw (ecs/World $RM $RSlab)
-    bytes: ptr $RB slice U8
+    bytes: str $RB
     remap_out: ptr $RMap (/mem/HashMap RM ecs/EntityId ecs/EntityId)
     policy: MigrationPolicy
     report_out: ptr $RRep MigrationReport

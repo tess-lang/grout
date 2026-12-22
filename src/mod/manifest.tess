@@ -14,11 +14,11 @@ public mod_manifest_schema_version : U32 = 1
 
 private dupBytes = fun
     R: Region
-    src: ptr $Rs slice U8
+    src: str $Rs
 -> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     (/mem/ArrayList R U8).fromSlice src
 
-private trimAscii = fun s: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read Rs].
+private trimAscii = fun s: str $Rs -> str Rs with [/mem/Read Rs].
     lo = local USize 0
     hi = local s.len
     while lo < hi, s[lo] == U8 ' ' or s[lo] == U8 '\t' or s[lo] == U8 '\r' or s[lo] == U8 '\n'.
@@ -30,7 +30,7 @@ private trimAscii = fun s: ptr $Rs slice U8 -> ptr Rs slice U8 with [/mem/Read R
         hi <- hi - 1
     s[lo ..< hi]
 
-private parseU16Digits = fun s: ptr $Rs slice U8 -> U16 with [/mem/Read Rs, /ctrl/Err].
+private parseU16Digits = fun s: str $Rs -> U16 with [/mem/Read Rs, /ctrl/Err].
     when s.len == 0.
         /ctrl/fail 'InvalidSemVer "expected numeric SemVer component"
     acc = local U32 0
@@ -63,7 +63,7 @@ private appendU16Dec = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U16 -> ()
 
 private appendJsonEscaped = fun
     out: ptr $Ro (/mem/ArrayList $R U8)
-    s: ptr $Rs slice U8
+    s: str $Rs
 -> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out.append (U8 '"')
     i = local USize 0
@@ -129,7 +129,7 @@ public SemVer = newtype struct {
         Self{ .major = major, .minor = minor, .patch = patch }
 
     ;;; Parse a `"MAJOR.MINOR.PATCH"` (or `"vMAJOR.MINOR.PATCH"`) version string.
-    parse = fun raw: ptr $Rs slice U8 -> Self with [/mem/Read Rs, /ctrl/Err].
+    parse = fun raw: str $Rs -> Self with [/mem/Read Rs, /ctrl/Err].
         trimmed = trimAscii raw
         s = if trimmed.len > 0 and (trimmed[0] == U8 'v' or trimmed[0] == U8 'V').
             trimmed[1 ..< trimmed.len]
@@ -234,7 +234,7 @@ private clauseMatches = fun c: VersionClause, v: SemVer -> Bool.
             else
                 v == c.ver
 
-private parseSingleClause = fun raw: ptr $Rs slice U8 -> VersionClause with [
+private parseSingleClause = fun raw: str $Rs -> VersionClause with [
     /mem/Read Rs
     /ctrl/Err
 ].
@@ -268,7 +268,7 @@ public VersionReq = newtype struct {
     any = Self{}
 
     ;;; Parse a SemVer requirement string (e.g. `"*"`, `"^1.2.0"`, `"~0.4.1"`, `">=1.0.0, <2.0.0"`).
-    parse = fun raw: ptr $Rs slice U8 -> Self with [/mem/Read Rs, /ctrl/Err].
+    parse = fun raw: str $Rs -> Self with [/mem/Read Rs, /ctrl/Err].
         s = trimAscii raw
         when s.len == 0 or /str/eql s "*".
             return Self{}
@@ -365,11 +365,11 @@ public ModDep = fun R: Region -> Type.
             }
 
         ;;; Borrow the dependency mod identifier as a UTF-8 slice.
-        idSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+        idSlice = fun self: ptr $Rs Self -> str R with [/mem/Read Rs].
             self.id.slice ()
 
         ;;; Borrow the raw SemVer requirement text as a UTF-8 slice.
-        versionReqSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+        versionReqSlice = fun self: ptr $Rs Self -> str R with [/mem/Read Rs].
             self.version_req_raw.slice ()
 
 ;;; Owned runtime mod manifest parsed from `mod.data.tess`, `tess.mod` Wasm custom section, or constructed natively.
@@ -397,7 +397,7 @@ public ModManifest = fun R: Region -> Type.
         .assets: StrList = StrList.empty
     } with
         ;;; Construct a minimal programmatic `ModManifest` with `id` and `version`.
-        init = fun id: ptr $Ri slice U8, version: SemVer -> Self
+        init = fun id: str $Ri, version: SemVer -> Self
             with [/mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidModManifest (id.len > 0). "mod manifest id must be non-empty"
                 id_b = local dupBytes R id
@@ -468,15 +468,15 @@ public ModManifest = fun R: Region -> Type.
             out
 
         ;;; Borrow this mod's identifier as a UTF-8 slice.
-        idSlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+        idSlice = fun self: ptr $Rs Self -> str R with [/mem/Read Rs].
             self.id.slice ()
 
         ;;; Borrow this mod's entry path as a UTF-8 slice.
-        entrySlice = fun self: ptr $Rs Self -> ptr R slice U8 with [/mem/Read Rs].
+        entrySlice = fun self: ptr $Rs Self -> str R with [/mem/Read Rs].
             self.entry.slice ()
 
         ;;; Set or replace this mod's entry path.
-        setEntry = fun self: ptr $Rs Self, entry: ptr $Re slice U8 -> ()
+        setEntry = fun self: ptr $Rs Self, entry: str $Re -> ()
             with [/mem/Read Re, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.entry.clear ()
                 when entry.len > 0. self.entry.appendSlice entry
@@ -484,8 +484,8 @@ public ModManifest = fun R: Region -> Type.
         ;;; Add a required dependency on `dep_id` matching SemVer constraint `version_req`.
         addDep = fun
             self: ptr $Rs Self
-            dep_id: ptr $Rd slice U8
-            version_req: ptr $Rv slice U8
+            dep_id: str $Rd
+            version_req: str $Rv
         -> () with [
             /mem/Read Rd
             /mem/Read Rv
@@ -499,8 +499,8 @@ public ModManifest = fun R: Region -> Type.
         ;;; Add an optional dependency on `dep_id` matching SemVer constraint `version_req`.
         addOptionalDep = fun
             self: ptr $Rs Self
-            dep_id: ptr $Rd slice U8
-            version_req: ptr $Rv slice U8
+            dep_id: str $Rd
+            version_req: str $Rv
         -> () with [
             /mem/Read Rd
             /mem/Read Rv
@@ -514,8 +514,8 @@ public ModManifest = fun R: Region -> Type.
         ;;; Add a dependency entry with explicit `optional` flag.
         addDepWithFlag = fun
             self: ptr $Rs Self
-            dep_id: ptr $Rd slice U8
-            version_req: ptr $Rv slice U8
+            dep_id: str $Rd
+            version_req: str $Rv
             optional: Bool
         -> () with [
             /mem/Read Rd
@@ -539,25 +539,25 @@ public ModManifest = fun R: Region -> Type.
             }
 
         ;;; Declare an ABI effect namespace provided by this mod (e.g. `"mod_a.api"`).
-        addProvides = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> ()
+        addProvides = fun self: ptr $Rs Self, abi_name: str $Ra -> ()
             with [/mem/Read Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidModManifest (abi_name.len > 0). "provided capability name must be non-empty"
                 self.provides.append (dupBytes R abi_name)
 
         ;;; Declare a host or upstream capability namespace requested by this mod.
-        addRequestedCap = fun self: ptr $Rs Self, cap_name: ptr $Rc slice U8 -> ()
+        addRequestedCap = fun self: ptr $Rs Self, cap_name: str $Rc -> ()
             with [/mem/Read Rc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidModManifest (cap_name.len > 0). "requested capability name must be non-empty"
                 self.requested_caps.append (dupBytes R cap_name)
 
         ;;; Declare a `.tesspack` asset bundle path associated with this mod.
-        addAsset = fun self: ptr $Rs Self, asset_path: ptr $Ra slice U8 -> ()
+        addAsset = fun self: ptr $Rs Self, asset_path: str $Ra -> ()
             with [/mem/Read Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidModManifest (asset_path.len > 0). "asset bundle path must be non-empty"
                 self.assets.append (dupBytes R asset_path)
 
         ;;; Return `true` when this mod declares `abi_name` in `.provides`.
-        providesCapability = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> Bool
+        providesCapability = fun self: ptr $Rs Self, abi_name: str $Ra -> Bool
             with [/mem/Read Rs, /mem/Read Ra, /mem/Read R].
                 i = local USize 0
                 while i < self.provides.len ().
@@ -567,7 +567,7 @@ public ModManifest = fun R: Region -> Type.
                 false
 
         ;;; Return `true` when this mod declares `cap_name` in `.requested_caps`.
-        requestsCapability = fun self: ptr $Rs Self, cap_name: ptr $Rc slice U8 -> Bool
+        requestsCapability = fun self: ptr $Rs Self, cap_name: str $Rc -> Bool
             with [/mem/Read Rs, /mem/Read Rc, /mem/Read R].
                 i = local USize 0
                 while i < self.requested_caps.len ().
@@ -577,7 +577,7 @@ public ModManifest = fun R: Region -> Type.
                 false
 
         ;;; Look up a declared dependency by `dep_id`, or return `null`.
-        findDep = fun self: ptr $Rs Self, dep_id: ptr $Rd slice U8 -> opt ptr R (ModDep R)
+        findDep = fun self: ptr $Rs Self, dep_id: str $Rd -> opt ptr R (ModDep R)
             with [/mem/Read Rs, /mem/Read Rd, /mem/Read R].
                 i = local USize 0
                 while i < self.deps.len ().
@@ -649,7 +649,7 @@ public ModManifest = fun R: Region -> Type.
                 out
 
         ;;; Parse a canonical `tess.mod` JSON payload into an owned `ModManifest R`.
-        parseJson = fun json_bytes: ptr $Rj slice U8 -> Self
+        parseJson = fun json_bytes: str $Rj -> Self
             with [/mem/Read Rj, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 doc = local /json/parse R json_bytes
                 defer doc.deinit ()
@@ -713,7 +713,7 @@ public ModManifest = fun R: Region -> Type.
                 out
 
         ;;; Extract and parse the embedded `tess.mod` custom section from a `.wasm` binary, or return `null`.
-        parseFromWasm = fun wasm_bytes: ptr $Rw slice U8 -> opt Self
+        parseFromWasm = fun wasm_bytes: str $Rw -> opt Self
             with [/mem/Read Rw, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 sec = readModSection wasm_bytes orelse return null
                 parseJson sec

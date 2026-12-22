@@ -81,7 +81,7 @@ public SlabAllocator = fun RM: Region, RSlab: Region -> Type.
             }
 
         ;;; Wrap an externally owned `RSlab` linear memory buffer (e.g., a Wasmtime linear memory).
-        initExternal = fun buf: ptr RSlab slice U8 -> Self with [
+        initExternal = fun buf: str RSlab -> Self with [
             /mem/ReadWrite RM
             /mem/Alloc RM
             /ctrl/Err
@@ -119,7 +119,7 @@ public SlabAllocator = fun RM: Region, RSlab: Region -> Type.
             self.live_offsets.deinit ()
 
         ;;; Update external `RSlab` base pointer and capacity after the host grows linear memory.
-        syncExternalBacking = fun self: ptr $R Self, buf: ptr RSlab slice U8 -> ()
+        syncExternalBacking = fun self: ptr $R Self, buf: str RSlab -> ()
             with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 /ctrl/assert 'InvalidState (not self.owns_backing). "syncExternalBacking is only valid for external SlabAllocator"
                 new_cap = /instr/castWrap U32 buf.len
@@ -438,7 +438,7 @@ public SlabAllocator = fun RM: Region, RSlab: Region -> Type.
                 freed_count
 
         ;;; Borrow a raw `RSlab` byte slice starting at `off`.
-        rawSlice = fun self: ptr $R Self, off: U32, byte_len: U32 -> ptr RSlab slice U8
+        rawSlice = fun self: ptr $R Self, off: U32, byte_len: U32 -> str RSlab
             with [/mem/Read R].
                 when byte_len == 0 or off == 0.
                     return /mem/emptySlice RSlab U8

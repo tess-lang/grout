@@ -22,7 +22,7 @@ public ShortName = newtype struct {
     empty = Self{}
 
     ;;; Construct a `ShortName` from a UTF-8 slice (truncating cleanly at 64 bytes if longer).
-    fromSlice = fun s: ptr $R slice U8 -> Self with [/mem/Read R].
+    fromSlice = fun s: str $R -> Self with [/mem/Read R].
         out = local Self{}
         n = if s.len > 64. USize 64 else s.len
         i = local USize 0
@@ -32,11 +32,11 @@ public ShortName = newtype struct {
         out
 
     ;;; Borrow the stored UTF-8 bytes as a slice.
-    asSlice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
+    asSlice = fun self: ptr $R Self -> str R with [/mem/Read R].
         self.buf.slice ()
 
     ;;; Return `true` when the stored label equals `other`.
-    eqlSlice = fun self: ptr $R Self, other: ptr $Ro slice U8 -> Bool
+    eqlSlice = fun self: ptr $R Self, other: str $Ro -> Bool
         with [/mem/Read R, /mem/Read Ro].
             /str/eql (self.buf.slice ()) other
 
