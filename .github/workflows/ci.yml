@@ -50,9 +50,8 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          TESSUP_TOOLCHAIN: ${{ env.TESS_TOOLCHAIN }}
         run: |
-          (curl -fsSL https://tess-lang.dev/install.sh || curl -fsSL https://raw.githubusercontent.com/tess-lang/tessup/main/scripts/install.sh) | sh -s -- --no-modify-path --version "$TESSUP_TOOLCHAIN"
+          (curl -fsSL https://tess-lang.dev/install.sh || curl -fsSL https://raw.githubusercontent.com/tess-lang/tessup/main/scripts/install.sh) | sh -s -- --no-modify-path --version "$TESS_TOOLCHAIN"
           echo "$HOME/.tess/bin" >> "$GITHUB_PATH"
           "$HOME/.tess/bin/tess" version
 
