@@ -1,10 +1,11 @@
-;;; Portable inline `.spirv32` SDF UI quad shader compatible with Vulkan and WebGPU (`naga` -> WGSL).
+;;; Portable inline `.spirv32` SDF UI quad shader compatible with Vulkan, WebGPU (WGSL), and WebGL2 (GLSL ES 300).
 ;;;
-;;; Evaluates analytical per-corner rounded-box SDFs, uniform SDF borders, analytical Gaussian-like
-;;; drop shadows, rounded textured images, and R8 alpha/SDF glyphs with uniform-flow texture sampling.
+;;; Uses a 12 KiB `std140` uniform batch block (`UiQuadBatchUniform`, 128 quads/draw) so the exact
+;;; same SPIR-V 1.6 module translates cleanly via `naga` to both WGSL and GLSL ES 300 (which lacks
+;;; shader storage buffers) with zero hand-written shader dialects.
 
 UiQuadInstance = ~/ui/types/UiQuadInstance
-UiFrameUniforms = ~/ui/types/UiFrameUniforms
+UiQuadBatchUniform = ~/ui/types/UiQuadBatchUniform
 
 ;;; Portable multi-stage inline `.spirv32` shader rendering all Slate UI primitives in instanced batches.
 public ui_shader = shader.
@@ -28,10 +29,9 @@ public ui_shader = shader.
         e = /math/sqrt (/math/max (1.0 - /math/exp (-t)) 0.0)
         if x < 0.0. -e else e
 
-    uniforms = shared 'Uniform [/attr/binding 0 0] UiFrameUniforms
-    quads = shared 'Storage [/attr/binding 0 1] (buffer UiQuadInstance)
-    tex_img = shared 'UniformConstant [/attr/binding 0 2] /gpu/Image2D
-    tex_samp = shared 'UniformConstant [/attr/binding 0 3] /gpu/Sampler
+    batch = shared 'Uniform [/attr/binding 0 0] UiQuadBatchUniform
+    tex_img = shared 'UniformConstant [/attr/binding 0 1] /gpu/Image2D
+    tex_samp = shared 'UniformConstant [/attr/binding 0 2] /gpu/Sampler
 
     vertex_index = shared 'Input [/attr/builtin .vertexIndex] U32
     instance_index = shared 'Input [/attr/builtin .instanceIndex] U32
@@ -59,13 +59,10 @@ public ui_shader = shader.
     public vert = fun () -> () with [
         /attr/stage .vertex
         /mem/Read 'Uniform
-        /mem/Read 'Storage
         /mem/Read 'Input
         /mem/Write 'Output
-        /unsafe/Transmute
     ].
-        u: UiFrameUniforms = uniforms
-        q: UiQuadInstance = quads[instance_index]
+        q: UiQuadInstance = batch.quads[instance_index]
 
         vi = vertex_index
         cx: F32 = if vi == 2 or vi == 3 or vi == 5. 1.0 else 0.0
@@ -73,10 +70,10 @@ public ui_shader = shader.
 
         px_x = q.rect[0] + q.rect[2] * cx
         px_y = q.rect[1] + q.rect[3] * cy
-        vp_w = /math/max u.viewport_size[0] 1.0
-        vp_h = /math/max u.viewport_size[1] 1.0
+        vp_w = /math/max batch.viewport_size[0] 1.0
+        vp_h = /math/max batch.viewport_size[1] 1.0
         ndc_x = (px_x / vp_w) * 2.0 - 1.0
-        ndc_y = u.y_flip * ((px_y / vp_h) * 2.0 - 1.0)
+        ndc_y = batch.y_flip * ((px_y / vp_h) * 2.0 - 1.0)
 
         ;; For drop shadows (`kind >= 3.5`), forward the inner shadow box verbatim in `vs_uv`.
         is_shadow = q.params[3] >= 3.5
@@ -91,7 +88,7 @@ public ui_shader = shader.
         vs_border <- q.border_color
         vs_radii <- q.corner_radii
         vs_params <- q.params
-        vs_aa <- u.aa_px
+        vs_aa <- batch.aa_px
 
     public frag = fun () -> () with [
         /attr/stage .fragment

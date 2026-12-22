@@ -24,31 +24,47 @@ function showError(msg) {
   errorBanner.classList.add("visible");
 }
 
-async function initWebGpu(targetCanvas) {
-  if (!navigator.gpu) {
-    throw new Error("WebGPU (`navigator.gpu`) is not available in this browser. Open in Chrome/Edge with WebGPU enabled.");
+async function initGraphics(targetCanvas, preferWebGl2) {
+  if (!preferWebGl2 && navigator.gpu) {
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (adapter) {
+        const device = await adapter.requestDevice();
+        device.addEventListener("uncapturederror", (e) => {
+          showError(`WebGPU uncaptured error: ${e?.error?.message ?? String(e?.error)}`);
+        });
+        const context = targetCanvas.getContext("webgpu");
+        if (context) {
+          const surfaceFormat = navigator.gpu.getPreferredCanvasFormat();
+          context.configure({ device, format: surfaceFormat, alphaMode: "premultiplied" });
+          return { backend: "webgpu", device, context, gl: null, surfaceFormat };
+        }
+      }
+    } catch (_) {
+      // Fall through cleanly to WebGL2 fallback.
+    }
   }
-  const adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) {
-    throw new Error("No WebGPU GPU adapter found.");
-  }
-  const device = await adapter.requestDevice();
-  device.addEventListener("uncapturederror", (e) => {
-    showError(`WebGPU uncaptured error: ${e?.error?.message ?? String(e?.error)}`);
+  const gl = targetCanvas.getContext("webgl2", {
+    alpha: true,
+    premultipliedAlpha: true,
+    antialias: false,
+    depth: false,
+    stencil: false,
   });
-  const context = targetCanvas.getContext("webgpu");
-  if (!context) {
-    throw new Error("Failed to acquire `webgpu` canvas context.");
+  if (!gl) {
+    throw new Error(
+      "Neither WebGPU (`navigator.gpu`) nor WebGL2 (`webgl2` context) is available in this browser.",
+    );
   }
-  const surfaceFormat = navigator.gpu.getPreferredCanvasFormat();
-  context.configure({ device, format: surfaceFormat, alphaMode: "premultiplied" });
-  return { device, context, surfaceFormat };
+  return { backend: "webgl2", device: null, context: null, gl, surfaceFormat: "rgba8unorm" };
 }
 
 async function main() {
   try {
-    const { device, context, surfaceFormat } = await initWebGpu(canvas);
-    let activeMode = new URLSearchParams(location.search).get("mode") === "ui" ? "ui" : "wave";
+    const params = new URLSearchParams(location.search);
+    const preferWebGl2 = params.get("backend") === "webgl2";
+    const gfx = await initGraphics(canvas, preferWebGl2);
+    let activeMode = params.get("mode") === "ui" ? "ui" : "wave";
     let host = null;
     let rafId = 0;
 
@@ -72,35 +88,16 @@ async function main() {
 
       host = await TessWebHost.create({
         nagaUrlOrBytes: "./naga.wasm",
-        device,
-        context,
-        surfaceFormat,
+        backend: gfx.backend,
+        device: gfx.device,
+        context: gfx.context,
+        gl: gfx.gl,
+        surfaceFormat: gfx.surfaceFormat,
         canvas,
       });
 
       const wasmUrl = mode === "ui" ? "./ui_demo_mod.wasm" : "./demo_mod.wasm";
       await host.loadMod(wasmUrl, { ownerId: 101, depRank: 0 });
-
-      if (
-        mode === "ui" &&
-        typeof host.guest?.exports?.ui_alloc_font_buf === "function" &&
-        typeof host.guest?.exports?.ui_load_ttf_font === "function"
-      ) {
-        try {
-          const fontResp = await fetch("./ui-font.ttf");
-          if (fontResp.ok) {
-            const fontBytes = new Uint8Array(await fontResp.arrayBuffer());
-            const ptr = host.guest.exports.ui_alloc_font_buf(fontBytes.byteLength) >>> 0;
-            const mem = host.guest.defaultMemory || host.guest.exports.memory;
-            if (ptr > 0 && mem) {
-              new Uint8Array(mem.buffer, ptr, fontBytes.byteLength).set(fontBytes);
-              host.guest.exports.ui_load_ttf_font(fontBytes.byteLength);
-            }
-          }
-        } catch (_) {
-          // Optional TrueType font unavailable; fall back to Slate's embedded default font.
-        }
-      }
 
       if (mode === "wave") {
         host.hooks.register("demo.energy", {
@@ -133,10 +130,14 @@ async function main() {
       const firstShader = host.embeddedShaders[0];
       if (firstShader) {
         statHash.textContent = `0x${firstShader.spvHash.toString(16)}`;
-        wgslCode.textContent = host.wgslByShader.get(firstShader.name) ?? "";
+        wgslCode.textContent =
+          gfx.backend === "webgl2"
+            ? (host.glslByShader.get(firstShader.name) ?? "")
+            : (host.wgslByShader.get(firstShader.name) ?? "");
       }
 
-      statusBadge.textContent = `WebGPU Live (${surfaceFormat})`;
+      statusBadge.textContent =
+        gfx.backend === "webgl2" ? "WebGL2 Fallback" : `WebGPU Live (${gfx.surfaceFormat})`;
       statusBadge.className = "badge ok";
 
       let lastTs = performance.now();

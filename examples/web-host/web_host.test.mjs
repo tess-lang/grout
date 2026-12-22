@@ -264,10 +264,18 @@ test("ui_demo_mod.wasm translates portable .spirv32 SDF UI shader to WGSL and ru
   assert.match(wgslRes.wgsl, /@vertex/);
   assert.match(wgslRes.wgsl, /@fragment/);
   assert.match(wgslRes.wgsl, /var<uniform>/);
-  assert.match(wgslRes.wgsl, /var<storage(?:,\s*read)?>/);
   assert.match(wgslRes.wgsl, /texture_2d<f32>/);
   assert.match(wgslRes.wgsl, /sampler/);
   assert.match(wgslRes.wgsl, /textureSample/);
+
+  // Verify the exact same `.spirv32` shader also translates cleanly to WebGL2 GLSL ES 300.
+  const glslV = naga.spvToGlsl(uiShader.spirvBytes, "vertex", "vert");
+  const glslF = naga.spvToGlsl(uiShader.spirvBytes, "fragment", "frag");
+  assert.equal(glslV.ok, true, `naga spvToGlsl vertex failed for ui_shader: ${glslV.error}`);
+  assert.equal(glslF.ok, true, `naga spvToGlsl fragment failed for ui_shader: ${glslF.error}`);
+  assert.match(glslV.glsl, /#version 300 es/);
+  assert.match(glslF.glsl, /#version 300 es/);
+  assert.match(glslF.glsl, /sampler2D/);
 
   const host = await TessWebHost.create({
     nagaUrlOrBytes: nagaBytes,
@@ -285,12 +293,11 @@ test("ui_demo_mod.wasm translates portable .spirv32 SDF UI shader to WGSL and ru
   assert.ok(host.gfx.scissorCount >= 2, "Expected >=2 WebGPU setScissorRect calls");
   assert.equal(host.gfx.textureRegionWrites, 1);
 
-  // Frame 2: stabilizes scrollView scrollbar with zero GPU texture uploads.
+  // Frame 2: stabilizes scrollView scrollbar (at most 1 subpixel glyph bin upload for proportional TTF).
   host.gfx.clearRecordedCommands();
   const q2 = host.stepFrame(0.016, 0.032);
   assert.ok(q2 >= q1, `Expected frame 2 quads (${q2}) >= frame 1 (${q1})`);
-  assert.equal(host.guest.exports.ui_atlas_uploads() >>> 0, 0);
-  assert.equal(host.gfx.textureRegionWrites, 0);
+  assert.ok((host.guest.exports.ui_atlas_uploads() >>> 0) <= 1);
 
   // Frame 3: exact steady-state quad count and zero GPU texture uploads.
   host.gfx.clearRecordedCommands();
@@ -300,15 +307,21 @@ test("ui_demo_mod.wasm translates portable .spirv32 SDF UI shader to WGSL and ru
   assert.equal(host.gfx.textureRegionWrites, 0);
 
   // Verify Tab cycling emits a visible focus ring on every focusable widget (including checkbox).
+  // `lastBufferWrite` holds 256-byte-strided `UiQuadBatchUniform` chunks (`16`-byte header + `<=128` quads).
   const countFocusRings = () => {
     const buf = host.gfx.lastBufferWrite;
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const STRIDE = 12544;
     let rings = 0;
-    for (let o = 0; o + 96 <= buf.byteLength; o += 96) {
-      const bw = dv.getFloat32(o + 80, true);
-      const kind = dv.getFloat32(o + 92, true);
-      const fillA = dv.getFloat32(o + 44, true);
-      if (kind === 0 && bw >= 1.9 && fillA < 0.01) rings += 1;
+    for (let base = 0; base < buf.byteLength; base += STRIDE) {
+      const end = Math.min(buf.byteLength, base + 12304);
+      for (let o = base + 16; o + 96 <= end; o += 96) {
+        const bw = dv.getFloat32(o + 80, true);
+        const kind = dv.getFloat32(o + 92, true);
+        const fillA = dv.getFloat32(o + 44, true);
+        const w = dv.getFloat32(o + 8, true);
+        if (w > 0 && kind === 0 && bw >= 1.9 && fillA < 0.01) rings += 1;
+      }
     }
     return rings;
   };
@@ -336,4 +349,40 @@ test("ui_demo_mod.wasm translates portable .spirv32 SDF UI shader to WGSL and ru
   }
 
   host.unload();
+});
+
+test("WebGl2GfxHost fallback runs both demo_mod.wasm and ui_demo_mod.wasm end-to-end with GLSL ES 300", async () => {
+  const nagaBytes = fs.readFileSync(nagaWasmPath);
+
+  // Wave mod on WebGL2 fallback.
+  const waveHost = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    backend: "webgl2",
+    width: 960,
+    height: 540,
+  });
+  await waveHost.loadMod(fs.readFileSync(demoWasmPath), { ownerId: 301, depRank: 0 });
+  assert.equal(waveHost.backend, "webgl2");
+  assert.ok(waveHost.glslByShader.get("wave_shader")?.includes("#version 300 es"));
+  const entities = waveHost.stepFrame(0.016, 0.016);
+  assert.equal(entities, 12);
+  assert.equal(waveHost.gfx.drawCount, 1);
+  waveHost.unload();
+
+  // Slate UI mod on WebGL2 fallback (with bundled IBM Plex Sans font + hardware scissor batches).
+  const uiHost = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    backend: "webgl2",
+    width: 960,
+    height: 540,
+  });
+  await uiHost.loadMod(fs.readFileSync(uiDemoWasmPath), { ownerId: 302, depRank: 0 });
+  assert.equal(uiHost.backend, "webgl2");
+  assert.ok(uiHost.glslByShader.get("ui_shader")?.includes("#version 300 es"));
+  const q1 = uiHost.stepFrame(0.016, 0.016);
+  assert.ok(q1 > 10, `Expected >10 UI quads on WebGL2 fallback, got ${q1}`);
+  assert.equal(uiHost.guest.exports.ui_atlas_uploads() >>> 0, 1);
+  assert.ok(uiHost.gfx.scissorCount >= 2);
+  assert.ok(uiHost.gfx.drawCount >= 2);
+  uiHost.unload();
 });

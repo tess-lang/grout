@@ -1,4 +1,4 @@
-;;; Shared CPU, Wasm32, SPIR-V, and WGSL data structures for the portable `/grout/ui` SDF UI backend.
+;;; Shared CPU, Wasm32, SPIR-V, WGSL, and GLSL ES 300 data structures for the portable `/grout/ui` SDF UI backend.
 
 ;;; Quad kind value for solid, rounded, and bordered rectangles.
 public kind_rect : F32 = 0.0
@@ -11,7 +11,13 @@ public kind_sdf_glyph : F32 = 3.0
 ;;; Quad kind value for analytical Gaussian-like rounded-box drop shadows.
 public kind_shadow : F32 = 4.0
 
-;;; 96-byte `std140`-compatible per-instance UI quad uploaded to the shader read-only storage buffer.
+;;; Maximum quads packed into one uniform batch chunk (`16 + 128 * 96 = 12,304 bytes <= 16 KiB` WebGL2 UBO minimum).
+public max_quads_per_batch : U32 = 128
+
+;;; 256-byte-aligned stride between consecutive `UiQuadBatchUniform` chunks in the GPU uniform buffer (`49 * 256 = 12,544`).
+public batch_uniform_stride : U32 = 12544
+
+;;; 96-byte `std140`-compatible per-instance UI quad uploaded inside each `UiQuadBatchUniform` chunk.
 public UiQuadInstance = struct [/attr/std140] {
     ;;; Screen-space quad bounds `[x, y, w, h]` in logical pixels.
     .rect: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
@@ -27,17 +33,31 @@ public UiQuadInstance = struct [/attr/std140] {
     .params: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
 }
 
-;;; 16-byte `std140` per-frame viewport and coordinate-system uniform block.
+;;; 16-byte `std140` per-frame viewport and coordinate-system uniform header.
 public UiFrameUniforms = struct [/attr/std140] {
     ;;; Logical viewport dimensions `[width, height]`.
     .viewport_size: vec 2 F32 = [800.0, 600.0]
     ;;; Analytical anti-aliasing half-width in logical pixels (`0.75 / max(scale_factor, 1.0)`).
     .aa_px: F32 = 0.75
-    ;;; NDC vertical orientation (`-1.0` for WebGPU Y-up, `+1.0` for Vulkan Y-down).
+    ;;; NDC vertical orientation (`-1.0` for WebGPU/WebGL2 Y-up, `+1.0` for Vulkan Y-down).
     .y_flip: F32 = -1.0
 }
 
-;;; Single instanced draw batch sharing one hardware scissor rectangle and bound texture.
+;;; 12,304-byte `std140` uniform block carrying frame uniforms plus up to `128` UI quad instances.
+;;; Fits comfortably within WebGL2's mandatory 16 KiB `MAX_UNIFORM_BLOCK_SIZE` while remaining
+;;; 100% compatible with WebGPU and Vulkan from a single `.spirv32` shader binary.
+public UiQuadBatchUniform = struct [/attr/std140] {
+    ;;; Logical viewport dimensions `[width, height]`.
+    .viewport_size: vec 2 F32 = [800.0, 600.0]
+    ;;; Analytical anti-aliasing half-width in logical pixels (`0.75 / max(scale_factor, 1.0)`).
+    .aa_px: F32 = 0.75
+    ;;; NDC vertical orientation (`-1.0` for WebGPU/WebGL2 Y-up, `+1.0` for Vulkan Y-down).
+    .y_flip: F32 = -1.0
+    ;;; Packed quad instance records indexed by `instance_index` (`0 ..< max_quads_per_batch`).
+    .quads: array 128 UiQuadInstance = [UiQuadInstance{}] ** 128
+}
+
+;;; Single instanced draw batch sharing one hardware scissor rectangle, bound texture, and UBO chunk.
 public UiBatch = struct {
     ;;; Physical scissor rectangle left X coordinate in pixels.
     .scissor_x: U32 = 0
@@ -47,11 +67,11 @@ public UiBatch = struct {
     .scissor_w: U32 = 0
     ;;; Physical scissor rectangle height in pixels.
     .scissor_h: U32 = 0
-    ;;; Bound texture handle raw ID (`0` selects the internal `GlyphAtlas` texture).
+    ;;; Bound texture handle raw ID (`0` selects the internal `GlyphAtlas` texture with nearest sampler).
     .texture_id: U32 = 0
-    ;;; Starting instance index inside the uploaded `UiQuadInstance` storage buffer.
+    ;;; Starting instance index inside CPU `instances` staging array.
     .first_instance: U32 = 0
-    ;;; Number of quad instances rendered in this draw batch.
+    ;;; Number of quad instances rendered in this draw batch (`1 ..= max_quads_per_batch`).
     .instance_count: U32 = 0
 }
 

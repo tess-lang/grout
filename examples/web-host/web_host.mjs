@@ -1169,20 +1169,637 @@ export class WebGpuGfxHost {
 }
 
 /**
- * Complete Layer 2 WebGPU + `EnvBuilder` + `HookRegistry` host for loading `demo_mod.wasm`.
+ * WebGL2 (GLSL ES 300) + Headless fallback implementation of the `"grout.gfx"` boundary capability.
+ *
+ * Translates the exact same embedded `.spirv32` shaders via `naga.wasm` (`spvToGlsl`) so
+ * browsers without WebGPU (Firefox/Safari/older Linux drivers) run `demo_mod.wasm` and
+ * `ui_demo_mod.wasm` seamlessly with zero hand-written GLSL shaders.
+ */
+export class WebGl2GfxHost {
+  constructor({ naga, gl = null, windowHost = null } = {}) {
+    this.naga = naga;
+    this.gl = gl;
+    this.windowHost = windowHost;
+    this.backend = "webgl2";
+
+    this.nextShaderId = 1;
+    this.nextBufferId = 1;
+    this.nextTextureId = 1;
+    this.nextSamplerId = 1;
+    this.nextPipelineId = 1;
+    this.nextBindGroupId = 1;
+
+    this.shaders = new Map();
+    this.buffers = new Map();
+    this.textures = new Map();
+    this.samplers = new Map();
+    this.pipelines = new Map();
+    this.bindGroups = new Map();
+
+    this.recordedCommands = [];
+    this.drawCount = 0;
+    this.dispatchCount = 0;
+    this.scissorCount = 0;
+    this.textureRegionWrites = 0;
+    this.lastClearColor = [0, 0, 0, 1];
+    this.lastBufferWrite = new Uint8Array(0);
+
+    this._activePipelineId = 0;
+    this._emptyVao = gl ? gl.createVertexArray() : null;
+  }
+
+  _glTopology(topo) {
+    const gl = this.gl;
+    if (!gl) return 4;
+    if (topo === "triangle-strip") return gl.TRIANGLE_STRIP;
+    if (topo === "line-list") return gl.LINES;
+    if (topo === "point-list") return gl.POINTS;
+    return gl.TRIANGLES;
+  }
+
+  _compileGlShader(stage, source, label) {
+    const gl = this.gl;
+    const sh = gl.createShader(stage);
+    gl.shaderSource(sh, source);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh) || "unknown GLSL compile error";
+      gl.deleteShader(sh);
+      throw new Error(`WebGL2 shader compile failed (${label}):\n${log}\n---\n${source}`);
+    }
+    return sh;
+  }
+
+  _linkGlProgram(vertGlsl, fragGlsl, label) {
+    const gl = this.gl;
+    if (!gl) return { program: null, uboCount: 0, samplerLocs: [] };
+    const vs = this._compileGlShader(gl.VERTEX_SHADER, vertGlsl, `${label}:vert`);
+    const fs = this._compileGlShader(gl.FRAGMENT_SHADER, fragGlsl, `${label}:frag`);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(prog) || "unknown GLSL link error";
+      gl.deleteProgram(prog);
+      throw new Error(`WebGL2 program link failed (${label}):\n${log}`);
+    }
+
+    const uboCount = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORM_BLOCKS) || 0;
+    for (let i = 0; i < uboCount; i += 1) {
+      gl.uniformBlockBinding(prog, i, i);
+    }
+
+    const samplerLocs = [];
+    const uniformCount = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS) || 0;
+    gl.useProgram(prog);
+    for (let i = 0; i < uniformCount; i += 1) {
+      const info = gl.getActiveUniform(prog, i);
+      if (info && info.type === gl.SAMPLER_2D) {
+        const loc = gl.getUniformLocation(prog, info.name);
+        if (loc !== null) {
+          gl.uniform1i(loc, samplerLocs.length);
+          samplerLocs.push(loc);
+        }
+      }
+    }
+    const firstInstLoc = gl.getUniformLocation(prog, "naga_vs_first_instance");
+    gl.useProgram(null);
+    return { program: prog, uboCount, samplerLocs, firstInstLoc };
+  }
+
+  _compileShader(name, targetCode, spvHash, spvBytes, manifestJson) {
+    if (spvBytes.byteLength < 20 || spvBytes.byteLength % 4 !== 0) {
+      throw new Error(`Invalid SPIR-V byte length for shader '${name}': ${spvBytes.byteLength}`);
+    }
+    const dv = new DataView(spvBytes.buffer, spvBytes.byteOffset, spvBytes.byteLength);
+    const magic = dv.getUint32(0, true);
+    if (magic !== 0x07230203) {
+      throw new Error(`Invalid SPIR-V magic for shader '${name}': 0x${magic.toString(16)}`);
+    }
+    const manifest = manifestJson ? JSON.parse(manifestJson) : {};
+    const stages = manifest.stages ?? manifest.entry_points ?? [];
+    const vertEntry = stages.find((s) => s.stage === "vertex")?.name ?? "vert";
+    const fragEntry = stages.find((s) => s.stage === "fragment")?.name ?? "frag";
+
+    const vRes = this.naga.spvToGlsl(spvBytes, "vertex", vertEntry);
+    if (!vRes.ok) {
+      throw new Error(`Naga SPIR-V -> GLSL ES 300 vertex failed for '${name}': ${vRes.error}`);
+    }
+    const fRes = this.naga.spvToGlsl(spvBytes, "fragment", fragEntry);
+    if (!fRes.ok) {
+      throw new Error(`Naga SPIR-V -> GLSL ES 300 fragment failed for '${name}': ${fRes.error}`);
+    }
+
+    // Grout portable shaders emit WebGPU/OpenGL Y-up NDC (`+1` = top, `-1` = bottom); keep Naga's Z
+    // `[0,1] -> [-1,1]` clip-space remap while preserving Y orientation so WebGL2 matches WebGPU.
+    const vertGlsl = vRes.glsl.replace(
+      "gl_Position.yz = vec2(-gl_Position.y,",
+      "gl_Position.yz = vec2(gl_Position.y,",
+    );
+    const linked = this._linkGlProgram(vertGlsl, fRes.glsl, name);
+
+    return {
+      name,
+      target: targetCode === 1 ? "spirv64" : "spirv32",
+      spvHash: BigInt(spvHash),
+      spvByteLen: spvBytes.byteLength,
+      manifestJson,
+      manifest,
+      wgsl: `// Vertex (GLSL ES 300)\n${vertGlsl}\n// Fragment (GLSL ES 300)\n${fRes.glsl}`,
+      vertGlsl,
+      fragGlsl: fRes.glsl,
+      glProgram: linked.program,
+      firstInstLoc: linked.firstInstLoc,
+      vertEntry,
+      fragEntry,
+      replaceCount: 0,
+      alive: true,
+    };
+  }
+
+  clearRecordedCommands() {
+    this.recordedCommands.length = 0;
+    this.drawCount = 0;
+    this.dispatchCount = 0;
+    this.scissorCount = 0;
+    this.textureRegionWrites = 0;
+  }
+
+  capabilityHandlers(getBuffer, onBuffer) {
+    return {
+      registerShader: (nameU8, targetCode, spvHash, spvU8, manifestU8) => {
+        captureSliceBuffer(spvU8, onBuffer);
+        const name = decodeUtf8(nameU8);
+        const spvBytes = spvU8.slice();
+        const manifestJson = decodeUtf8(manifestU8);
+        const rec = this._compileShader(name, targetCode >>> 0, spvHash, spvBytes, manifestJson);
+        const id = this.nextShaderId++;
+        rec.id = id;
+        this.shaders.set(id, rec);
+        return id;
+      },
+
+      replaceShader: (handle, spvHash, spvU8, manifestU8) => {
+        captureSliceBuffer(spvU8, onBuffer);
+        const existing = this.shaders.get(handle >>> 0);
+        if (!existing || !existing.alive) return 0;
+        const spvBytes = spvU8.slice();
+        const manifestJson = decodeUtf8(manifestU8);
+        const updated = this._compileShader(
+          existing.name,
+          existing.target === "spirv64" ? 1 : 0,
+          spvHash,
+          spvBytes,
+          manifestJson,
+        );
+        if (this.gl && existing.glProgram) {
+          this.gl.deleteProgram(existing.glProgram);
+        }
+        updated.id = existing.id;
+        updated.replaceCount = existing.replaceCount + 1;
+        this.shaders.set(existing.id, updated);
+        return 1;
+      },
+
+      destroyShader: (handle) => {
+        const s = this.shaders.get(handle >>> 0);
+        if (s) {
+          s.alive = false;
+          if (this.gl && s.glProgram) {
+            this.gl.deleteProgram(s.glProgram);
+            s.glProgram = null;
+          }
+        }
+      },
+
+      createBuffer: (sizeBytes, usage) => {
+        const alignedSize = Math.max(16, Math.ceil((sizeBytes >>> 0) / 16) * 16);
+        const id = this.nextBufferId++;
+        let glBuffer = null;
+        if (this.gl) {
+          glBuffer = this.gl.createBuffer();
+          this.gl.bindBuffer(this.gl.UNIFORM_BUFFER, glBuffer);
+          this.gl.bufferData(this.gl.UNIFORM_BUFFER, alignedSize, this.gl.DYNAMIC_DRAW);
+          this.gl.bindBuffer(this.gl.UNIFORM_BUFFER, null);
+        }
+        this.buffers.set(id, {
+          id,
+          sizeBytes: sizeBytes >>> 0,
+          alignedSize,
+          usage: usage >>> 0,
+          glBuffer,
+          writeCount: 0,
+          bytesWritten: 0,
+          alive: true,
+        });
+        return id;
+      },
+
+      writeBuffer: (handle, offset, dataU8) => {
+        captureSliceBuffer(dataU8, onBuffer);
+        const buf = this.buffers.get(handle >>> 0);
+        if (!buf || !buf.alive) return;
+        const len = dataU8.byteLength;
+        buf.writeCount += 1;
+        buf.bytesWritten += len;
+        if (this.gl && buf.glBuffer && len > 0) {
+          this.gl.bindBuffer(this.gl.UNIFORM_BUFFER, buf.glBuffer);
+          this.gl.bufferSubData(this.gl.UNIFORM_BUFFER, offset >>> 0, dataU8);
+          this.gl.bindBuffer(this.gl.UNIFORM_BUFFER, null);
+        } else if (!this.gl) {
+          this.lastBufferWrite = dataU8.slice();
+        }
+      },
+
+      destroyBuffer: (handle) => {
+        const buf = this.buffers.get(handle >>> 0);
+        if (buf) {
+          buf.alive = false;
+          if (this.gl && buf.glBuffer) {
+            this.gl.deleteBuffer(buf.glBuffer);
+            buf.glBuffer = null;
+          }
+        }
+      },
+
+      createTexture: (descPtr) => {
+        const buf = getBuffer();
+        const dv = new DataView(buf, descPtr >>> 0, 20);
+        const width = Math.max(1, dv.getUint32(0, true));
+        const height = Math.max(1, dv.getUint32(4, true));
+        const fmtCode = dv.getUint8(8);
+        const usage = dv.getUint32(12, true);
+        const mipLevels = Math.max(1, dv.getUint32(16, true));
+        const format = TEXTURE_FORMATS[fmtCode] ?? "rgba8unorm";
+        const id = this.nextTextureId++;
+        let glTexture = null;
+        if (this.gl) {
+          const gl = this.gl;
+          glTexture = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, glTexture);
+          const internalFmt = format === "r8unorm" ? gl.R8 : gl.RGBA8;
+          gl.texStorage2D(gl.TEXTURE_2D, mipLevels, internalFmt, width, height);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+        }
+        this.textures.set(id, { id, width, height, format, usage, mipLevels, glTexture, alive: true });
+        return id;
+      },
+
+      writeTexture: (handle, width, height, pixelsU8) => {
+        captureSliceBuffer(pixelsU8, onBuffer);
+        const tex = this.textures.get(handle >>> 0);
+        if (!tex || !tex.alive) return;
+        if (this.gl && tex.glTexture && pixelsU8.byteLength > 0) {
+          const gl = this.gl;
+          const glFmt = tex.format === "r8unorm" ? gl.RED : gl.RGBA;
+          gl.bindTexture(gl.TEXTURE_2D, tex.glTexture);
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width >>> 0, height >>> 0, glFmt, gl.UNSIGNED_BYTE, pixelsU8);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+        }
+      },
+
+      writeTextureRegion: (handle, x, y, width, height, bytesPerRow, pixelsU8) => {
+        captureSliceBuffer(pixelsU8, onBuffer);
+        const tex = this.textures.get(handle >>> 0);
+        if (!tex || !tex.alive) return;
+        this.textureRegionWrites += 1;
+        if (!this.gl) {
+          this.recordedCommands.push({
+            kind: "write_texture_region",
+            handle: handle >>> 0,
+            x: x >>> 0,
+            y: y >>> 0,
+            width: width >>> 0,
+            height: height >>> 0,
+            bytesPerRow: bytesPerRow >>> 0,
+            byteLength: pixelsU8.byteLength,
+          });
+        }
+        if (this.gl && tex.glTexture && pixelsU8.byteLength > 0 && width > 0 && height > 0) {
+          const gl = this.gl;
+          const isR8 = tex.format === "r8unorm";
+          const bpp = isR8 ? 1 : 4;
+          const glFmt = isR8 ? gl.RED : gl.RGBA;
+          const rowPixels = bytesPerRow > 0 ? Math.floor((bytesPerRow >>> 0) / bpp) : 0;
+          gl.bindTexture(gl.TEXTURE_2D, tex.glTexture);
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, rowPixels === (width >>> 0) ? 0 : rowPixels);
+          gl.texSubImage2D(
+            gl.TEXTURE_2D,
+            0,
+            x >>> 0,
+            y >>> 0,
+            width >>> 0,
+            height >>> 0,
+            glFmt,
+            gl.UNSIGNED_BYTE,
+            pixelsU8,
+          );
+          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+        }
+      },
+
+      destroyTexture: (handle) => {
+        const tex = this.textures.get(handle >>> 0);
+        if (tex) {
+          tex.alive = false;
+          if (this.gl && tex.glTexture) {
+            this.gl.deleteTexture(tex.glTexture);
+            tex.glTexture = null;
+          }
+        }
+      },
+
+      createSampler: (packed) => {
+        const id = this.nextSamplerId++;
+        const minFilter = FILTER_MODES[packed & 0xff] ?? "linear";
+        const magFilter = FILTER_MODES[(packed >>> 8) & 0xff] ?? "linear";
+        const addressU = ADDRESS_MODES[(packed >>> 16) & 0xff] ?? "clamp-to-edge";
+        const addressV = ADDRESS_MODES[(packed >>> 24) & 0xff] ?? "clamp-to-edge";
+        let glSampler = null;
+        if (this.gl) {
+          const gl = this.gl;
+          const mapWrap = (m) =>
+            m === "repeat" ? gl.REPEAT : m === "mirror-repeat" ? gl.MIRRORED_REPEAT : gl.CLAMP_TO_EDGE;
+          glSampler = gl.createSampler();
+          gl.samplerParameteri(glSampler, gl.TEXTURE_MIN_FILTER, minFilter === "nearest" ? gl.NEAREST : gl.LINEAR);
+          gl.samplerParameteri(glSampler, gl.TEXTURE_MAG_FILTER, magFilter === "nearest" ? gl.NEAREST : gl.LINEAR);
+          gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_S, mapWrap(addressU));
+          gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_T, mapWrap(addressV));
+        }
+        this.samplers.set(id, { id, minFilter, magFilter, addressU, addressV, glSampler, alive: true });
+        return id;
+      },
+
+      destroySampler: (handle) => {
+        const s = this.samplers.get(handle >>> 0);
+        if (s) {
+          s.alive = false;
+          if (this.gl && s.glSampler) {
+            this.gl.deleteSampler(s.glSampler);
+            s.glSampler = null;
+          }
+        }
+      },
+
+      createRenderPipeline: (descPtr) => {
+        const buf = getBuffer();
+        const dv = new DataView(buf, descPtr >>> 0, 12);
+        const shaderId = dv.getUint32(0, true);
+        const topoCode = dv.getUint8(5);
+        const blendCode = dv.getUint8(6);
+        const cullCode = dv.getUint8(7);
+        const shader = this.shaders.get(shaderId);
+        if (!shader || !shader.alive) {
+          throw new Error(`createRenderPipeline (WebGL2): invalid shader handle ${shaderId}`);
+        }
+        const id = this.nextPipelineId++;
+        const topology = TOPOLOGIES[topoCode] ?? "triangle-list";
+        const cullMode = CULL_MODES[cullCode] ?? "none";
+        this.pipelines.set(id, {
+          id,
+          shaderId,
+          isCompute: false,
+          topology,
+          blendCode,
+          cullMode,
+          glProgram: shader.glProgram,
+          firstInstLoc: shader.firstInstLoc,
+          alive: true,
+        });
+        return id;
+      },
+
+      createComputePipeline: () => {
+        throw new Error("Compute pipelines are not supported on the WebGL2 fallback backend");
+      },
+
+      destroyPipeline: (handle) => {
+        const p = this.pipelines.get(handle >>> 0);
+        if (p) p.alive = false;
+      },
+
+      createBindGroup: (setIndex, entriesPtrOrPair, maybeLen) => {
+        const [entriesPtr, entriesLen] = Array.isArray(entriesPtrOrPair)
+          ? entriesPtrOrPair
+          : [entriesPtrOrPair, maybeLen];
+        const buf = getBuffer();
+        const count = entriesLen >>> 0;
+        const entries = [];
+        const base = entriesPtr >>> 0;
+        for (let i = 0; i < count; i += 1) {
+          const dv = new DataView(buf, base + i * 20, 20);
+          entries.push({
+            binding: dv.getUint32(0, true),
+            kind: dv.getUint8(4),
+            resourceId: dv.getUint32(8, true),
+            offset: dv.getUint32(12, true),
+            size: dv.getUint32(16, true),
+          });
+        }
+        const id = this.nextBindGroupId++;
+        this.bindGroups.set(id, { id, setIndex: setIndex >>> 0, entries, alive: true });
+        return id;
+      },
+
+      destroyBindGroup: (handle) => {
+        const bg = this.bindGroups.get(handle >>> 0);
+        if (bg) bg.alive = false;
+      },
+
+      surfaceWidth: () => (this.windowHost ? this.windowHost.fbWidth : 960) >>> 0,
+      surfaceHeight: () => (this.windowHost ? this.windowHost.fbHeight : 540) >>> 0,
+
+      beginRenderPass: (descPtr) => {
+        const buf = getBuffer();
+        const dv = new DataView(buf, descPtr >>> 0, 24);
+        const target = dv.getUint32(0, true);
+        const loadOp = dv.getUint8(4) === 1 ? "load" : "clear";
+        const storeOp = dv.getUint8(5) === 1 ? "discard" : "store";
+        const r = dv.getFloat32(8, true);
+        const g = dv.getFloat32(12, true);
+        const b = dv.getFloat32(16, true);
+        const a = dv.getFloat32(20, true);
+        this.lastClearColor = [r, g, b, a];
+        if (!this.gl) {
+          this.recordedCommands.push({ kind: "begin_render_pass", target, loadOp, storeOp, clear: [r, g, b, a] });
+          return;
+        }
+        const gl = this.gl;
+        const fbW = this.windowHost ? this.windowHost.fbWidth : gl.drawingBufferWidth;
+        const fbH = this.windowHost ? this.windowHost.fbHeight : gl.drawingBufferHeight;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, fbW, fbH);
+        gl.disable(gl.SCISSOR_TEST);
+        if (loadOp === "clear") {
+          gl.clearColor(r, g, b, a);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+      },
+
+      setPipeline: (pipeId) => {
+        this._activePipelineId = pipeId >>> 0;
+        if (!this.gl) {
+          this.recordedCommands.push({ kind: "set_pipeline", pipeId: this._activePipelineId });
+          return;
+        }
+        const pipe = this.pipelines.get(this._activePipelineId);
+        if (!pipe?.glProgram) return;
+        const gl = this.gl;
+        gl.useProgram(pipe.glProgram);
+        if (this._emptyVao) gl.bindVertexArray(this._emptyVao);
+        if (pipe.blendCode === 1) {
+          gl.enable(gl.BLEND);
+          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        } else if (pipe.blendCode === 2) {
+          gl.enable(gl.BLEND);
+          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
+        } else if (pipe.blendCode === 3) {
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        } else {
+          gl.disable(gl.BLEND);
+        }
+        if (pipe.cullMode === "none") {
+          gl.disable(gl.CULL_FACE);
+        } else {
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(pipe.cullMode === "front" ? gl.FRONT : gl.BACK);
+        }
+      },
+
+      setBindGroup: (setIndex, bgId) => {
+        const id = bgId >>> 0;
+        if (!this.gl) {
+          this.recordedCommands.push({ kind: "set_bind_group", setIndex: setIndex >>> 0, bgId: id });
+          return;
+        }
+        const bg = this.bindGroups.get(id);
+        if (!bg) return;
+        const gl = this.gl;
+        let uboSlot = 0;
+        let texSlot = 0;
+        let sampSlot = 0;
+        for (const e of bg.entries) {
+          if (e.kind === 0) {
+            const buf = this.buffers.get(e.resourceId);
+            if (buf?.glBuffer) {
+              const sz = e.size > 0 ? e.size : buf.alignedSize - e.offset;
+              gl.bindBufferRange(gl.UNIFORM_BUFFER, uboSlot, buf.glBuffer, e.offset, sz);
+              uboSlot += 1;
+            }
+          } else if (e.kind === 2) {
+            const tex = this.textures.get(e.resourceId);
+            if (tex?.glTexture) {
+              gl.activeTexture(gl.TEXTURE0 + texSlot);
+              gl.bindTexture(gl.TEXTURE_2D, tex.glTexture);
+              texSlot += 1;
+            }
+          } else if (e.kind === 3) {
+            const samp = this.samplers.get(e.resourceId);
+            if (samp?.glSampler) {
+              gl.bindSampler(sampSlot, samp.glSampler);
+              sampSlot += 1;
+            }
+          }
+        }
+      },
+
+      setPushConstants: (offset, dataU8) => {
+        captureSliceBuffer(dataU8, onBuffer);
+        if (!this.gl) {
+          this.recordedCommands.push({ kind: "set_push_constants", offset: offset >>> 0, len: dataU8.byteLength });
+        }
+      },
+
+      setVertexBuffer: (slot, bufId, offset) => {
+        if (!this.gl) {
+          this.recordedCommands.push({ kind: "set_vertex_buffer", slot: slot >>> 0, bufId: bufId >>> 0, offset: offset >>> 0 });
+        }
+      },
+
+      setScissorRect: (x, y, width, height) => {
+        const sx = x >>> 0;
+        const sy = y >>> 0;
+        const sw = width >>> 0;
+        const sh = height >>> 0;
+        this.scissorCount += 1;
+        if (!this.gl) {
+          this.recordedCommands.push({ kind: "set_scissor_rect", x: sx, y: sy, width: sw, height: sh });
+          return;
+        }
+        const gl = this.gl;
+        const fbW = this.windowHost ? this.windowHost.fbWidth : gl.drawingBufferWidth;
+        const fbH = this.windowHost ? this.windowHost.fbHeight : gl.drawingBufferHeight;
+        const cx = Math.min(sx, fbW);
+        const cy = Math.min(sy, fbH);
+        const cw = Math.min(sw, Math.max(0, fbW - cx));
+        const ch = Math.min(sh, Math.max(0, fbH - cy));
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(cx, Math.max(0, fbH - cy - ch), cw, ch);
+      },
+
+      draw: (vc, ic, fv, fi) => {
+        this.drawCount += 1;
+        if (!this.gl) {
+          this.recordedCommands.push({
+            kind: "draw",
+            vertexCount: vc >>> 0,
+            instanceCount: ic >>> 0,
+            firstVertex: fv >>> 0,
+            firstInstance: fi >>> 0,
+          });
+          return;
+        }
+        const pipe = this.pipelines.get(this._activePipelineId);
+        if (!pipe) return;
+        if (pipe.firstInstLoc !== null && pipe.firstInstLoc !== undefined) {
+          this.gl.uniform1ui(pipe.firstInstLoc, fi >>> 0);
+        }
+        const mode = this._glTopology(pipe.topology);
+        this.gl.drawArraysInstanced(mode, fv >>> 0, vc >>> 0, Math.max(1, ic >>> 0));
+      },
+
+      endRenderPass: () => {
+        if (!this.gl) {
+          this.recordedCommands.push({ kind: "end_render_pass" });
+          return;
+        }
+        this.gl.disable(this.gl.SCISSOR_TEST);
+      },
+
+      beginComputePass: () => {},
+      dispatch: () => {},
+      endComputePass: () => {},
+    };
+  }
+}
+
+/**
+ * Complete Layer 2 WebGPU / WebGL2 + `EnvBuilder` + `HookRegistry` host for loading `demo_mod.wasm` and `ui_demo_mod.wasm`.
  */
 export class TessWebHost {
-  constructor({ naga, device = null, context = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
+  constructor({ naga, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
     this.naga = naga;
+    this.backend = backend;
     this.ecs = new JsEcsWorld(1);
     this.window = new BrowserWindowHost({ width, height, canvas });
-    this.gfx = new WebGpuGfxHost({
-      naga,
-      device,
-      context,
-      surfaceFormat,
-      windowHost: this.window,
-    });
+    this.gfx =
+      backend === "webgl2"
+        ? new WebGl2GfxHost({ naga, gl, windowHost: this.window })
+        : new WebGpuGfxHost({
+            naga,
+            device,
+            context,
+            surfaceFormat,
+            windowHost: this.window,
+          });
     this.hooks = new HookRegistry();
     this.hooks.definePoint("demo.energy", { input: "i32", output: "i32" });
     this.guest = null;
@@ -1190,11 +1807,12 @@ export class TessWebHost {
     this.abi = null;
     this.embeddedShaders = [];
     this.wgslByShader = new Map();
+    this.glslByShader = new Map();
   }
 
-  static async create({ nagaUrlOrBytes = "./naga.wasm", device = null, context = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
+  static async create({ nagaUrlOrBytes = "./naga.wasm", backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
     const naga = await NagaBridge.load(nagaUrlOrBytes);
-    return new TessWebHost({ naga, device, context, surfaceFormat, canvas, width, height });
+    return new TessWebHost({ naga, backend, device, context, gl, surfaceFormat, canvas, width, height });
   }
 
   buildEnv({ denyCaps = [], mockCaps = [] } = {}) {
@@ -1237,12 +1855,25 @@ export class TessWebHost {
     this.abi = readAbiManifest(wasmBytes);
     this.embeddedShaders = readShadersSection(wasmBytes);
     this.wgslByShader.clear();
+    this.glslByShader.clear();
     for (const sh of this.embeddedShaders) {
       const res = this.naga.spvToWgsl(sh.spirvBytes);
-      if (!res.ok) {
+      if (res.ok) {
+        this.wgslByShader.set(sh.name, res.wgsl);
+      } else if (this.backend !== "webgl2") {
         throw new Error(`Embedded shader '${sh.name}' failed WGSL translation: ${res.error}`);
       }
-      this.wgslByShader.set(sh.name, res.wgsl);
+      if (this.backend === "webgl2") {
+        const stages = sh.manifest?.stages ?? sh.manifest?.entry_points ?? [];
+        const vertEntry = stages.find((s) => s.stage === "vertex")?.name ?? "vert";
+        const fragEntry = stages.find((s) => s.stage === "fragment")?.name ?? "frag";
+        const vRes = this.naga.spvToGlsl(sh.spirvBytes, "vertex", vertEntry);
+        const fRes = this.naga.spvToGlsl(sh.spirvBytes, "fragment", fragEntry);
+        if (!vRes.ok || !fRes.ok) {
+          throw new Error(`Embedded shader '${sh.name}' failed GLSL ES 300 translation: ${vRes.error || fRes.error}`);
+        }
+        this.glslByShader.set(sh.name, `// Vertex (GLSL ES 300)\n${vRes.glsl}\n// Fragment (GLSL ES 300)\n${fRes.glsl}`);
+      }
     }
 
     const builder = this.buildEnv(envOptions);

@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: grout-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TESS_TOOLCHAIN: latest
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+          - target: macos-aarch64
+            os: macos-latest
+
+    steps:
+      - name: Checkout grout
+        uses: actions/checkout@v4
+        with:
+          path: grout
+
+      - name: Checkout slate
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/slate
+          path: slate
+
+      - name: Setup Node.js (web-host WebGPU & WebGL2 smoke tests)
+        if: matrix.target == 'linux-x86_64'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Tess toolchain via tessup
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TESSUP_TOOLCHAIN: ${{ env.TESS_TOOLCHAIN }}
+        run: |
+          (curl -fsSL https://tess-lang.dev/install.sh || curl -fsSL https://raw.githubusercontent.com/tess-lang/tessup/main/scripts/install.sh) | sh -s -- --no-modify-path --version "$TESSUP_TOOLCHAIN"
+          echo "$HOME/.tess/bin" >> "$GITHUB_PATH"
+          "$HOME/.tess/bin/tess" version
+
+      - name: Format check, typecheck, native, wasm32 & .so reload tests
+        shell: bash
+        working-directory: grout
+        run: |
+          tess build fmt-check
+          tess build check
+          tess build test-native
+          tess build test-wasm
+          tess build test-native-so
+          tess build test-glfw
+
+      - name: WebGPU & WebGL2 web-host smoke tests (Linux x86_64)
+        if: matrix.target == 'linux-x86_64'
+        shell: bash
+        working-directory: grout
+        run: tess build test-web-host

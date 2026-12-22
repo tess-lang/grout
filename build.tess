@@ -403,21 +403,13 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
     defer d_idx.deinit ()
     copyIfStale ctx (s_idx.slice ()) (d_idx.slice ())
 
-    ;; Stage an optional system TrueType font for crisp WebGPU UI text rendering.
-    font_candidates = local (array 4 (ptr 'Constant slice U8)) [
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
-        "/System/Library/Fonts/Supplemental/Arial.ttf"
-    ]
+    ;; Stage Slate's bundled IBM Plex Sans font for optional runtime font-swap verification.
+    bundled_font_src = local ctx.path "../slate/assets/fonts/IBMPlexSans-Regular.ttf"
+    defer bundled_font_src.deinit ()
     d_font = local ctx.outPath "web-host/ui-font.ttf"
     defer d_font.deinit ()
-    fi = local USize 0
-    while fi < 4.
-        when /fs/exists R font_candidates[fi].
-            copyIfStale ctx font_candidates[fi] (d_font.slice ())
-            break
-        fi <- fi + 1
+    when /fs/exists R (bundled_font_src.slice ()).
+        copyIfStale ctx (bundled_font_src.slice ()) (d_font.slice ())
 
 private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
     ctx.log "Running native trusted-plugin parity test directly on examples/web-host/demo_mod.tess"
