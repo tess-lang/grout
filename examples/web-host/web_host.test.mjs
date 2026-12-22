@@ -225,11 +225,11 @@ public shader_words = fun () -> U32.
       "utf8",
     );
 
-    execFileSync(
-      resolveTessBin(),
-      ["build", "--no-build-script", "--target=wasm32", "--stdlib-root", stdDir, "-o", outWasm, srcPath],
-      { cwd: groutDir, stdio: "pipe" },
-    );
+    const resolvedStdDir = process.env.TESS_STDLIB_ROOT || (fs.existsSync(stdDir) ? stdDir : null);
+    const buildArgs = ["build", "--no-build-script", "--target=wasm32"];
+    if (resolvedStdDir) buildArgs.push("--stdlib-root", resolvedStdDir);
+    buildArgs.push("-o", outWasm, srcPath);
+    execFileSync(resolveTessBin(), buildArgs, { cwd: groutDir, stdio: "pipe" });
 
     const compBytes = fs.readFileSync(outWasm);
     const shaders = readShadersSection(compBytes);

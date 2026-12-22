@@ -483,6 +483,9 @@ private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.arg "--test"
     cmd.arg (test_p.slice ())
     cmd.setEnv "TESS_BIN" (ctx.compiler ())
+    std_root = ctx.stdlibRoot ()
+    when std_root.len > 0.
+        cmd.setEnv "TESS_STDLIB_ROOT" std_root
     cmd.setCwd (ctx.rootDir ())
     ctx.runChecked @cmd "WebGPU host smoke tests failed"
 
