@@ -58,11 +58,35 @@ jobs:
           repository: tess-lang/granite
           path: granite
 
+      - name: Checkout tess-lang.dev (naga-wasm for web-host smoke tests)
+        if: matrix.target == 'linux-x86_64'
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/tess-lang.dev
+          path: tess-lang.dev
+
       - name: Setup Node.js (web-host WebGPU & WebGL2 smoke tests)
         if: matrix.target == 'linux-x86_64'
         uses: actions/setup-node@v4
         with:
           node-version: '24'
+
+      - name: Setup Rust (wasm32-unknown-unknown for naga-wasm)
+        if: matrix.target == 'linux-x86_64'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust naga-wasm build
+        if: matrix.target == 'linux-x86_64'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tess-lang.dev/deps/naga-wasm -> target
+
+      - name: Build naga.wasm (SPIR-V -> WGSL/GLSL ES 300 translator)
+        if: matrix.target == 'linux-x86_64'
+        shell: bash
+        run: cargo build --manifest-path tess-lang.dev/deps/naga-wasm/Cargo.toml --target wasm32-unknown-unknown --release --lib
 
       - name: Install Tess toolchain via tessup
         shell: bash

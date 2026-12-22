@@ -89,6 +89,8 @@ private compileGlfwObj = fun
 private buildGlfw = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
     lib_file = local ctx.outPath "lib/libglfw.a"
     defer lib_file.deinit ()
+    dylib_file = local ctx.outPath "lib/libglfw.dylib"
+    defer dylib_file.deinit ()
     hdr_file = local ctx.outPath "include/GLFW/glfw3.h"
     defer hdr_file.deinit ()
     src_hdr = local ctx.path "deps/glfw/include/GLFW/glfw3.h"
@@ -98,8 +100,14 @@ private buildGlfw = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nativ
     build_src = local ctx.path "build.tess"
     defer build_src.deinit ()
 
+    host_os = /host/os ()
     ins = local [src_hdr.slice (), src_init.slice (), build_src.slice ()]
-    when /fs/exists R (hdr_file.slice ()) and not ctx.isStaleOne (lib_file.slice ()) ins[0 ..< 3].
+    dylib_ok = host_os != .macos or /fs/exists R (dylib_file.slice ())
+    when
+        /fs/exists R (hdr_file.slice ())
+        dylib_ok
+        not ctx.isStaleOne (lib_file.slice ()) ins[0 ..< 3]
+    .
         return
 
     ctx.log "Building vendored GLFW 3.4 static library -> grout/tess-out/lib/libglfw.a"
@@ -134,7 +142,6 @@ private buildGlfw = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nativ
             k <- k + 1
         objs.deinit ()
 
-    host_os = /host/os ()
     ci = local USize 0
     while ci < 13.
         compileGlfwObj ctx host_os (glfw_inc.slice ()) (glfw_src_dir.slice ()) (x11_dir.slice ()) (wl_dir.slice ()) (wlp_dir.slice ()) (obj_dir.slice ()) glfw_common_srcs[ci] @objs
@@ -165,6 +172,31 @@ private buildGlfw = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nativ
         car.arg (objs[oi].slice ())
         oi <- oi + 1
     ctx.runChecked @car "failed to archive vendored libglfw.a"
+
+    ;; On macOS, also link a self-contained `libglfw.dylib` against Apple system frameworks so
+    ;; `tess build -L <lib_dir> -l glfw` resolves Cocoa/IOKit/CoreFoundation/ObjC symbols directly.
+    when host_os == .macos.
+        cdyl = local (/process/Command R).init (ctx.resolveCc ())
+        defer cdyl.deinit ()
+        cdyl.arg "-dynamiclib"
+        cdyl.arg "-install_name"
+        cdyl.arg (dylib_file.slice ())
+        oi2 = local USize 0
+        while oi2 < objs.len ().
+            cdyl.arg (objs[oi2].slice ())
+            oi2 <- oi2 + 1
+        cdyl.arg "-framework"
+        cdyl.arg "Cocoa"
+        cdyl.arg "-framework"
+        cdyl.arg "IOKit"
+        cdyl.arg "-framework"
+        cdyl.arg "CoreFoundation"
+        cdyl.arg "-framework"
+        cdyl.arg "QuartzCore"
+        cdyl.arg "-lobjc"
+        cdyl.arg "-o"
+        cdyl.arg (dylib_file.slice ())
+        ctx.runChecked @cdyl "failed to link vendored macOS libglfw.dylib"
 
     glfw_hdr_src = local ctx.path "deps/glfw/include/GLFW"
     defer glfw_hdr_src.deinit ()
