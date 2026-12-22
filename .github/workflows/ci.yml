@@ -40,6 +40,24 @@ jobs:
           repository: tess-lang/slate
           path: slate
 
+      - name: Checkout tess (manifest dep of grout)
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/tess
+          path: tess
+
+      - name: Checkout mica (transitive manifest dep of tess)
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/mica
+          path: mica
+
+      - name: Checkout granite (transitive manifest dep of tess)
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/granite
+          path: granite
+
       - name: Setup Node.js (web-host WebGPU & WebGL2 smoke tests)
         if: matrix.target == 'linux-x86_64'
         uses: actions/setup-node@v4
