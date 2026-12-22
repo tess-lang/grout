@@ -99,6 +99,42 @@ public ui_click_count = fun () -> U32 with [/mem/Read 'Shared].
 public ui_text_len = fun () -> U32 with [/mem/Read 'Shared].
     /instr/castWrap U32 (g_text.len ())
 
+private formatCountLabel = fun
+    prefix: ptr 'Constant slice U8
+    n_in: U32
+    buf: ptr $Rb slice U8
+-> ptr Rb slice U8 with [/mem/ReadWrite Rb].
+    pos = local USize 0
+    pi = local USize 0
+    while pi < prefix.len and pos < buf.len.
+        buf[pos] <- prefix[pi]
+        pos <- pos + 1
+        pi <- pi + 1
+    when pos + 2 < buf.len.
+        buf[pos] <- ' '
+        buf[pos + 1] <- '('
+        pos <- pos + 2
+        if n_in == 0.
+            when pos < buf.len.
+                buf[pos] <- '0'
+                pos <- pos + 1
+        else
+            tmp = local [U8 0] ** 12
+            dn = local USize 0
+            v = local n_in
+            while v > 0 and dn < 12.
+                tmp[dn] <- /instr/castWrap U8 ('0' + (v % 10))
+                dn <- dn + 1
+                v <- v / 10
+            while dn > 0 and pos < buf.len.
+                dn <- dn - 1
+                buf[pos] <- tmp[dn]
+                pos <- pos + 1
+        when pos < buf.len.
+            buf[pos] <- ')'
+            pos <- pos + 1
+    buf[0 ..< pos]
+
 private buildShowcaseUi = fun () -> () with [
     sc/Ui
     /mem/ReadWrite 'Shared
@@ -107,104 +143,124 @@ private buildShowcaseUi = fun () -> () with [
 ].
     sheet = if g_dark_theme. sc/StyleSheetId.default else sc/StyleSheetId.light
     dir : sc/Direction = if g_rtl. .rtl else .ltr
-    sc/withStyleSheet sheet. fun ().
+    card_shadow : opt sc/ShadowDesc = if g_checked.
+        {
+            .color = sc/rgba 0.0 0.0 0.0 0.32
+            .offset = [0.0, 6.0]
+            .blur = 14.0
+        }
+    else
+        null
+    inc_buf = local [U8 0] ** 32
+    inc_label = formatCountLabel "Increment" g_clicks inc_buf[0 ..< 32]
+
+    _ = sc/withStyleSheet sheet. fun ().
         sc/withDirection dir. fun ().
-            sc/withTextStyle sc/TextStylePatch{ .font_id = g_ui_font }. fun ().
-                sc/col sc/BoxDesc{
+            sc/withTextStyle { .font_id = g_ui_font }. fun ().
+                sc/col {
                     .class = sc/class_panel
                     .sizing = sc/grow2 ()
-                    .style = sc/StylePatch{
-                        .padding = sc/pad 16.0
-                        .gap = 12.0
-                    }
+                    .style = { .padding = sc/pad 16.0, .gap = 12.0 }
                 }. fun ().
                     ;; Header toolbar with theme, direction, and counter controls.
-                    sc/row sc/BoxDesc{
+                    sc/row {
                         .class = sc/class_card
                         .sizing = sc/growW ()
                         .align_items = .center
                         .justify = .space_between
-                        .style = sc/StylePatch{ .padding = sc/padXY 14.0 10.0, .gap = 10.0 }
+                        .style = {
+                            .padding = sc/padXY 14.0 10.0
+                            .gap = 10.0
+                            .shadow = card_shadow
+                        }
                     }. fun ().
-                        _ = sw/label "Slate Portable UI Demo" sw/LabelDesc{ .class = sc/class_heading }
-                        sc/row sc/BoxDesc{ .style = sc/StylePatch{ .gap = 8.0 } }. fun ().
-                            btn_theme = sw/button (if g_dark_theme. "Theme: Dark" else "Theme: Light") sw/ButtonDesc{ .id = "btn_theme" }
+                        sw/label "Slate Portable UI Demo" { .class = sc/class_heading }
+                        sc/row { .style = { .gap = 8.0 } }. fun ().
+                            btn_theme = sw/button (if g_dark_theme. "Theme: Dark" else "Theme: Light") { .id = "btn_theme" }
                             when btn_theme.clicked.
                                 g_dark_theme <- not g_dark_theme
-                            btn_dir = sw/button (if g_rtl. "Dir: RTL" else "Dir: LTR") sw/ButtonDesc{ .id = "btn_dir" }
+                            btn_dir = sw/button (if g_rtl. "Dir: RTL" else "Dir: LTR") { .id = "btn_dir" }
                             when btn_dir.clicked.
                                 g_rtl <- not g_rtl
-                            btn_inc = sw/button "Increment" sw/ButtonDesc{ .id = "btn_inc", .class = sc/class_button_primary }
+                            btn_inc = sw/button inc_label { .id = "btn_inc", .class = sc/class_button_primary }
                             when btn_inc.clicked.
                                 g_clicks <- g_clicks + 1
 
                     ;; Main two-column split: controls card + scrollable list card.
-                    sc/row sc/BoxDesc{
+                    sc/row {
                         .sizing = sc/grow2 ()
-                        .style = sc/StylePatch{ .gap = 12.0 }
+                        .style = { .gap = 12.0 }
                     }. fun ().
                         ;; Left controls panel.
-                        sc/col sc/BoxDesc{
+                        sc/col {
                             .class = sc/class_card
                             .sizing = sc/sizing (sc/growWeight 1.2) (sc/grow ())
-                            .style = sc/StylePatch{ .padding = sc/pad 14.0, .gap = 10.0 }
+                            .style = {
+                                .padding = sc/pad 14.0
+                                .gap = 10.0
+                                .shadow = card_shadow
+                            }
                         }. fun ().
-                            sc/flow sc/BoxDesc{ .sizing = sc/growW () }. fun ().
-                                _ = sc/span "Portable " sc/SpanDesc{}
-                                sc/inlineBox sc/BoxDesc{
+                            sc/flow { .sizing = sc/growW () }. fun ().
+                                sc/span "Portable " {}
+                                sc/inlineBox {
                                     .class = sc/class_badge_ok
-                                    .style = sc/StylePatch{ .padding = sc/padXY 6.0 2.0 }
+                                    .style = { .padding = sc/padXY 6.0 2.0 }
                                 }. fun ().
-                                    _ = sc/text "SDF" sc/SpanDesc{}
-                                _ = sc/span " UI running over GroutGfx (WebGPU / WebGL2)." sc/SpanDesc{}
+                                    sc/text "SDF" {}
+                                sc/span " UI running over GroutGfx (WebGPU / WebGL2)." {}
 
                             chk = local g_checked
-                            _ = sw/checkbox "Enable live SDF shadows" @chk sw/CheckDesc{ .id = "chk_shadows" }
+                            sw/checkbox "Enable live SDF shadows" @chk { .id = "chk_shadows" }
                             g_checked <- chk
 
                             slv = local g_slider_val
-                            _ = sw/slider @slv sw/SliderDesc{
+                            sw/slider @slv {
                                 .id = "sl_intensity"
                                 .min_val = 0.0
                                 .max_val = 1.0
                                 .sizing = sc/sizing (sc/grow ()) (sc/fixed 24.0)
                             }
                             g_slider_val <- slv
-                            sw/progressBar g_slider_val sw/ProgressBarDesc{
+                            sw/progressBar g_slider_val {
                                 .sizing = sc/sizing (sc/grow ()) (sc/fixed 10.0)
                             }
 
-                            _ = sw/textInput @g_text sw/TextInputDesc{
+                            sw/textInput @g_text {
                                 .id = "ti_demo"
                                 .placeholder = "Type text..."
                                 .sizing = sc/growW ()
                             }
 
                             dd_sel = local g_dd_sel
-                            _ = sw/dropdown g_dd_opts[0 ..< 3] @dd_sel sw/DropdownDesc{ .id = "dd_mode" }
+                            sw/dropdown g_dd_opts[0 ..< 3] @dd_sel { .id = "dd_mode" }
                             g_dd_sel <- dd_sel
 
                         ;; Right scrollable list panel exercising hardware scissor clipping.
-                        sc/col sc/BoxDesc{
+                        sc/col {
                             .class = sc/class_card
                             .sizing = sc/grow2 ()
-                            .style = sc/StylePatch{ .padding = sc/pad 12.0, .gap = 8.0 }
+                            .style = {
+                                .padding = sc/pad 12.0
+                                .gap = 8.0
+                                .shadow = card_shadow
+                            }
                         }. fun ().
-                            _ = sw/label "Scrollable Scissor List" sw/LabelDesc{}
-                            _ = sw/scrollView sw/ScrollViewDesc{
+                            sw/label "Scrollable Scissor List" {}
+                            sw/scrollView {
                                 .id = "sv_items"
                                 .sizing = sc/sizing (sc/grow ()) (sc/fixed 160.0)
-                                .style = sc/StylePatch{ .gap = 6.0 }
+                                .style = { .gap = 6.0 }
                             }. fun ().
                                 i = local U32 0
                                 while i < 12.
                                     sc/idScope (U64 i). fun ().
-                                        sc/row sc/BoxDesc{
+                                        sc/row {
                                             .class = sc/class_panel
                                             .sizing = sc/growW ()
-                                            .style = sc/StylePatch{ .padding = sc/padXY 10.0 6.0 }
+                                            .style = { .padding = sc/padXY 10.0 6.0 }
                                         }. fun ().
-                                            _ = sw/label "Scrollable Row Item" sw/LabelDesc{}
+                                            sw/label "Scrollable Row Item" {}
                                     i <- i + 1
 
 ;;; Initialize the Slate UI context, portable `.spirv32` SDF renderer, and demo state.

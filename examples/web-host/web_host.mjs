@@ -366,6 +366,7 @@ export class BrowserWindowHost {
     };
     syncSize();
 
+    const mapDomButton = (btn) => (btn === 1 ? 2 : btn === 2 ? 1 : btn);
     const onPointerMove = (e) => {
       const rect = canvas.getBoundingClientRect();
       this.mouseX = e.clientX - rect.left;
@@ -373,18 +374,27 @@ export class BrowserWindowHost {
     };
     const onPointerDown = (e) => {
       onPointerMove(e);
-      if (e.button >= 0 && e.button < 8) {
-        this.mouseButtons |= 1 << e.button;
+      if (typeof canvas.setPointerCapture === "function") {
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch (_) {}
+      }
+      const mb = mapDomButton(e.button);
+      if (mb >= 0 && mb < 8) {
+        this.mouseButtons |= 1 << mb;
       }
     };
     const onPointerUp = (e) => {
-      if (e.button >= 0 && e.button < 8) {
-        this.mouseButtons &= ~(1 << e.button);
+      const mb = mapDomButton(e.button);
+      if (mb >= 0 && mb < 8) {
+        this.mouseButtons &= ~(1 << mb);
       }
     };
     const onWheel = (e) => {
-      this.scrollX += e.deltaX / 32.0;
-      this.scrollY += e.deltaY / 32.0;
+      const mult = e.deltaMode === 1 ? 24.0 : e.deltaMode === 2 ? 320.0 : 1.0;
+      this.scrollX += (e.deltaX * mult) / 32.0;
+      this.scrollY += (e.deltaY * mult) / 32.0;
+      e.preventDefault();
     };
     const onKeyDown = (e) => {
       const kc = domCodeToKeyCode(e.code);
@@ -395,7 +405,17 @@ export class BrowserWindowHost {
           this.keysPressed[kc] = 1;
         }
         this.keysDown[kc] = 1;
-        if (e.code === "Space" || e.code === "Tab" || e.code === "Backspace") {
+        if (
+          e.code === "Space" ||
+          e.code === "Tab" ||
+          e.code === "Backspace" ||
+          e.code === "ArrowUp" ||
+          e.code === "ArrowDown" ||
+          e.code === "PageUp" ||
+          e.code === "PageDown" ||
+          e.code === "Home" ||
+          e.code === "End"
+        ) {
           e.preventDefault();
         }
       }
@@ -436,10 +456,15 @@ export class BrowserWindowHost {
     add(canvas, "pointermove", onPointerMove);
     add(canvas, "pointerdown", onPointerDown);
     add(globalThis, "pointerup", onPointerUp);
-    add(canvas, "wheel", onWheel, { passive: true });
+    add(canvas, "wheel", onWheel, { passive: false });
     add(globalThis, "keydown", onKeyDown);
     add(globalThis, "keyup", onKeyUp);
     add(globalThis, "paste", onPaste);
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(() => syncSize());
+      ro.observe(canvas);
+      this._listeners.push(() => ro.disconnect());
+    }
   }
 
   detach() {
@@ -752,8 +777,12 @@ export class WebGpuGfxHost {
       },
 
       destroyShader: (handle) => {
-        const s = this.shaders.get(handle >>> 0);
-        if (s) s.alive = false;
+        const key = handle >>> 0;
+        const s = this.shaders.get(key);
+        if (s) {
+          s.alive = false;
+          this.shaders.delete(key);
+        }
       },
 
       createBuffer: (sizeBytes, usage) => {
@@ -794,10 +823,12 @@ export class WebGpuGfxHost {
       },
 
       destroyBuffer: (handle) => {
-        const buf = this.buffers.get(handle >>> 0);
+        const key = handle >>> 0;
+        const buf = this.buffers.get(key);
         if (buf) {
           buf.alive = false;
           buf.gpuBuffer?.destroy();
+          this.buffers.delete(key);
         }
       },
 
@@ -869,10 +900,12 @@ export class WebGpuGfxHost {
       },
 
       destroyTexture: (handle) => {
-        const tex = this.textures.get(handle >>> 0);
+        const key = handle >>> 0;
+        const tex = this.textures.get(key);
         if (tex) {
           tex.alive = false;
           tex.gpuTexture?.destroy();
+          this.textures.delete(key);
         }
       },
 
@@ -962,8 +995,12 @@ export class WebGpuGfxHost {
       },
 
       destroyPipeline: (handle) => {
-        const p = this.pipelines.get(handle >>> 0);
-        if (p) p.alive = false;
+        const key = handle >>> 0;
+        const p = this.pipelines.get(key);
+        if (p) {
+          p.alive = false;
+          this.pipelines.delete(key);
+        }
       },
 
       createBindGroup: (setIndex, entriesPtrOrPair, maybeLen) => {
@@ -991,8 +1028,12 @@ export class WebGpuGfxHost {
       },
 
       destroyBindGroup: (handle) => {
-        const bg = this.bindGroups.get(handle >>> 0);
-        if (bg) bg.alive = false;
+        const key = handle >>> 0;
+        const bg = this.bindGroups.get(key);
+        if (bg) {
+          bg.alive = false;
+          this.bindGroups.delete(key);
+        }
       },
 
       surfaceWidth: () => (this.windowHost ? this.windowHost.fbWidth : 960) >>> 0,
@@ -1019,6 +1060,7 @@ export class WebGpuGfxHost {
               ? this.context.getCurrentTexture().createView()
               : this.textures.get(target)?.gpuTexture?.createView();
           if (view) {
+            this._scissorEmpty = false;
             this._encoder = this.device.createCommandEncoder();
             this._renderPass = this._encoder.beginRenderPass({
               colorAttachments: [
@@ -1095,7 +1137,8 @@ export class WebGpuGfxHost {
           const cy = Math.min(sy, fbH);
           const cw = Math.min(sw, Math.max(0, fbW - cx));
           const ch = Math.min(sh, Math.max(0, fbH - cy));
-          if (cw > 0 && ch > 0) {
+          this._scissorEmpty = cw === 0 || ch === 0;
+          if (!this._scissorEmpty) {
             this._renderPass.setScissorRect(cx, cy, cw, ch);
           }
         }
@@ -1112,7 +1155,7 @@ export class WebGpuGfxHost {
             firstInstance: fi >>> 0,
           });
         }
-        if (this._renderPass) {
+        if (this._renderPass && !this._scissorEmpty && (ic >>> 0) > 0) {
           this._renderPass.draw(vc >>> 0, ic >>> 0, fv >>> 0, fi >>> 0);
         }
       },
@@ -1506,13 +1549,15 @@ export class WebGl2GfxHost {
       },
 
       destroyTexture: (handle) => {
-        const tex = this.textures.get(handle >>> 0);
+        const key = handle >>> 0;
+        const tex = this.textures.get(key);
         if (tex) {
           tex.alive = false;
           if (this.gl && tex.glTexture) {
             this.gl.deleteTexture(tex.glTexture);
             tex.glTexture = null;
           }
+          this.textures.delete(key);
         }
       },
 
@@ -1538,13 +1583,15 @@ export class WebGl2GfxHost {
       },
 
       destroySampler: (handle) => {
-        const s = this.samplers.get(handle >>> 0);
+        const key = handle >>> 0;
+        const s = this.samplers.get(key);
         if (s) {
           s.alive = false;
           if (this.gl && s.glSampler) {
             this.gl.deleteSampler(s.glSampler);
             s.glSampler = null;
           }
+          this.samplers.delete(key);
         }
       },
 
@@ -1581,8 +1628,12 @@ export class WebGl2GfxHost {
       },
 
       destroyPipeline: (handle) => {
-        const p = this.pipelines.get(handle >>> 0);
-        if (p) p.alive = false;
+        const key = handle >>> 0;
+        const p = this.pipelines.get(key);
+        if (p) {
+          p.alive = false;
+          this.pipelines.delete(key);
+        }
       },
 
       createBindGroup: (setIndex, entriesPtrOrPair, maybeLen) => {
@@ -1609,8 +1660,12 @@ export class WebGl2GfxHost {
       },
 
       destroyBindGroup: (handle) => {
-        const bg = this.bindGroups.get(handle >>> 0);
-        if (bg) bg.alive = false;
+        const key = handle >>> 0;
+        const bg = this.bindGroups.get(key);
+        if (bg) {
+          bg.alive = false;
+          this.bindGroups.delete(key);
+        }
       },
 
       surfaceWidth: () => (this.windowHost ? this.windowHost.fbWidth : 960) >>> 0,
@@ -1762,8 +1817,10 @@ export class WebGl2GfxHost {
         if (pipe.firstInstLoc !== null && pipe.firstInstLoc !== undefined) {
           this.gl.uniform1ui(pipe.firstInstLoc, fi >>> 0);
         }
+        const instCount = ic >>> 0;
+        if (instCount === 0) return;
         const mode = this._glTopology(pipe.topology);
-        this.gl.drawArraysInstanced(mode, fv >>> 0, vc >>> 0, Math.max(1, ic >>> 0));
+        this.gl.drawArraysInstanced(mode, fv >>> 0, vc >>> 0, instCount);
       },
 
       endRenderPass: () => {

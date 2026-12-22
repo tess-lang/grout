@@ -37,7 +37,7 @@ public UiQuadInstance = struct [/attr/std140] {
 public UiFrameUniforms = struct [/attr/std140] {
     ;;; Logical viewport dimensions `[width, height]`.
     .viewport_size: vec 2 F32 = [800.0, 600.0]
-    ;;; Analytical anti-aliasing half-width in logical pixels (`0.75 / max(scale_factor, 1.0)`).
+    ;;; Analytical anti-aliasing half-width in logical pixels; negative values request sRGB-to-linear color decode.
     .aa_px: F32 = 0.75
     ;;; NDC vertical orientation (`-1.0` for WebGPU/WebGL2 Y-up, `+1.0` for Vulkan Y-down).
     .y_flip: F32 = -1.0
@@ -49,7 +49,7 @@ public UiFrameUniforms = struct [/attr/std140] {
 public UiQuadBatchUniform = struct [/attr/std140] {
     ;;; Logical viewport dimensions `[width, height]`.
     .viewport_size: vec 2 F32 = [800.0, 600.0]
-    ;;; Analytical anti-aliasing half-width in logical pixels (`0.75 / max(scale_factor, 1.0)`).
+    ;;; Analytical anti-aliasing half-width in logical pixels; negative values request sRGB-to-linear color decode.
     .aa_px: F32 = 0.75
     ;;; NDC vertical orientation (`-1.0` for WebGPU/WebGL2 Y-up, `+1.0` for Vulkan Y-down).
     .y_flip: F32 = -1.0

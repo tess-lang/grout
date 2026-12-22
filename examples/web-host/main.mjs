@@ -8,6 +8,9 @@ const errorBanner = document.getElementById("error-banner");
 const modTitle = document.getElementById("mod-title");
 const statEntities = document.getElementById("stat-entities");
 const statEnergy = document.getElementById("stat-energy");
+const labelEntities = document.getElementById("label-entities");
+const labelEnergy = document.getElementById("label-energy");
+const labelShader = document.getElementById("label-shader");
 const statHash = document.getElementById("stat-hash");
 const statHook = document.getElementById("stat-hook");
 const capList = document.getElementById("cap-list");
@@ -75,6 +78,15 @@ async function main() {
         host = null;
       }
       activeMode = mode;
+      canvas.style.cursor = mode === "ui" ? "default" : "crosshair";
+      if (labelEntities) labelEntities.textContent = mode === "ui" ? "UI Quads" : "ECS Entities";
+      if (labelEnergy) labelEnergy.textContent = mode === "ui" ? "Batches / Clicks" : "Ticks / Energy";
+      if (labelShader) {
+        labelShader.innerHTML =
+          gfx.backend === "webgl2"
+            ? "Translated GLSL ES 300 (<code>tess.shaders</code> → <code>naga.wasm</code>)"
+            : "Translated WGSL (<code>tess.shaders</code> → <code>naga.wasm</code>)";
+      }
       if (modeWaveBtn && modeUiBtn) {
         modeWaveBtn.className = mode === "wave" ? "badge ok" : "badge";
         modeUiBtn.className = mode === "ui" ? "badge ok" : "badge";

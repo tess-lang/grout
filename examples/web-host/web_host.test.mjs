@@ -159,12 +159,12 @@ test("TessWebHost runs demo_mod.wasm end-to-end with EnvBuilder, Hook Chains, EC
   const hooked = host.hooks.invoke("demo.energy", (x) => x * 2, 10);
   assert.equal(hooked, 67);
 
-  // Unload marks all GPU resources destroyed.
+  // Unload destroys and evicts all GPU resources from tracking maps (zero map leaks across reloads).
   host.unload();
-  assert.equal(host.gfx.shaders.get(1).alive, false);
-  assert.equal(host.gfx.buffers.get(1).alive, false);
-  assert.equal(host.gfx.bindGroups.get(1).alive, false);
-  assert.equal(host.gfx.pipelines.get(1).alive, false);
+  assert.equal(host.gfx.shaders.size, 0);
+  assert.equal(host.gfx.buffers.size, 0);
+  assert.equal(host.gfx.bindGroups.size, 0);
+  assert.equal(host.gfx.pipelines.size, 0);
 });
 
 test("EnvBuilder enforces deny and mock capability policies on demo_mod.wasm", async () => {
@@ -285,13 +285,13 @@ test("ui_demo_mod.wasm translates portable .spirv32 SDF UI shader to WGSL and ru
   await host.loadMod(wasmBytes, { ownerId: 202, depRank: 0 });
   assert.equal(host.window.title, "Tess Slate — WebGPU SDF UI Demo");
 
-  // Frame 1: warmup rasterizes glyphs, uploads dirty R8 region once, emits >= 2 scissor batches.
+  // Frame 1: warmup rasterizes glyphs, uploads dirty R8 region once (plus 1x1 white_tex on load), emits >= 2 scissor batches.
   const q1 = host.stepFrame(0.016, 0.016);
   assert.ok(q1 > 10, `Expected >10 UI quads, got ${q1}`);
   assert.equal(host.guest.exports.ui_atlas_uploads() >>> 0, 1);
   assert.ok((host.guest.exports.ui_batch_count() >>> 0) >= 2, "Expected >=2 scissor batches from scrollView");
   assert.ok(host.gfx.scissorCount >= 2, "Expected >=2 WebGPU setScissorRect calls");
-  assert.equal(host.gfx.textureRegionWrites, 1);
+  assert.equal(host.gfx.textureRegionWrites, 2);
 
   // Frame 2: stabilizes scrollView scrollbar (at most 1 subpixel glyph bin upload for proportional TTF).
   host.gfx.clearRecordedCommands();
@@ -384,5 +384,9 @@ test("WebGl2GfxHost fallback runs both demo_mod.wasm and ui_demo_mod.wasm end-to
   assert.equal(uiHost.guest.exports.ui_atlas_uploads() >>> 0, 1);
   assert.ok(uiHost.gfx.scissorCount >= 2);
   assert.ok(uiHost.gfx.drawCount >= 2);
+  // Zero-instance draw and zero-area scissor must not throw or submit empty WebGL2 draws.
+  const glHandlers = uiHost.gfx.capabilityHandlers(() => new ArrayBuffer(0), () => {});
+  glHandlers.setScissorRect(0, 0, 0, 0);
+  glHandlers.draw(6, 0, 0, 0);
   uiHost.unload();
 });

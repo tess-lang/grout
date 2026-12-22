@@ -228,11 +228,11 @@
         <h2>Live ECS &amp; Runtime Telemetry</h2>
         <div class="stat-grid">
           <div class="stat">
-            <div class="stat-label">ECS Entities</div>
+            <div class="stat-label" id="label-entities">ECS Entities</div>
             <div class="stat-val" id="stat-entities">—</div>
           </div>
           <div class="stat">
-            <div class="stat-label">Ticks / Energy</div>
+            <div class="stat-label" id="label-energy">Ticks / Energy</div>
             <div class="stat-val" id="stat-energy">—</div>
           </div>
           <div class="stat">
@@ -248,7 +248,7 @@
         <h2>Embedded <code>tess.abi</code> v2 Capabilities</h2>
         <div id="cap-list" class="cap-list"></div>
 
-        <h2>Translated WGSL (<code>tess.shaders</code> → <code>naga.wasm</code>)</h2>
+        <h2 id="label-shader">Translated WGSL (<code>tess.shaders</code> → <code>naga.wasm</code>)</h2>
         <pre id="wgsl-code">Loading naga.wasm…</pre>
       </aside>
     </main>

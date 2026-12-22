@@ -114,8 +114,9 @@ private glfwKeyCallback : G/GLFWkeyfun = fun win, key, _scancode, action, _mods.
 
 private glfwScrollCallback : G/GLFWscrollfun = fun win, xoff, yoff.
     when cbStateFromWin win is val st.
-        st.scroll_x <- st.scroll_x + /refl/convert F32 xoff
-        st.scroll_y <- st.scroll_y + /refl/convert F32 yoff
+        ;; Negate GLFW's +Y-up scroll delta so `/grout/window` uses positive = scroll down everywhere.
+        st.scroll_x <- st.scroll_x - /refl/convert F32 xoff
+        st.scroll_y <- st.scroll_y - /refl/convert F32 yoff
 
 private cursorShapeToGlfw = fun shape: wt/CursorShape -> I32.
     match shape.
@@ -430,7 +431,7 @@ public GlfwWindow = newtype struct {
                 self.cursors[idx] <- G/glfwCreateStandardCursor (cursorShapeToGlfw shape)
             G/glfwSetCursor self.handle self.cursors[idx]
 
-    ;;; Copy UTF-8 `text` into the OS clipboard on the main thread.
+    ;;; Copy UTF-8 `text` into the OS clipboard on the main thread (up to 1024 bytes, UTF-8 safe).
     setClipboardText = fun self: ptr $R Self, text: ptr $Rt slice U8 -> () with [
         /mem/Read R
         /mem/Read Rt
@@ -439,7 +440,18 @@ public GlfwWindow = newtype struct {
     ].
         (/thread/Affinity 'Main).check ()
         when self.handle != null.
-            withCStr text. fun cp. G/glfwSetClipboardString self.handle cp
+            buf = local [U8 0] ** 1025
+            n = local (if text.len < 1024. text.len else USize 1024)
+            while n > 0 and n < text.len and text[n] band 0xC0 == 0x80.
+                n <- n - 1
+            i = local USize 0
+            while i < n.
+                buf[i] <- text[i]
+                i <- i + 1
+            buf[n] <- 0
+            cp: opt ptr 'C buffer [/attr/sentinel 0] U8 = /unsafe/eraseAction
+                /refl/bitCast (opt ptr 'C buffer [/attr/sentinel 0] U8) @buf[0]
+            G/glfwSetClipboardString self.handle cp
 
     ;;; Read UTF-8 text from the OS clipboard into `dst`, returning the number of bytes written.
     clipboardText = fun self: ptr $R Self, dst: ptr $Rd slice U8 -> U32 with [

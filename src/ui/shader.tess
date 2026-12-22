@@ -29,6 +29,16 @@ public ui_shader = shader.
         e = /math/sqrt (/math/max (1.0 - /math/exp (-t)) 0.0)
         if x < 0.0. -e else e
 
+    private srgbChanToLinear = fun c: F32 -> F32.
+        v = /math/clamp c 0.0 1.0
+        v * (v * (v * 0.305306011 + 0.682171111) + 0.012522878)
+
+    private decodeColor = fun col: vec 4 F32, srgb_out: Bool -> vec 4 F32.
+        if srgb_out.
+            /math/vec4 (srgbChanToLinear col[0]) (srgbChanToLinear col[1]) (srgbChanToLinear col[2]) col[3]
+        else
+            col
+
     batch = shared 'Uniform [/attr/binding 0 0] UiQuadBatchUniform
     tex_img = shared 'UniformConstant [/attr/binding 0 1] /gpu/Image2D
     tex_samp = shared 'UniformConstant [/attr/binding 0 2] /gpu/Sampler
@@ -100,7 +110,10 @@ public ui_shader = shader.
         sample_uv = /math/vec2 fs_uv[0] fs_uv[1]
         tex = /gpu/sample2d tex_img tex_samp sample_uv
 
-        aa = /math/max fs_aa 0.25
+        srgb_out = fs_aa < 0.0
+        fill = decodeColor fs_fill srgb_out
+        border = decodeColor fs_border srgb_out
+        aa = /math/max (/math/abs fs_aa) 0.25
         kind = fs_params[3]
 
         if kind >= 3.5.
@@ -110,26 +123,26 @@ public ui_shader = shader.
             d = sdRoundedBox (fs_px - center) half_sz fs_radii
             sigma = /math/max (fs_params[1] * 0.5) 0.5
             cov = 0.5 * (1.0 - erfApprox (d / (sigma * 1.41421356)))
-            a = /math/clamp (fs_fill[3] * cov) 0.0 1.0
-            out_color <- /math/vec4 (fs_fill[0] * a) (fs_fill[1] * a) (fs_fill[2] * a) a
+            a = /math/clamp (fill[3] * cov) 0.0 1.0
+            out_color <- /math/vec4 (fill[0] * a) (fill[1] * a) (fill[2] * a) a
         else if kind >= 2.5.
             ;; Single-channel SDF glyph.
             soft = /math/max fs_params[2] 0.05
             cov = /math/smoothstep (0.5 - soft) (0.5 + soft) tex[0]
-            a = /math/clamp (fs_fill[3] * cov) 0.0 1.0
-            out_color <- /math/vec4 (fs_fill[0] * a) (fs_fill[1] * a) (fs_fill[2] * a) a
+            a = /math/clamp (fill[3] * cov) 0.0 1.0
+            out_color <- /math/vec4 (fill[0] * a) (fill[1] * a) (fill[2] * a) a
         else if kind >= 1.5.
             ;; Single-channel R8 analytical coverage glyph.
-            a = /math/clamp (fs_fill[3] * tex[0]) 0.0 1.0
-            out_color <- /math/vec4 (fs_fill[0] * a) (fs_fill[1] * a) (fs_fill[2] * a) a
+            a = /math/clamp (fill[3] * tex[0]) 0.0 1.0
+            out_color <- /math/vec4 (fill[0] * a) (fill[1] * a) (fill[2] * a) a
         else if kind >= 0.5.
             ;; Rounded textured image quad.
             center = /math/vec2 (fs_rect[0] + fs_rect[2] * 0.5) (fs_rect[1] + fs_rect[3] * 0.5)
             half_sz = /math/vec2 (fs_rect[2] * 0.5) (fs_rect[3] * 0.5)
             d = sdRoundedBox (fs_px - center) half_sz fs_radii
             mask = 1.0 - /math/smoothstep (-aa) aa d
-            a = /math/clamp (tex[3] * fs_fill[3] * mask) 0.0 1.0
-            out_color <- /math/vec4 (tex[0] * fs_fill[0] * a) (tex[1] * fs_fill[1] * a) (tex[2] * fs_fill[2] * a) a
+            a = /math/clamp (tex[3] * fill[3] * mask) 0.0 1.0
+            out_color <- /math/vec4 (tex[0] * fill[0] * a) (tex[1] * fill[1] * a) (tex[2] * fill[2] * a) a
         else
             ;; Solid or rounded rectangle with optional uniform SDF border.
             center = /math/vec2 (fs_rect[0] + fs_rect[2] * 0.5) (fs_rect[1] + fs_rect[3] * 0.5)
@@ -140,13 +153,13 @@ public ui_shader = shader.
             if bw > 0.001.
                 inner_cov = 1.0 - /math/smoothstep (-aa) aa (d + bw)
                 border_cov = /math/max (outer_cov - inner_cov) 0.0
-                fill_a = fs_fill[3] * inner_cov
-                bdr_a = fs_border[3] * border_cov
+                fill_a = fill[3] * inner_cov
+                bdr_a = border[3] * border_cov
                 out_a = /math/clamp (fill_a + bdr_a) 0.0 1.0
-                r = fs_fill[0] * fill_a + fs_border[0] * bdr_a
-                g = fs_fill[1] * fill_a + fs_border[1] * bdr_a
-                b = fs_fill[2] * fill_a + fs_border[2] * bdr_a
+                r = fill[0] * fill_a + border[0] * bdr_a
+                g = fill[1] * fill_a + border[1] * bdr_a
+                b = fill[2] * fill_a + border[2] * bdr_a
                 out_color <- /math/vec4 r g b out_a
             else
-                a = /math/clamp (fs_fill[3] * outer_cov) 0.0 1.0
-                out_color <- /math/vec4 (fs_fill[0] * a) (fs_fill[1] * a) (fs_fill[2] * a) a
+                a = /math/clamp (fill[3] * outer_cov) 0.0 1.0
+                out_color <- /math/vec4 (fill[0] * a) (fill[1] * a) (fill[2] * a) a
