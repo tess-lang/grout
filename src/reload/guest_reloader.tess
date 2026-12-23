@@ -308,9 +308,7 @@ public validateCandidatePolicy = fun
         cap = new_manifest.capabilities.getPtr ci catch unreachable
         abi_nm = cap.abi_name.slice ()
         unless isCapabilityAllowedByPolicy abi_nm policy.
-            err_out.appendSlice "policy denied capability '"
-            err_out.appendSlice abi_nm
-            err_out.append (U8 '\'')
+            /io/appendFmt err_out "policy denied capability '{}'" abi_nm
             return false
         ci <- ci + 1
 
@@ -319,9 +317,7 @@ public validateCandidatePolicy = fun
     while mi < new_manifest.imported_memories.len ().
         im = new_manifest.imported_memories.getPtr mi catch unreachable
         when im.access == .read_write, not policy.allow_ecs_write.
-            err_out.appendSlice "policy denied read_write imported memory '"
-            err_out.appendSlice (im.name.slice ())
-            err_out.append (U8 '\'')
+            /io/appendFmt err_out "policy denied read_write imported memory '{}'" (im.name.slice ())
             return false
         mi <- mi + 1
 
@@ -1181,12 +1177,9 @@ public CliGuestCompiler = fun RM: Region -> Type.
 
                     wasm_p = local (/mem/ArrayList RM U8).empty
                     defer wasm_p.deinit ()
-                    wasm_p.appendSlice (self.scratch_dir.slice ())
-                    when wasm_p.len () > 0. wasm_p.append (U8 '/')
-                    wasm_p.appendSlice "guest_reload_"
-                    num_buf = local [U8 0] ** 24
-                    wasm_p.appendSlice (/str/formatUInt num_buf[0 ..< 24] self.seq catch unreachable)
-                    wasm_p.appendSlice ".wasm"
+                    when self.scratch_dir.len () > 0.
+                        /io/appendFmt @wasm_p "{}/" (self.scratch_dir.slice ())
+                    /io/appendFmt @wasm_p "guest_reload_{}.wasm" self.seq
 
                     cmd = local (/process/Command RM).init (self.tess_bin.slice ())
                     defer cmd.deinit ()

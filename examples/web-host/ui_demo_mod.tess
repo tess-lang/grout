@@ -99,42 +99,6 @@ public ui_click_count = fun -> U32 with [/mem/Read 'Shared].
 public ui_text_len = fun -> U32 with [/mem/Read 'Shared].
     /instr/castWrap U32 (g_text.len ())
 
-private formatCountLabel = fun
-    prefix: str 'Constant
-    n_in: U32
-    buf: str $Rb
--> str Rb with [/mem/ReadWrite Rb].
-    pos = local USize 0
-    pi = local USize 0
-    while pi < prefix.len and pos < buf.len.
-        buf[pos] <- prefix[pi]
-        pos <- pos + 1
-        pi <- pi + 1
-    when pos + 2 < buf.len.
-        buf[pos] <- ' '
-        buf[pos + 1] <- '('
-        pos <- pos + 2
-        if n_in == 0.
-            when pos < buf.len.
-                buf[pos] <- '0'
-                pos <- pos + 1
-        else
-            tmp = local [U8 0] ** 12
-            dn = local USize 0
-            v = local n_in
-            while v > 0 and dn < 12.
-                tmp[dn] <- /instr/castWrap U8 ('0' + (v % 10))
-                dn <- dn + 1
-                v <- v / 10
-            while dn > 0 and pos < buf.len.
-                dn <- dn - 1
-                buf[pos] <- tmp[dn]
-                pos <- pos + 1
-        when pos < buf.len.
-            buf[pos] <- ')'
-            pos <- pos + 1
-    buf[0 ..< pos]
-
 private buildShowcaseUi = fun -> () with [
     sc/Ui
     /mem/ReadWrite 'Shared
@@ -152,7 +116,7 @@ private buildShowcaseUi = fun -> () with [
     else
         null
     inc_buf = local [U8 0] ** 32
-    inc_label = formatCountLabel "Increment" g_clicks inc_buf[0 ..< 32]
+    inc_label = /io/bufFmt inc_buf[0 ..< 32] "Increment ({})" g_clicks
 
     using sc/withStyleSheet sheet
     using sc/withDirection dir

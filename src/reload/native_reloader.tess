@@ -59,11 +59,7 @@ public buildVersionedLibPath = fun
         last_ch = cache_dir[cache_dir.len - 1]
         when last_ch != '/' and last_ch != '\\'.
             out.append (U8 '/')
-    out.appendSlice name
-    out.appendSlice "_v"
-    num_buf = local [U8 0] ** 24
-    out.appendSlice (/str/formatUInt num_buf[0 ..< 24] generation catch unreachable)
-    out.appendSlice ext
+    /io/appendFmt @out "{}_v{}{}" name generation ext
     out
 
 ;;; C-ABI symbol names resolved by `NativeReloader` from a `--emit=sharedlib` host module.
