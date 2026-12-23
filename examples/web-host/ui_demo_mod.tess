@@ -154,114 +154,115 @@ private buildShowcaseUi = fun -> () with [
     inc_buf = local [U8 0] ** 32
     inc_label = formatCountLabel "Increment" g_clicks inc_buf[0 ..< 32]
 
-    _ = sc/withStyleSheet sheet fun.
-        sc/withDirection dir fun.
-            sc/withTextStyle { .font_id = g_ui_font } fun.
-                sc/col {
-                    .class = sc/class_panel
-                    .sizing = sc/grow2 ()
-                    .style = { .padding = sc/pad 16.0, .gap = 12.0 }
+    using sc/withStyleSheet sheet
+    using sc/withDirection dir
+    using sc/withTextStyle { .font_id = g_ui_font }
+    _ = sc/col {
+        .class = sc/class_panel
+        .sizing = sc/grow2 ()
+        .style = { .padding = sc/pad 16.0, .gap = 12.0 }
+    } fun.
+        ;; Header toolbar with theme, direction, and counter controls.
+        sc/row {
+            .class = sc/class_card
+            .sizing = sc/growW ()
+            .align_items = .center
+            .justify = .space_between
+            .style = {
+                .padding = sc/padXY 14.0 10.0
+                .gap = 10.0
+                .shadow = card_shadow
+            }
+        } fun.
+            sw/label "Slate Portable UI Demo" { .class = sc/class_heading }
+            sc/row { .style = { .gap = 8.0 } } fun.
+                btn_theme = sw/button (if g_dark_theme. "Theme: Dark" else "Theme: Light") { .id = "btn_theme" }
+                when btn_theme.clicked.
+                    g_dark_theme <- not g_dark_theme
+                btn_dir = sw/button (if g_rtl. "Dir: RTL" else "Dir: LTR") { .id = "btn_dir" }
+                when btn_dir.clicked.
+                    g_rtl <- not g_rtl
+                btn_inc = sw/button inc_label { .id = "btn_inc", .class = sc/class_button_primary }
+                when btn_inc.clicked.
+                    g_clicks <- g_clicks + 1
+
+        ;; Main two-column split: controls card + scrollable list card.
+        sc/row {
+            .sizing = sc/grow2 ()
+            .style = { .gap = 12.0 }
+        } fun.
+            ;; Left controls panel.
+            sc/col {
+                .class = sc/class_card
+                .sizing = sc/sizing (sc/growWeight 1.2) (sc/grow ())
+                .style = {
+                    .padding = sc/pad 14.0
+                    .gap = 10.0
+                    .shadow = card_shadow
+                }
+            } fun.
+                sc/flow { .sizing = sc/growW () } fun.
+                    sc/span "Portable " {}
+                    sc/inlineBox {
+                        .class = sc/class_badge_ok
+                        .style = { .padding = sc/padXY 6.0 2.0 }
+                    } fun.
+                        sc/text "SDF" {}
+                    sc/span " UI running over GroutGfx (WebGPU / WebGL2)." {}
+
+                chk = local g_checked
+                sw/checkbox "Card drop shadows" @chk { .id = "chk_shadows" }
+                g_checked <- chk
+
+                slv = local g_slider_val
+                sw/slider @slv {
+                    .id = "sl_intensity"
+                    .min_val = 0.0
+                    .max_val = 1.0
+                    .sizing = sc/sizing (sc/grow ()) (sc/fixed 24.0)
+                }
+                g_slider_val <- slv
+                sw/progressBar g_slider_val {
+                    .sizing = sc/sizing (sc/grow ()) (sc/fixed 10.0)
+                }
+
+                sw/textInput @g_text {
+                    .id = "ti_demo"
+                    .placeholder = "Type text..."
+                    .sizing = sc/growW ()
+                }
+
+                dd_sel = local g_dd_sel
+                sw/dropdown g_dd_opts[0 ..< 3] @dd_sel { .id = "dd_mode" }
+                g_dd_sel <- dd_sel
+
+            ;; Right scrollable list panel exercising hardware scissor clipping.
+            sc/col {
+                .class = sc/class_card
+                .sizing = sc/grow2 ()
+                .style = {
+                    .padding = sc/pad 12.0
+                    .gap = 8.0
+                    .shadow = card_shadow
+                }
+            } fun.
+                sw/label "Scrollable Scissor List" {}
+                sw/scrollView {
+                    .id = "sv_items"
+                    .sizing = sc/sizing (sc/grow ()) (sc/fixed 160.0)
+                    .style = { .gap = 6.0 }
                 } fun.
-                    ;; Header toolbar with theme, direction, and counter controls.
-                    sc/row {
-                        .class = sc/class_card
-                        .sizing = sc/growW ()
-                        .align_items = .center
-                        .justify = .space_between
-                        .style = {
-                            .padding = sc/padXY 14.0 10.0
-                            .gap = 10.0
-                            .shadow = card_shadow
-                        }
-                    } fun.
-                        sw/label "Slate Portable UI Demo" { .class = sc/class_heading }
-                        sc/row { .style = { .gap = 8.0 } } fun.
-                            btn_theme = sw/button (if g_dark_theme. "Theme: Dark" else "Theme: Light") { .id = "btn_theme" }
-                            when btn_theme.clicked.
-                                g_dark_theme <- not g_dark_theme
-                            btn_dir = sw/button (if g_rtl. "Dir: RTL" else "Dir: LTR") { .id = "btn_dir" }
-                            when btn_dir.clicked.
-                                g_rtl <- not g_rtl
-                            btn_inc = sw/button inc_label { .id = "btn_inc", .class = sc/class_button_primary }
-                            when btn_inc.clicked.
-                                g_clicks <- g_clicks + 1
-
-                    ;; Main two-column split: controls card + scrollable list card.
-                    sc/row {
-                        .sizing = sc/grow2 ()
-                        .style = { .gap = 12.0 }
-                    } fun.
-                        ;; Left controls panel.
-                        sc/col {
-                            .class = sc/class_card
-                            .sizing = sc/sizing (sc/growWeight 1.2) (sc/grow ())
-                            .style = {
-                                .padding = sc/pad 14.0
-                                .gap = 10.0
-                                .shadow = card_shadow
-                            }
-                        } fun.
-                            sc/flow { .sizing = sc/growW () } fun.
-                                sc/span "Portable " {}
-                                sc/inlineBox {
-                                    .class = sc/class_badge_ok
-                                    .style = { .padding = sc/padXY 6.0 2.0 }
-                                } fun.
-                                    sc/text "SDF" {}
-                                sc/span " UI running over GroutGfx (WebGPU / WebGL2)." {}
-
-                            chk = local g_checked
-                            sw/checkbox "Card drop shadows" @chk { .id = "chk_shadows" }
-                            g_checked <- chk
-
-                            slv = local g_slider_val
-                            sw/slider @slv {
-                                .id = "sl_intensity"
-                                .min_val = 0.0
-                                .max_val = 1.0
-                                .sizing = sc/sizing (sc/grow ()) (sc/fixed 24.0)
-                            }
-                            g_slider_val <- slv
-                            sw/progressBar g_slider_val {
-                                .sizing = sc/sizing (sc/grow ()) (sc/fixed 10.0)
-                            }
-
-                            sw/textInput @g_text {
-                                .id = "ti_demo"
-                                .placeholder = "Type text..."
+                    i = local U32 0
+                    while i < 12.
+                        do
+                            using sc/idScope (U64 i)
+                            sc/row {
+                                .class = sc/class_panel
                                 .sizing = sc/growW ()
-                            }
-
-                            dd_sel = local g_dd_sel
-                            sw/dropdown g_dd_opts[0 ..< 3] @dd_sel { .id = "dd_mode" }
-                            g_dd_sel <- dd_sel
-
-                        ;; Right scrollable list panel exercising hardware scissor clipping.
-                        sc/col {
-                            .class = sc/class_card
-                            .sizing = sc/grow2 ()
-                            .style = {
-                                .padding = sc/pad 12.0
-                                .gap = 8.0
-                                .shadow = card_shadow
-                            }
-                        } fun.
-                            sw/label "Scrollable Scissor List" {}
-                            sw/scrollView {
-                                .id = "sv_items"
-                                .sizing = sc/sizing (sc/grow ()) (sc/fixed 160.0)
-                                .style = { .gap = 6.0 }
+                                .style = { .padding = sc/padXY 10.0 6.0 }
                             } fun.
-                                i = local U32 0
-                                while i < 12.
-                                    sc/idScope (U64 i) fun.
-                                        sc/row {
-                                            .class = sc/class_panel
-                                            .sizing = sc/growW ()
-                                            .style = { .padding = sc/padXY 10.0 6.0 }
-                                        } fun.
-                                            sw/label "Scrollable Row Item" {}
-                                    i <- i + 1
+                                sw/label "Scrollable Row Item" {}
+                        i <- i + 1
 
 ;;; Initialize the Slate UI context, portable `.spirv32` SDF renderer, and demo state.
 public on_load = fun -> () with [
@@ -304,20 +305,22 @@ public on_frame = fun dt: F32 -> U32 with [
 ].
     when not g_initialized. return 0
     g_bridge.pollFrameInput dt @g_input
-    withModHeap fun.
-        g_renderer.runTextShaper fun.
-            g_ui_ctx.runFrame @g_input fun.
-                buildShowcaseUi ()
-        out_p = local g_ui_ctx.frameOutput ()
-        g_bridge.applyFrameOutput @out_p
-        stats = g_renderer.uploadAndPrepare
-            g_input.viewport_w
-            g_input.viewport_h
-            g_input.scale_factor
-            (g_ui_ctx.commands ())
-            (g_ui_ctx.shapedGlyphs ())
-        g_last_stats <- stats
-        stats.quad_count
+    using withModHeap
+    _ = do
+        buildShowcaseUi ()
+    where
+        g_renderer.runTextShaper
+        g_ui_ctx.runFrame @g_input
+    out_p = local g_ui_ctx.frameOutput ()
+    g_bridge.applyFrameOutput @out_p
+    stats = g_renderer.uploadAndPrepare
+        g_input.viewport_w
+        g_input.viewport_h
+        g_input.scale_factor
+        (g_ui_ctx.commands ())
+        (g_ui_ctx.shapedGlyphs ())
+    g_last_stats <- stats
+    stats.quad_count
 
 ;;; Execute the WebGPU/Vulkan render pass drawing all prepared SDF UI scissor batches.
 public on_render = fun _time_s: F32 -> () with [

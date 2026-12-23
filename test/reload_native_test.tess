@@ -65,74 +65,74 @@ private runMockHost = fun
         ...$Rest
     ]
 -> Out with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...Rest].
-    (@env.clk).run fun.
-        (@env.vfs).runRead fun.
-            (@env.vfs).runWrite fun.
-                do
-                    body ()
-                where
-                    (reload/SharedLibCompiler 'Shared).compileSharedLib src_p out_p diag => do
-                        src_raw = /fs/readFile 'Shared src_p
-                        defer when src_raw.len > 0. /mem/free src_raw
-                        if /str/contains src_raw "BROKEN".
-                            diag.appendSlice "native compile error"
-                            false
-                        else
-                            /fs/writeBytes 'Shared out_p src_raw
-                            true
-                    (reload/DynLibLoader 'Shared).dlOpen path => do
-                        raw = (/fs/readFile 'Shared path) catch return null
-                        defer when raw.len > 0. /mem/free raw
-                        h = env.next_handle
-                        env.next_handle <- env.next_handle + 1
-                        idx = /instr/castWrap USize (h band 15)
-                        env.abi_for_handle[idx] <- if /str/contains raw "BAD_ABI". U32 99 else reload/native_module_abi_version
-                        env.ver_for_handle[idx] <- if /str/contains raw "RENDER_V2". I32 20 else I32 10
-                        appendTrace @env.trace "dlopen"
-                        h
-                    (reload/DynLibLoader 'Shared).dlSym h sym => do
-                        kind : U64 = if /str/eql sym "tess_host_mod_abi_version". 1
-                            else if /str/eql sym "tess_host_mod_on_load". 2
-                            else if /str/eql sym "tess_host_mod_on_unload". 3
-                            else if /str/eql sym "tess_host_mod_on_reload". 4
-                            else if /str/eql sym "tess_host_mod_export_state". 5
-                            else if /str/eql sym "tess_host_mod_step". 6
-                            else 0
-                        if kind == 0. null else (h bshl 8) bor kind
-                    (reload/DynLibLoader 'Shared).dlClose _h => do
-                        env.closed_handles <- env.closed_handles + 1
-                        appendTrace @env.trace "dlclose"
-                        true
-                    (reload/DynLibLoader 'Shared).dlLastError out => do
-                        out.appendSlice "mock dl error"
-                    (reload/DynLibLoader 'Shared).callAbiVersion tok => do
-                        h = tok bshr 8
-                        env.abi_for_handle[/instr/castWrap USize (h band 15)]
-                    (reload/DynLibLoader 'Shared).callLifecycle tok _sh => do
-                        kind = tok band 0xFF
-                        if kind == 2.
-                            appendTrace @env.trace "on_load"
-                            env.saved_counter <- 100
-                        else when kind == 3.
-                            appendTrace @env.trace "on_unload"
-                        0
-                    (reload/DynLibLoader 'Shared).callExportState _tok _sh out_s _cap => do
-                        appendTrace @env.trace "export"
-                        out_s.clear ()
-                        out_s.append (/instr/castWrap U8 env.saved_counter)
-                        0
-                    (reload/DynLibLoader 'Shared).callOnReload tok _sh st => do
-                        h = tok bshr 8
-                        env.active_ver_tag <- env.ver_for_handle[/instr/castWrap USize (h band 15)]
-                        when st.len == 1.
-                            env.saved_counter <- I32 st[0]
-                        appendTrace @env.trace "on_reload"
-                        0
-                    (reload/DynLibLoader 'Shared).callStep tok _sh _dt => do
-                        h = tok bshr 8
-                        v = env.ver_for_handle[/instr/castWrap USize (h band 15)]
-                        env.saved_counter <- env.saved_counter + v
-                        env.saved_counter
+    do
+        body ()
+    where
+        @env.clk
+        (@env.vfs).runRead
+        (@env.vfs).runWrite
+        (reload/SharedLibCompiler 'Shared).compileSharedLib src_p out_p diag => do
+            src_raw = /fs/readFile 'Shared src_p
+            defer when src_raw.len > 0. /mem/free src_raw
+            if /str/contains src_raw "BROKEN".
+                diag.appendSlice "native compile error"
+                false
+            else
+                /fs/writeBytes 'Shared out_p src_raw
+                true
+        (reload/DynLibLoader 'Shared).dlOpen path => do
+            raw = (/fs/readFile 'Shared path) catch return null
+            defer when raw.len > 0. /mem/free raw
+            h = env.next_handle
+            env.next_handle <- env.next_handle + 1
+            idx = /instr/castWrap USize (h band 15)
+            env.abi_for_handle[idx] <- if /str/contains raw "BAD_ABI". U32 99 else reload/native_module_abi_version
+            env.ver_for_handle[idx] <- if /str/contains raw "RENDER_V2". I32 20 else I32 10
+            appendTrace @env.trace "dlopen"
+            h
+        (reload/DynLibLoader 'Shared).dlSym h sym => do
+            kind : U64 = if /str/eql sym "tess_host_mod_abi_version". 1
+                else if /str/eql sym "tess_host_mod_on_load". 2
+                else if /str/eql sym "tess_host_mod_on_unload". 3
+                else if /str/eql sym "tess_host_mod_on_reload". 4
+                else if /str/eql sym "tess_host_mod_export_state". 5
+                else if /str/eql sym "tess_host_mod_step". 6
+                else 0
+            if kind == 0. null else (h bshl 8) bor kind
+        (reload/DynLibLoader 'Shared).dlClose _h => do
+            env.closed_handles <- env.closed_handles + 1
+            appendTrace @env.trace "dlclose"
+            true
+        (reload/DynLibLoader 'Shared).dlLastError out => do
+            out.appendSlice "mock dl error"
+        (reload/DynLibLoader 'Shared).callAbiVersion tok => do
+            h = tok bshr 8
+            env.abi_for_handle[/instr/castWrap USize (h band 15)]
+        (reload/DynLibLoader 'Shared).callLifecycle tok _sh => do
+            kind = tok band 0xFF
+            if kind == 2.
+                appendTrace @env.trace "on_load"
+                env.saved_counter <- 100
+            else when kind == 3.
+                appendTrace @env.trace "on_unload"
+            0
+        (reload/DynLibLoader 'Shared).callExportState _tok _sh out_s _cap => do
+            appendTrace @env.trace "export"
+            out_s.clear ()
+            out_s.append (/instr/castWrap U8 env.saved_counter)
+            0
+        (reload/DynLibLoader 'Shared).callOnReload tok _sh st => do
+            h = tok bshr 8
+            env.active_ver_tag <- env.ver_for_handle[/instr/castWrap USize (h band 15)]
+            when st.len == 1.
+                env.saved_counter <- I32 st[0]
+            appendTrace @env.trace "on_reload"
+            0
+        (reload/DynLibLoader 'Shared).callStep tok _sh _dt => do
+            h = tok bshr 8
+            v = env.ver_for_handle[/instr/castWrap USize (h band 15)]
+            env.saved_counter <- env.saved_counter + v
+            env.saved_counter
 
 test native_reloader_versioning_state_handoff_rollback_and_unload = fun -> () with [
     /mem/ReadWrite 'Shared

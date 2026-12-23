@@ -80,35 +80,37 @@ test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun -> (
             /testing/expectEqual (U32 0x48) test_inp.chars[0]
             /testing/expectEqual (U32 0x69) test_inp.chars[1]
 
-            test_ren.runTextShaper fun.
-                test_ctx.runFrame @test_inp fun.
-                    sc/col {
-                        .class = sc/class_card
-                        .sizing = sc/fixed2 320.0 240.0
-                        .style = {
-                            .padding = sc/pad 12.0
-                            .gap = 8.0
-                            .shadow = {
-                                .color = sc/rgba 0.0 0.0 0.0 0.35
-                                .offset = [0.0, 4.0]
-                                .blur = 8.0
-                            }
+            _ = do
+                sc/col {
+                    .class = sc/class_card
+                    .sizing = sc/fixed2 320.0 240.0
+                    .style = {
+                        .padding = sc/pad 12.0
+                        .gap = 8.0
+                        .shadow = {
+                            .color = sc/rgba 0.0 0.0 0.0 0.35
+                            .offset = [0.0, 4.0]
+                            .blur = 8.0
                         }
+                    }
+                } fun.
+                    sw/label "Hello Grout UI" {}
+                    sc/image {
+                        .texture_id = 0
+                        .sizing = sc/fixed2 24.0 24.0
+                        .tint = sc/hex 0x38BDF8
+                    }
+                    sw/scrollView {
+                        .id = "sv_test"
+                        .sizing = sc/fixed2 280.0 100.0
                     } fun.
-                        sw/label "Hello Grout UI" {}
-                        sc/image {
-                            .texture_id = 0
-                            .sizing = sc/fixed2 24.0 24.0
-                            .tint = sc/hex 0x38BDF8
-                        }
-                        sw/scrollView {
-                            .id = "sv_test"
-                            .sizing = sc/fixed2 280.0 100.0
-                        } fun.
-                            sw/label "Clipped Row A" {}
-                            sw/label "Clipped Row B" {}
-                        sc/Ui.setCursor .pointer
-                        sc/Ui.copyToClipboard "copied-ui"
+                        sw/label "Clipped Row A" {}
+                        sw/label "Clipped Row B" {}
+                    sc/Ui.setCursor .pointer
+                    sc/Ui.copyToClipboard "copied-ui"
+            where
+                test_ren.runTextShaper
+                test_ctx.runFrame @test_inp
 
             out1 = local test_ctx.frameOutput ()
             win/runWithWindowState @test_ws fun.
@@ -137,20 +139,22 @@ test grout_ui_renderer_scissor_batching_atlas_upload_and_input_bridge = fun -> (
 
             ;; Frame 2 (steady state with identical glyphs): zero atlas uploads.
             rec.clearCommands ()
-            test_ren.runTextShaper fun.
-                test_ctx.runFrame @test_inp fun.
-                    sc/col {
-                        .class = sc/class_card
-                        .sizing = sc/fixed2 320.0 240.0
-                        .style = { .padding = sc/pad 12.0, .gap = 8.0 }
+            _ = do
+                sc/col {
+                    .class = sc/class_card
+                    .sizing = sc/fixed2 320.0 240.0
+                    .style = { .padding = sc/pad 12.0, .gap = 8.0 }
+                } fun.
+                    sw/label "Hello Grout UI" {}
+                    sw/scrollView {
+                        .id = "sv_test"
+                        .sizing = sc/fixed2 280.0 100.0
                     } fun.
-                        sw/label "Hello Grout UI" {}
-                        sw/scrollView {
-                            .id = "sv_test"
-                            .sizing = sc/fixed2 280.0 100.0
-                        } fun.
-                            sw/label "Clipped Row A" {}
-                            sw/label "Clipped Row B" {}
+                        sw/label "Clipped Row A" {}
+                        sw/label "Clipped Row B" {}
+            where
+                test_ren.runTextShaper
+                test_ctx.runFrame @test_inp
 
             st2 = test_ren.renderFrame
                 pass
