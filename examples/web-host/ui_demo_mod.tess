@@ -202,13 +202,13 @@ private buildShowcaseUi = fun -> () with [
                 }
             } fun.
                 sc/flow { .sizing = sc/growW () } fun.
-                    sc/span "Portable " {}
+                    sc/span "Portable "
                     sc/inlineBox {
                         .class = sc/class_badge_ok
                         .style = { .padding = sc/padXY 6.0 2.0 }
                     } fun.
-                        sc/text "SDF" {}
-                    sc/span " UI running over GroutGfx (WebGPU / WebGL2)." {}
+                        sc/text "SDF"
+                    sc/span " UI running over GroutGfx (WebGPU / WebGL2)."
 
                 chk = local g_checked
                 sw/checkbox "Card drop shadows" @chk { .id = "chk_shadows" }
@@ -246,7 +246,7 @@ private buildShowcaseUi = fun -> () with [
                     .shadow = card_shadow
                 }
             } fun.
-                sw/label "Scrollable Scissor List" {}
+                sw/label "Scrollable Scissor List"
                 sw/scrollView {
                     .id = "sv_items"
                     .sizing = sc/sizing (sc/grow ()) (sc/fixed 160.0)
@@ -261,7 +261,7 @@ private buildShowcaseUi = fun -> () with [
                                 .sizing = sc/growW ()
                                 .style = { .padding = sc/padXY 10.0 6.0 }
                             } fun.
-                                sw/label "Scrollable Row Item" {}
+                                sw/label "Scrollable Row Item"
                         i <- i + 1
 
 ;;; Initialize the Slate UI context, portable `.spirv32` SDF renderer, and demo state.
