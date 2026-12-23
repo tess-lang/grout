@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TESS_TOOLCHAIN: latest
+  TESS_TOOLCHAIN: edge
 
 jobs:
   build-and-test:
