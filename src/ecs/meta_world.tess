@@ -257,12 +257,12 @@ public MetaWorld = fun RM: Region -> Type.
                 self.world.deinit ()
 
         ;;; Borrow the underlying `World RM RM` for direct queries, commands, and resources.
-        worldPtr = fun self: ptr $R Self -> ptr R InnerWorld with [/mem/Read R].
+        worldPtr = fun self: ptr $R Self -> ptr R InnerWorld.
             @self.world
 
         ;;; Apply staged commands in the Meta-World.
         flush = fun self: ptr $R Self -> ()
-            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 self.world.flush ()
 
         ;;; Spawn an extension entity with `ExtensionMeta` and `PermissionPolicy`, flushing immediately.
@@ -270,7 +270,7 @@ public MetaWorld = fun RM: Region -> Type.
             self: ptr $R Self
             meta: ExtensionMeta
             policy: PermissionPolicy
-        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        -> EntityId with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             e = self.world.spawn ()
             self.world.add e self.handles.extension_meta meta
             self.world.add e self.handles.permission_policy policy
@@ -282,7 +282,7 @@ public MetaWorld = fun RM: Region -> Type.
             self: ptr $R Self
             sim: SimWorldHandle
             owner: opt EntityId
-        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        -> EntityId with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             e = self.world.spawn ()
             self.world.add e self.handles.sim_world_handle sim
             when owner is val ow.
@@ -295,7 +295,7 @@ public MetaWorld = fun RM: Region -> Type.
             self: ptr $R Self
             win: WindowHandle
             owner: opt EntityId
-        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        -> EntityId with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             e = self.world.spawn ()
             self.world.add e self.handles.window_handle win
             when owner is val ow.
@@ -308,7 +308,7 @@ public MetaWorld = fun RM: Region -> Type.
             self: ptr $R Self
             hook: RegisteredHook
             owner: EntityId
-        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        -> EntityId with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             e = self.world.spawn ()
             self.world.add e self.handles.registered_hook hook
             self.world.link e self.handles.owned_by owner
@@ -320,7 +320,7 @@ public MetaWorld = fun RM: Region -> Type.
             self: ptr $R Self
             pack: LoadedPack
             owner: EntityId
-        -> EntityId with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        -> EntityId with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             e = self.world.spawn ()
             self.world.add e self.handles.loaded_pack pack
             self.world.link e self.handles.owned_by owner
@@ -329,19 +329,19 @@ public MetaWorld = fun RM: Region -> Type.
 
         ;;; Link `dependent --DependsOn--> dependency` and flush.
         addDependency = fun self: ptr $R Self, dependent: EntityId, dependency: EntityId -> ()
-            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 self.world.link dependent self.handles.depends_on dependency
                 self.world.flush ()
 
         ;;; Link `hook_entity --OverridesHook--> target_entity` and flush.
         addHookOverride = fun self: ptr $R Self, hook_entity: EntityId, target_entity: EntityId -> ()
-            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 self.world.link hook_entity self.handles.overrides_hook target_entity
                 self.world.flush ()
 
         ;;; Link `provider --ProvidesCap--> capability_entity` and flush.
         addCapabilityProvider = fun self: ptr $R Self, provider: EntityId, cap_entity: EntityId -> ()
-            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 self.world.link provider self.handles.provides_cap cap_entity
                 self.world.flush ()
 

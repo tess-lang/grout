@@ -398,12 +398,12 @@ private argU64 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> U64 with 
 
 private setResAt = fun results: opt ptr 'C buffer WT/TessVal, idx: USize, v: WRT/WasmVal -> () with [/mem/Write 'C].
     when results is val r.
-        /unsafe/eraseAction. do
-            r[idx] <- WRT/toRawVal v
+        p : ptr 'C WT/TessVal = /unsafe/eraseAction @r[idx]
+        p.* <- WRT/toRawVal v
 
 ;;; Borrow a bounds-checked slice from the active Wasm caller's default Memory 0.
 public readCallerMem0 = fun caller: opt ptr 'C Opaque, ptr_off: U32, len: U32 -> str 'C
-    with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    with [/host/Interop, /ctrl/Err].
         when len == 0. return /mem/emptySlice 'C U8
         ms = WRT/callerMemory caller "memory" orelse /ctrl/fail 'WasmMemoryError "guest missing default 'memory' export"
         off_u = /instr/castWrap USize ptr_off
@@ -438,6 +438,7 @@ private runCb = fun
 
 ;; Re-entrant Wasm32 ECS event trampoline staging (comp, ev) in guest Memory 0 scratch
 
+;; tess-lint: allow(unused_effect)
 private wasmEventTrampoline : ErasedHandlerFn = fun
     ctx: ptr 'C EventContext
     entity: EntityId
@@ -1143,7 +1144,7 @@ public configureGroutEnv = fun
 
 private instantiateRawViaEnv = fun
     hctx: ptr 'C WasmHostContext
-    mod_id: str $Rm
+    _mod_id: str $Rm
     wasm_bytes: str $Rw
     sidecar_abi: opt str $Rj
     policy: ptr 'C (/ext/PolicySpec 'C)
@@ -1153,7 +1154,6 @@ private instantiateRawViaEnv = fun
     guest_id: U32
     env_out: ptr $Re opt ptr 'C (EvB/EnvBuilder 'C)
 -> EvB/WasmGuest 'C with [
-    /mem/Read Rm
     /mem/Read Rw
     /mem/Read Rj
     /mem/ReadWrite Re
@@ -1361,7 +1361,7 @@ public runGuestSwapBackend = fun
                 hctx.hook_bridge.registerGuest staged_id sg
                 return
 
-            id_copy = local (/mem/ArrayList 'C U8).fromSlice (hctx.staged_mod_id.slice ())
+            id_copy = (/mem/ArrayList 'C U8).fromSlice (hctx.staged_mod_id.slice ())
             hctx.guests.append GuestSlot{
                 .active = true
                 .guest_id = staged_id
@@ -1607,7 +1607,7 @@ public WasmHost = newtype struct {
 
     ;;; Release all guests, reloaders, ECS world, app subsystems, and Wasmtime runtime.
     deinit = fun self: ptr $R Self -> ()
-        with [/mem/ReadWrite R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+        with [/mem/ReadWrite R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop].
             when self.state is val st.
                 when st.asset_reloader is val ar.
                     ar.deinit ()
@@ -1843,7 +1843,6 @@ public WasmHost = newtype struct {
             /mem/Read R
             /mem/Read Rm
             /mem/Read Re
-            /mem/ReadWrite 'Shared
             /mem/ReadWrite 'C
             /mem/Alloc 'C
             /host/Interop
@@ -1866,7 +1865,6 @@ public WasmHost = newtype struct {
         with [
             /mem/Read R
             /mem/Read Rm
-            /mem/ReadWrite 'Shared
             /mem/ReadWrite 'C
             /mem/Alloc 'C
             /host/Interop
@@ -1895,7 +1893,6 @@ public WasmHost = newtype struct {
             /mem/Read R
             /mem/Read Rm
             /mem/Read Re
-            /mem/ReadWrite 'Shared
             /mem/ReadWrite 'C
             /mem/Alloc 'C
             /host/Interop
@@ -1917,7 +1914,6 @@ public WasmHost = newtype struct {
     tickAllWasmMods = fun self: ptr $R Self, dt: F32 -> ()
         with [
             /mem/Read R
-            /mem/ReadWrite 'Shared
             /mem/ReadWrite 'C
             /mem/Alloc 'C
             /host/Interop
@@ -1936,7 +1932,6 @@ public WasmHost = newtype struct {
     stepAppFrame = fun self: ptr $R Self, dt: F32 -> U32
         with [
             /mem/Read R
-            /mem/ReadWrite 'Shared
             /mem/ReadWrite 'C
             /mem/Alloc 'C
             /host/Interop
@@ -1983,7 +1978,6 @@ public WasmHost = newtype struct {
         /mem/ReadWrite 'C
         /mem/Alloc 'C
         /fs/FsRead 'C
-        /time/Clock
         Reload/GuestCompiler 'C
         Reload/ReloadMigrationHook 'C
         Reload/ShaderPipelineSwapper 'C

@@ -2,7 +2,7 @@
 ;;;
 ;;; Usage:
 ;;;   tess build --manifest grout/package.tess --list-steps
-;;;   tess build --manifest grout/package.tess [test|test-native|test-wasm|test-native-so|glfw|test-glfw|web-host|test-web-host|check|fmt-check]
+;;;   tess build --manifest grout/package.tess [test|test-native|test-wasm|test-native-so|glfw|test-glfw|web-host|test-web-host|check|fmt-check|lint]
 
 private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
 
@@ -435,7 +435,7 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
     defer d_idx.deinit ()
     copyIfStale ctx (s_idx.slice ()) (d_idx.slice ())
 
-    ;; Stage Slate's bundled IBM Plex Sans font for optional runtime font-swap verification.
+    ;; Stage Slate's bundled Noto Sans font for optional runtime font-swap verification.
     bundled_font_src = local ctx.path "../slate/assets/fonts/IBMPlexSans-Regular.ttf"
     defer bundled_font_src.deinit ()
     d_font = local ctx.outPath "web-host/ui-font.ttf"
@@ -599,6 +599,24 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.setCwd (ctx.rootDir ())
     ctx.runChecked @cmd "grout formatting check failed"
 
+private runLint = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Linting Tess sources across grout/"
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "lint"
+    cmd.arg "-Werror"
+    cmd.arg "--manifest"
+    cmd.arg (man_p.slice ())
+    ctx.addStdlibFlag @cmd
+    cmd.arg "src"
+    cmd.arg "test"
+    cmd.arg "examples"
+    cmd.arg "build.tess"
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "grout lint check failed"
+
 public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
     s_glfw = b.addNamedTask "glfw" "Build vendored GLFW 3.4 static library (grout/tess-out/lib/libglfw.a)" buildGlfw
     s_test_glfw = b.addNamedTask "test-glfw" "Compile and run native vendored GLFW 3.4 smoke test" testGlfw
@@ -611,14 +629,17 @@ public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEf
     s_native = b.addNamedTask "test-native" "Run grout freestanding test suite on native target" testNative
     s_wasm = b.addNamedTask "test-wasm" "Run grout freestanding test suite on wasm32 target" testWasm
     s_so = b.addNamedTask "test-native-so" "Run real native --emit=sharedlib .so hot-reload integration test" testNativeSo
-    s_check = b.addNamedTask "check" "Typecheck and lower grout/src/lib.tess for native and wasm32" runCheck
+    _ = b.addNamedTask "check" "Typecheck and lower grout/src/lib.tess for native and wasm32" runCheck
     s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across grout sources and tests" runFmtCheck
+    s_lint = b.addNamedTask "lint" "Verify zero tess lint warnings across grout/" runLint
 
-    s_test = b.step "test" "Run all grout tests (native, wasm32, .so reload, vendored GLFW, and WebGPU host smoke)"
+    s_test = b.step "test" "Run all grout tests (native, wasm32, .so reload, vendored GLFW, WebGPU host smoke, fmt, lint)"
     b.dependOn s_test s_native
     b.dependOn s_test s_wasm
     b.dependOn s_test s_so
     b.dependOn s_test s_test_glfw
     b.dependOn s_test s_test_web
+    b.dependOn s_test s_fmt
+    b.dependOn s_test s_lint
 
     _ = b.aliasStep "default" "Default step (runs full grout verification suite)" s_test

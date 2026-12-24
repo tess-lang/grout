@@ -92,7 +92,7 @@ public EmbedCompiler = newtype struct {
             self.compiler.setModManifestJson json_bytes
 
     ;;; Clear any explicit `tess.mod` JSON override.
-    clearModManifest = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/ReadWrite 'C].
+    clearModManifest = fun self: ptr $R Self -> () with [/mem/ReadWrite R].
         self.compiler.clearModManifest ()
 
     ;;; Compile a `.tesspack` asset bundle in-process from declarative `.asset.tess` and raw asset files.

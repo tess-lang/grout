@@ -291,7 +291,7 @@ public VersionReq = newtype struct {
         sl = loc.clauses.slice ()
         i = local USize 0
         while i < sl.len.
-            when not clauseMatches sl[i] ver. return false
+            unless clauseMatches sl[i] ver. return false
             i <- i + 1
         true
 
@@ -340,7 +340,6 @@ public ModDep = fun R: Region -> Type.
         ;;; Release all owned string buffers in this dependency entry.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.id.deinit ()

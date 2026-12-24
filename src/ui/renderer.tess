@@ -383,7 +383,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
 
     ;;; Update fallback metadata (`is_emoji`, `language`) on a registered font.
     setFontMeta = fun self: ptr $Rs Self, font_id: st/FontId, meta: st/FontEntryMeta -> ()
-        with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+        with [/mem/Read Rs, /mem/ReadWrite R].
             self.fonts.setFontMeta font_id meta
 
     ;;; Discharge `effect TextShaper` against this renderer's `FontRegistry`.
@@ -688,7 +688,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                         sub_bin = /instr/floatToIntSat U8 (q4_x - int_x * 4.0)
                         match self.fonts.ensureGlyphInAtlasesSubpixel @self.atlas @self.color_atlas gr.font_id g.glyph_id gr.font_size eff_sf sub_bin gr.color.
                             val _ => ()
-                            null => when not retried_clear.
+                            null => unless retried_clear.
                                 (@self.atlas).clear ()
                                 (@self.color_atlas).clear ()
                                 retried_clear <- true
@@ -698,7 +698,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                         gi <- gi + 1
                     when need_retry. break
                 pci <- pci + 1
-            when not need_retry. done_preraster <- true
+            unless need_retry. done_preraster <- true
 
         uploads = self.syncAtlasToGpu () + self.syncColorAtlasToGpu ()
 

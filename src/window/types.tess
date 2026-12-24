@@ -369,7 +369,7 @@ public InputState = newtype struct {
             was_down = self.mouse_buttons band bit != 0
             if down.
                 self.mouse_buttons <- self.mouse_buttons bor bit
-                when not was_down.
+                unless was_down.
                     self.mouse_buttons_pressed <- self.mouse_buttons_pressed bor bit
             else
                 self.mouse_buttons <- self.mouse_buttons band bnot bit

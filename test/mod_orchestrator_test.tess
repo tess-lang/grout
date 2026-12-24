@@ -236,7 +236,7 @@ test orchestrator_dag_topo_semver_and_cycle_diagnostics = fun -> () with [
         m_comb = local (mod/ModManifest 'Shared).init "demo.combat" (mod/SemVer.make 2 1 4)
         m_comb.addDep "demo.core" "^1.2.0"
 
-        m_core = local (mod/ModManifest 'Shared).init "demo.core" (mod/SemVer.make 1 2 5)
+        m_core = (mod/ModManifest 'Shared).init "demo.core" (mod/SemVer.make 1 2 5)
 
         ;; Register intentionally out of dependency order to verify topological sorting.
         _ = orch.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = m_boss }
@@ -263,7 +263,7 @@ test orchestrator_dag_topo_semver_and_cycle_diagnostics = fun -> () with [
         mb1 = local (mod/ModManifest 'Shared).init "mod.x" (mod/SemVer.make 1 0 0)
         mb1.addDep "mod.missing" "^1.0.0"
         mb1.addDep "mod.old" "^2.0.0"
-        mb2 = local (mod/ModManifest 'Shared).init "mod.old" (mod/SemVer.make 1 5 0)
+        mb2 = (mod/ModManifest 'Shared).init "mod.old" (mod/SemVer.make 1 5 0)
         _ = orch_bad.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = mb1 }
         _ = orch_bad.registerNative (mod/NativeExtensionDesc 'Shared){ .manifest = mb2 }
         rep_bad = local orch_bad.resolveGraph ()
@@ -438,10 +438,12 @@ private MutualTrace = struct {
     .mounted_pack_id: asset/MountId = asset/MountId.invalid
 }
 
+;; tess-lint: allow(unused_effect)
 private alchemyService = fun _ctx: opt ptr 'Shared Opaque, a: I32, b: I32 -> I32
     with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
         a * 10 + b
 
+;; tess-lint: allow(unused_effect)
 private blacksmithService = fun _ctx: opt ptr 'Shared Opaque, a: I32, b: I32 -> I32
     with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
         (a + b) * 2
@@ -528,8 +530,8 @@ test orchestrator_tier2_mutual_deps_and_relational_unload = fun -> () with [
 
         ;; Mutual peers (`mod.alchemy` & `mod.blacksmith`) have NO Tier-1 DAG edge between them;
         ;; `mod.enchant` depends on `mod.alchemy` to test `DependsOn` unload protection & cascade.
-        m_alch = local (mod/ModManifest 'Shared).init "mod.alchemy" (mod/SemVer.make 1 0 0)
-        m_bs = local (mod/ModManifest 'Shared).init "mod.blacksmith" (mod/SemVer.make 1 0 0)
+        m_alch = (mod/ModManifest 'Shared).init "mod.alchemy" (mod/SemVer.make 1 0 0)
+        m_bs = (mod/ModManifest 'Shared).init "mod.blacksmith" (mod/SemVer.make 1 0 0)
         m_ench = local (mod/ModManifest 'Shared).init "mod.enchant" (mod/SemVer.make 1 0 0)
         m_ench.addDep "mod.alchemy" "^1.0.0"
 

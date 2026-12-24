@@ -140,7 +140,7 @@ private readU64LeChecked = fun src: str $R, pos: ptr $Rp USize -> U64
         U64 lo bor (U64 hi bshl 32)
 
 private readBytesChecked = fun src: str $R, pos: ptr $Rp USize, len: USize -> str R
-    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+    with [/mem/ReadWrite Rp, /ctrl/Err].
         when len > src.len - pos.*.
             /ctrl/fail 'CorruptSchema "TypeSchema payload slice exceeds input bounds"
         start = pos.*

@@ -428,6 +428,7 @@ test world_snapshot_serialize_and_deserialize_roundtrip = fun -> () with [
             /ctrl/Err => fun _e. mismatch_caught <- true
         /testing/expect mismatch_caught
 
+;; tess-lint: allow(unused_effect)
 private onDamage = fun
     _ctx: ptr 'Shared (ecs/EventContext 'Shared 'Ecs)
     _e: ecs/EntityId

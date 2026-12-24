@@ -260,8 +260,8 @@ test guest_reloader_deterministic_pipeline_debounce_rollback_and_shaders = fun -
         orch = local (mod/ModOrchestrator 'Shared).init ()
         defer orch.deinit ()
 
-        w0 = local buildSyntheticGuestWasm 'Shared guest_abi_ok (U64 0xAAA1)
-        m_gp = local (mod/ModManifest 'Shared).init "demo.gameplay" (mod/SemVer.make 1 0 0)
+        w0 = buildSyntheticGuestWasm 'Shared guest_abi_ok (U64 0xAAA1)
+        m_gp = (mod/ModManifest 'Shared).init "demo.gameplay" (mod/SemVer.make 1 0 0)
         _ = orch.registerWasm (mod/WasmModDesc 'Shared){
             .manifest = m_gp
             .policy = ecs/PermissionPolicy{
@@ -428,7 +428,7 @@ test dual_mode_extension_dev_wasm_vs_release_native = fun -> () with [
 
         src_p = local (/mem/ArrayList 'Shared U8).empty
         src_p.appendSlice "/mods/combat.tess"
-        m_dev = local (mod/ModManifest 'Shared).init "firstparty.combat" (mod/SemVer.make 1 0 0)
+        m_dev = (mod/ModManifest 'Shared).init "firstparty.combat" (mod/SemVer.make 1 0 0)
         _ = vfs.runRead fun.
             do
                 rel_dev.registerDualMode @orch_dev (reload/DualModeExtension 'Shared){
@@ -453,7 +453,7 @@ test dual_mode_extension_dev_wasm_vs_release_native = fun -> () with [
 
         src_p2 = local (/mem/ArrayList 'Shared U8).empty
         src_p2.appendSlice "/mods/combat.tess"
-        m_rel = local (mod/ModManifest 'Shared).init "firstparty.combat" (mod/SemVer.make 1 0 0)
+        m_rel = (mod/ModManifest 'Shared).init "firstparty.combat" (mod/SemVer.make 1 0 0)
         _ = vfs.runRead fun.
             do
                 rel_prod.registerDualMode @orch_rel (reload/DualModeExtension 'Shared){

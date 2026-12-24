@@ -102,6 +102,7 @@ jobs:
         working-directory: grout
         run: |
           tess build fmt-check
+          tess build lint
           tess build check
           tess build test-native
           tess build test-wasm

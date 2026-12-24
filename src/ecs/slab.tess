@@ -229,7 +229,7 @@ public SlabAllocator = fun RM: Region, RSlab: Region -> Type.
                     k <- k - 1
                 sl[pos] <- FreeBlock{ .offset = off, .size = size }
 
-                cur_idx = local pos
+                cur_idx = pos
                 when cur_idx + 1 < self.free_blocks.len ().
                     cur = self.free_blocks.get cur_idx catch unreachable
                     right = self.free_blocks.get (cur_idx + 1) catch unreachable

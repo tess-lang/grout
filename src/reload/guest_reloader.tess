@@ -50,7 +50,6 @@ public CompiledWasm = fun RM: Region -> Type.
         ;;; Release all owned byte buffers.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.wasm_bytes.deinit ()
@@ -167,7 +166,6 @@ public GuestReloadEvent = fun RM: Region -> Type.
         ;;; Release owned string buffers.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.mod_id.deinit ()
@@ -637,7 +635,7 @@ public GuestReloader = fun RM: Region -> Type.
                     return ev
             abi_committed = local false
             defer do
-                when not abi_committed. new_abi_box.deinit ()
+                unless abi_committed. new_abi_box.deinit ()
                 /mem/destroy new_abi_box
 
             policy = orch.modPolicy (mod_id_copy.slice ()) orelse ecs/PermissionPolicy{}
@@ -685,7 +683,7 @@ public GuestReloader = fun RM: Region -> Type.
                     ev.detail.appendSlice (ep.last_error.slice ())
                     return ev
             swapped = local false
-            defer when not swapped. (GuestSwapBackend RM).discardStaged staged_id
+            defer unless swapped. (GuestSwapBackend RM).discardStaged staged_id
 
             ;; Decode embedded inline shaders (`tess.shaders`) prior to swap so corrupt sections fail early.
             shaders_opt : opt (/mem/ArrayList RM (/ext/EmbeddedShaderEntry RM)) = do
@@ -932,7 +930,7 @@ public GuestReloader = fun RM: Region -> Type.
                     when ep.pending_rebuild.
                         quiet_ns = now.asNs () - ep.last_change_ns
                         if quiet_ns < self.config.debounce_window.asNs ().
-                            ev_d = local (GuestReloadEvent RM){
+                            ev_d = (GuestReloadEvent RM){
                                 .mod_id = dupBytes RM (ep.mod_id.slice ())
                                 .outcome = .debouncing
                                 .generation = ep.generation
@@ -1035,6 +1033,7 @@ public LibTessCCompiler = newtype struct {
     .handle: opt ptr 'C Opaque = null
 } with
     ;;; Create a new in-process `libtess` compiler configured with `stdlib_root` and optional `manifest_path`.
+    ;; tess-lint: allow(unused_effect)
     init = fun
         stdlib_root: str 'C
         manifest_path: str 'C
@@ -1146,7 +1145,6 @@ public CliGuestCompiler = fun RM: Region -> Type.
         ;;; Release all owned path buffers.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.tess_bin.deinit ()

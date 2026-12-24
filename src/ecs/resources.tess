@@ -14,10 +14,10 @@ TypeRegistry = ~/ecs/registry/TypeRegistry
 
 ;;; Type-erased destroyer function pointer freeing a typed `RM` host resource box.
 public HostDestroyFn = fun RM: Region -> Type.
-    ptr 'Constant (fun p: ptr RM Opaque -> () with [/mem/ReadWrite RM, /mem/Alloc RM])
+    ptr 'Constant (fun p: ptr RM Opaque -> () with [/mem/Alloc RM])
 
 private makeHostDestroyFn = fun RM: Region, erase T: Type -> HostDestroyFn RM.
-    fun p: ptr RM Opaque -> () with [/mem/ReadWrite RM, /mem/Alloc RM].
+    fun p: ptr RM Opaque -> () with [/mem/Alloc RM].
         typed : ptr RM T = /unsafe/eraseAction (/refl/bitCast p)
         /mem/destroy typed
 
@@ -119,7 +119,7 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
 
             when self.by_id.get res_id is val existing_idx.
                 sp = self.slots.getPtr (/instr/castWrap USize existing_idx) catch unreachable
-                when not sp.present.
+                unless sp.present.
                     when info.size > 0.
                         sp.slab_offset <- slab.allocBytesFor world_id info.size info.align
                     sp.present <- true

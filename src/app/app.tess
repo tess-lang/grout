@@ -137,11 +137,17 @@ private SimWorldSlot = fun RM: Region, RSlab: Region -> Type.
         .active: Bool = true
     }
 
+;; tess-lint: allow(unused_effect)
 private noopStartupBase = fun _ctx: StartupCtx -> () with [/ctrl/Err]. ()
+;; tess-lint: allow(unused_effect)
 private noopFixedBase = fun _ctx: FixedStepCtx -> () with [/ctrl/Err]. ()
+;; tess-lint: allow(unused_effect)
 private noopFrameBase = fun _ctx: FrameCtx -> () with [/ctrl/Err]. ()
+;; tess-lint: allow(unused_effect)
 private noopRenderBase = fun _ctx: RenderCtx -> () with [/ctrl/Err]. ()
+;; tess-lint: allow(unused_effect)
 private noopReloadBase = fun _ctx: ReloadCtx -> () with [/ctrl/Err]. ()
+;; tess-lint: allow(unused_effect)
 private noopShutdownBase = fun _ctx: ShutdownCtx -> () with [/ctrl/Err]. ()
 
 ;;; Heap-boxed internal state for `App RM RSlab` ensuring stable `ptr RM` references for `HostRefs`.
@@ -346,7 +352,6 @@ public App = fun RM: Region, RSlab: Region -> Type.
             /mem/Read Rs
             /mem/Read Rn
             /mem/ReadWrite RM
-            /mem/ReadWrite RSlab
             /mem/Alloc RM
             /ctrl/Err
         ].

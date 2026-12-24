@@ -135,7 +135,8 @@ public GroutEcsSlab = effect [/attr/abi "grout.ecs.slab"].
 
 ;;; Return a raw buffer pointer to byte 0 of the active ECS slab in region `RSlab`.
 public slabBaseIn = fun RSlab: Region -> ptr RSlab buffer U8 with [GroutEcsSlab].
-    /unsafe/eraseAction. /refl/bitCast (ptr RSlab buffer U8) (/instr/castWrap USize (GroutEcsSlab.slabBaseAddr ()))
+    addr = GroutEcsSlab.slabBaseAddr ()
+    /unsafe/eraseAction. /refl/bitCast (ptr RSlab buffer U8) (/instr/castWrap USize addr)
 
 ;;; Return a raw buffer pointer to byte 0 of the shared `EcsMem` slab.
 public slabBase = fun -> ptr EcsMem buffer U8 with [GroutEcsSlab].
@@ -602,7 +603,7 @@ public QueryCursorTable = fun RM: Region -> Type.
                 i = local USize 0
                 while i < self.cursors.len ().
                     cp = self.cursors.getPtr i catch unreachable
-                    when not cp.active.
+                    unless cp.active.
                         cp.* <- QueryCursor{ .active = true, .spec = spec, .next_arch = 0 }
                         return /instr/castWrap U32 (i + 1)
                     i <- i + 1
@@ -620,7 +621,7 @@ public QueryCursorTable = fun RM: Region -> Type.
             idx = /instr/castWrap USize (qh - 1)
             when idx >= self.cursors.len (). return null
             cp = self.cursors.getPtr idx catch unreachable
-            when not cp.active. return null
+            unless cp.active. return null
             findMatchingChunk world cp
 
         ;;; Release cursor handle `qh` for reuse.

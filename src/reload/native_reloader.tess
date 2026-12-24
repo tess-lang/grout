@@ -106,7 +106,6 @@ public PersistentShell = fun RM: Region -> Type.
         ;;; Release the state handoff buffer owned by this shell.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.state_handoff.deinit ()
@@ -265,7 +264,6 @@ public CliSharedLibCompiler = fun RM: Region -> Type.
         ;;; Release all owned path buffers.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.tess_bin.deinit ()
@@ -352,7 +350,6 @@ public NativeReloadEvent = fun RM: Region -> Type.
         ;;; Release owned string buffers.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.name.deinit ()
@@ -554,7 +551,7 @@ public NativeReloader = fun RM: Region -> Type.
         ].
             desc = local desc_in
             transferred = local false
-            defer when not transferred. desc.deinit ()
+            defer unless transferred. desc.deinit ()
 
             when self.findSlot (desc.name.slice ()) != null.
                 /ctrl/fail 'DuplicateNativeModule "native host module with this name is already loaded"
@@ -711,7 +708,7 @@ public NativeReloader = fun RM: Region -> Type.
             cand_ver = ep.next_version_seq
             new_lib_path = local buildVersionedLibPath RM (ep.cache_dir.slice ()) (mod_name.slice ()) cand_ver self.config.lib_ext
             path_transferred = local false
-            defer when not path_transferred. new_lib_path.deinit ()
+            defer unless path_transferred. new_lib_path.deinit ()
 
             ev = local (NativeReloadEvent RM){
                 .name = dupBytes RM (mod_name.slice ())
@@ -921,7 +918,7 @@ public NativeReloader = fun RM: Region -> Type.
                     when ep.pending_rebuild.
                         quiet_ns = now.asNs () - ep.last_change_ns
                         if quiet_ns < self.config.debounce_window.asNs ().
-                            ev_d = local (NativeReloadEvent RM){
+                            ev_d = (NativeReloadEvent RM){
                                 .name = dupBytes RM (ep.name.slice ())
                                 .outcome = .debouncing
                                 .generation = ep.generation

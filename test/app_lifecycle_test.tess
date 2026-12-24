@@ -6,7 +6,6 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-ecs = ~/ecs
 mod = ~/mod
 app = ~/app
 
@@ -159,7 +158,7 @@ test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
             tr.events.deinit ()
             /mem/destroy tr
 
-        m_core = local (mod/ModManifest 'Shared).init "app.core" (mod/SemVer.make 1 0 0)
+        m_core = (mod/ModManifest 'Shared).init "app.core" (mod/SemVer.make 1 0 0)
         m_game = local (mod/ModManifest 'Shared).init "app.gameplay" (mod/SemVer.make 1 0 0)
         m_game.addDep "app.core" "^1.0.0"
 

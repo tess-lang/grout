@@ -136,7 +136,6 @@ public ModDiag = fun R: Region -> Type.
         ;;; Release owned string buffers for this diagnostic.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.mod_id.deinit ()
@@ -266,7 +265,6 @@ public CrossGuestRoute = fun R: Region -> Type.
         ;;; Release all owned buffers in this route descriptor.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.abi_name.deinit ()
@@ -434,7 +432,6 @@ public ServiceEntry = fun RM: Region -> Type.
         ;;; Release owned string buffers for this service entry.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.name.deinit ()
@@ -454,7 +451,6 @@ public HookPointAnchor = fun RM: Region -> Type.
         ;;; Release the owned name buffer.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.name.deinit ()
@@ -485,7 +481,6 @@ public ModSummary = fun RM: Region -> Type.
         ;;; Release the owned identifier buffer.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.id.deinit ()
@@ -1170,7 +1165,6 @@ private CapProviderEntry = fun RM: Region -> Type.
     } with
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.abi_name.deinit ()
@@ -1451,7 +1445,7 @@ public ModOrchestrator = fun RM: Region -> Type.
 
         ;;; Toggle the Tier-2 registry-sealed flag (used by `/grout/reload` around single-mod `declare`/`wire`).
         setRegistriesSealed = fun self: ptr $Rs Self, sealed: Bool -> ()
-            with [/mem/ReadWrite Rs, /mem/ReadWrite RM].
+            with [/mem/Read Rs, /mem/ReadWrite RM].
                 when self.shared is val sh.
                     sh.sealed <- sealed
 
@@ -1475,7 +1469,7 @@ public ModOrchestrator = fun RM: Region -> Type.
             mod_e = mp.entity
 
             _ = host.hooks.removeOwner oid
-            when not mod_e.isNull ().
+            unless mod_e.isNull ().
                 wp = host.meta.worldPtr ()
                 hook_ents = local (/mem/ArrayList RM ecs/EntityId).empty
                 defer hook_ents.deinit ()
@@ -1795,7 +1789,7 @@ public ModOrchestrator = fun RM: Region -> Type.
                             ;; Decrement in-degree of every active mod depending on `picked`.
                             m = local USize 0
                             while m < n.
-                                when not done_flags[m].
+                                unless done_flags[m].
                                     mm = self.mods.getPtr m catch unreachable
                                     when mm.manifest.findDep picked_id != null.
                                         when in_deg[m] > 0.
@@ -1848,7 +1842,7 @@ public ModOrchestrator = fun RM: Region -> Type.
             unwind defer plan.deinit ()
 
             cm = self.mods.getPtr consumer_slot catch unreachable
-            when not cm.has_abi_manifest. return plan
+            unless cm.has_abi_manifest. return plan
 
             consumer_id = cm.manifest.idSlice ()
             def_mem_idx = local U32 0
@@ -2023,7 +2017,7 @@ public ModOrchestrator = fun RM: Region -> Type.
             new_state: ecs/ExtensionState
         -> () with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             mp.state <- new_state
-            when not mp.entity.isNull ().
+            unless mp.entity.isNull ().
                 wp = host.meta.worldPtr ()
                 when wp.isAlive mp.entity.
                     wp.add mp.entity host.meta.handles.extension_meta ecs/ExtensionMeta{
@@ -2126,7 +2120,7 @@ public ModOrchestrator = fun RM: Region -> Type.
                 mp = self.mods.getPtr slot catch unreachable
                 when mp.kind == .wasm.
                     wplan = local self.buildWirePlanForMod slot ti @rep
-                    when not rep.isOk ().
+                    unless rep.isOk ().
                         wplan.deinit ()
                         updateMetaState host mp .failed
                         return rep
@@ -2287,7 +2281,7 @@ public ModOrchestrator = fun RM: Region -> Type.
             unloaded_total = local USize 0
 
             ;; Check active dependents via Meta-World `DependsOn` reverse query.
-            when not mod_e.isNull ().
+            unless mod_e.isNull ().
                 deps_snap = local (/mem/ArrayList RM ecs/EntityId).empty
                 defer deps_snap.deinit ()
                 raw_deps = host.meta.dependentsOf mod_e
@@ -2348,7 +2342,7 @@ public ModOrchestrator = fun RM: Region -> Type.
             _ = host.hooks.removeOwner oid
 
             ;; Relational cleanup via Meta-World `OwnedBy` query.
-            when not mod_e2.isNull ().
+            unless mod_e2.isNull ().
                 wp = host.meta.worldPtr ()
                 owned_snap = local (/mem/ArrayList RM ecs/EntityId).empty
                 defer owned_snap.deinit ()

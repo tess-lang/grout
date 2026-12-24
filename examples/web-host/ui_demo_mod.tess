@@ -229,6 +229,7 @@ private buildShowcaseUi = fun -> () with [
                         i <- i + 1
 
 ;;; Initialize the Slate UI context, portable `.spirv32` SDF renderer, and demo state.
+;; tess-lint: allow(unused_effect)
 public on_load = fun -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
@@ -259,6 +260,7 @@ public on_load = fun -> () with [
         g_initialized <- true
 
 ;;; Poll input, run one immediate-mode Slate layout frame, and upload prepared GPU quad buffers.
+;; tess-lint: allow(unused_effect)
 public on_frame = fun dt: F32 -> U32 with [
     ecs/GroutEcs
     gfx/GroutGfx
@@ -267,7 +269,7 @@ public on_frame = fun dt: F32 -> U32 with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    when not g_initialized. return 0
+    unless g_initialized. return 0
     g_bridge.pollFrameInput dt @g_input
     using withModHeap
     _ = do
@@ -287,6 +289,7 @@ public on_frame = fun dt: F32 -> U32 with [
     stats.quad_count
 
 ;;; Execute the WebGPU/Vulkan render pass drawing all prepared SDF UI scissor batches.
+;; tess-lint: allow(unused_effect)
 public on_render = fun _time_s: F32 -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
@@ -295,7 +298,7 @@ public on_render = fun _time_s: F32 -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    when not g_initialized. return
+    unless g_initialized. return
     pass = gfx/RenderPassDesc{
         .target = gfx/TextureHandle.swapchain
         .load_op = .clear
@@ -310,6 +313,7 @@ public on_render = fun _time_s: F32 -> () with [
             g_renderer.drawPrepared ()
 
 ;;; Release GPU and Slate UI resources on clean unload.
+;; tess-lint: allow(unused_effect)
 public on_unload = fun -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
@@ -348,7 +352,6 @@ test ui_demo_mod_trusted_native_plugin_parity = fun -> () with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C
         /mem/ReadWrite 'Shared
-        /host/Interop
         /ctrl/Err
     ].
         world = local (ecs/World 'C 'C).initWithId (ecs/WorldId 1)

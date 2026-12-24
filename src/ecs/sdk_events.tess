@@ -62,12 +62,12 @@ public propKindFromU32 = fun v: U32 -> PropagationKind.
 
 ;;; Pack a `Propagation` descriptor into its fixed-width `WirePropagation` representation.
 public packPropagation = fun prop: Propagation -> WirePropagation.
-    p = local prop
+    p = prop
     out = local WirePropagation{
         .kind = propKindToU32 p.kind
         .include_self = if p.include_self. 1 else 0
         .max_depth = p.max_depth
-        .n_rels = /instr/castWrap U32 p.rels.count
+        .n_rels = p.rels.count
     }
     i = local USize 0
     while i < /instr/castWrap USize p.rels.count, i < 8.
@@ -76,7 +76,7 @@ public packPropagation = fun prop: Propagation -> WirePropagation.
     out
 
 ;;; Unpack a `WirePropagation` back into a `Propagation` descriptor.
-public unpackPropagation = fun wp: WirePropagation -> Propagation with [/ctrl/Err].
+public unpackPropagation = fun wp: WirePropagation -> Propagation.
     out = local Propagation{
         .kind = propKindFromU32 wp.kind
         .include_self = wp.include_self != 0

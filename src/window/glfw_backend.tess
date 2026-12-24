@@ -195,7 +195,7 @@ public GlfwRuntime = newtype struct {
 
     ;;; Return `true` when GLFW dynamically located a Vulkan loader and ICD.
     vulkanSupported = fun self: ptr $R Self -> Bool with [/mem/Read R, /host/Interop].
-        when not self.initialized. return false
+        unless self.initialized. return false
         G/glfwVulkanSupported () == G/GLFW_TRUE
 
     ;;; Return the Vulkan instance extension C-strings required by GLFW to create window surfaces.
@@ -306,7 +306,6 @@ public GlfwWindow = newtype struct {
     ;;; Destroy the underlying GLFW window and any cached cursors on the main thread.
     destroy = fun self: ptr $R Self -> () with [
         /mem/ReadWrite R
-        /mem/ReadWrite 'C
         /mem/Alloc 'C
         /thread/Affinity 'Main
         /host/Interop
@@ -327,6 +326,7 @@ public GlfwWindow = newtype struct {
             self.cb_state <- null
 
     ;;; Create a Vulkan `VkSurfaceKHR` via GLFW using opaque handles, returning the raw `VkResult` code.
+    ;; tess-lint: allow(unused_effect)
     createVulkanSurfaceRaw = fun
         self: ptr $R Self
         vk_instance: opt ptr 'C Opaque
@@ -466,7 +466,8 @@ public GlfwWindow = newtype struct {
         raw = G/glfwGetClipboardString self.handle orelse return 0
         i = local USize 0
         while i < dst.len.
-            b = /unsafe/eraseAction raw[i]
+            p : ptr 'C U8 = /unsafe/eraseAction @raw[i]
+            b = p.*
             when b == 0. break
             dst[i] <- b
             i <- i + 1
@@ -570,7 +571,7 @@ public GlfwWindow = newtype struct {
     -> () with [
         /mem/Read R
         /mem/ReadWrite Rs
-        /mem/ReadWrite Rm
+        /mem/Read Rm
         /mem/ReadWrite RM
         /mem/Alloc RM
         /host/Interop

@@ -163,6 +163,7 @@ public asset_initial_entities = fun -> U32.
     palette_asset.initial_entities
 
 ;;; Initialize ECS schemas, spawn orbital entities from `palette.asset.tess`, and create GPU pipeline resources.
+;; tess-lint: allow(unused_effect)
 public on_load = fun -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
@@ -240,6 +241,7 @@ public on_load = fun -> () with [
     g_pipeline_id <- pipe.raw ()
 
 ;;; Advance the ECS orbital simulation by `dt` seconds, sample input, update `FrameUniforms`, and return live entity count.
+;; tess-lint: allow(unused_effect)
 public on_frame = fun dt: F32 -> U32 with [
     ecs/GroutEcs
     gfx/GroutGfx
@@ -316,6 +318,7 @@ public on_frame = fun dt: F32 -> U32 with [
     live_count
 
 ;;; Encode the fullscreen wave render pass using the inline SPIR-V shader pipeline and uniform bind group.
+;; tess-lint: allow(unused_effect, broad_read_write)
 public on_render = fun _time_s: F32 -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
@@ -340,6 +343,7 @@ public on_render = fun _time_s: F32 -> () with [
         gfx/GroutGfx.draw 3 1 0 0
 
 ;;; Release GPU resources owned by this mod on graceful unload.
+;; tess-lint: allow(unused_effect)
 public on_unload = fun -> () with [
     ecs/GroutEcs
     gfx/GroutGfx
@@ -386,7 +390,6 @@ test demo_mod_trusted_native_plugin_parity = fun -> () with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C
         /mem/ReadWrite 'Shared
-        /host/Interop
         /ctrl/Err
     ].
         /testing/expectEqual (U32 26) (asset_title_len ())

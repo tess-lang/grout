@@ -598,7 +598,6 @@ public GfxRecorder = fun RM: Region -> Type.
         ;;; Release all recorded lists and buffers.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.shaders.deinit ()
@@ -664,7 +663,6 @@ public GfxRecorder = fun RM: Region -> Type.
         ;;; Borrow the raw bytes from the most recent `writeBuffer` upload.
         lastWriteBytes = fun self: ptr $Rs Self -> str RM with [
             /mem/Read Rs
-            /mem/Read RM
         ].
             self.last_buffer_write.slice ()
 
@@ -698,7 +696,7 @@ public runWithGfxRecorder = fun
             when magic != 0x07230203. return false
             match rec.findShaderPtr handle.
                 val sp => do
-                    when not sp.alive. return false
+                    unless sp.alive. return false
                     sp.spv_hash <- spv_hash
                     sp.spv_byte_len <- /instr/castWrap U32 spv_bytes.len
                     sp.manifest_byte_len <- /instr/castWrap U32 manifest_json.len

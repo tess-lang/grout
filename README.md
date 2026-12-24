@@ -1,14 +1,14 @@
-# `grout` — Portable Layer 2 App Grout for Tess
+# `grout` — Portable Layer 2 App Kit for Tess
 
 First-party portable Layer 2 workspace package built on Tess Core (`base`).
 Designed for native desktop (`x86_64` / `aarch64`) and browser (`wasm32`) hosts alike.
 
 ## Documentation
 
-- **[Architecture & Developer Guide](https://tess-lang.dev/docs/grout/)** ([source](https://github.com/tess-lang/docs/blob/main/grout/guide.md)) — Full walkthrough of Layer 2 design, Multi-World ECS, `AssetServer`, two-tier `ModOrchestrator`, `App` schedules & `GroutTime`, unified hot reload + `/refl` migration, `/grout/gfx`, vendored GLFW 3.4 `/grout/window`, and opt-in `/grout/host`.
-- **[Grout Quick Reference](https://tess-lang.dev/docs/grout/reference/)** ([source](https://github.com/tess-lang/docs/blob/main/grout/reference.md)) — Concise overview of all 8 `/grout/*` modules, boundary effects (`"grout.ecs"`, `"grout.ecs.slab"`, `"grout.events"`, `"grout.time"`, `"grout.mod"`, `"grout.gfx"`, `"grout.window"`, `"grout.input"`), and `grout/build.tess` steps.
-- **[Grout API Reference](https://tess-lang.dev/docs/grout/api/)** ([source](https://github.com/tess-lang/docs/blob/main/grout/api/index.md)) — Generated item-by-item API documentation for all 8 `/grout/*` modules (`tess doc`).
-- **[WebGPU Host Demo](examples/web-host/README.md)** — Running `demo_mod.tess` natively and in a WebGPU browser via `tess-runtime.mjs` + `naga.wasm`.
+- **[Architecture & Developer Guide](https://tess-lang.dev/docs/grout/)** ([source](https://github.com/tess-lang/docs/blob/main/grout/guide.md)): Full walkthrough of Layer 2 design, Multi-World ECS, `AssetServer`, two-tier `ModOrchestrator`, `App` schedules & `GroutTime`, unified hot reload + `/refl` migration, `/grout/gfx`, `/grout/ui`, vendored GLFW 3.4 `/grout/window`, and opt-in `/grout/host`.
+- **[Grout Quick Reference](https://tess-lang.dev/docs/grout/reference/)** ([source](https://github.com/tess-lang/docs/blob/main/grout/reference.md)): Concise overview of all 9 `/grout/*` modules, boundary effects (`"grout.ecs"`, `"grout.ecs.slab"`, `"grout.events"`, `"grout.time"`, `"grout.mod"`, `"grout.gfx"`, `"grout.window"`, `"grout.input"`), and `grout/build.tess` steps.
+- **[Grout API Reference](https://tess-lang.dev/docs/grout/api/)** ([source](https://github.com/tess-lang/docs/blob/main/grout/api/index.md)): Generated item-by-item API documentation for all 9 `/grout/*` modules (`tess doc`).
+- **[WebGPU Host Demo](examples/web-host/README.md)**: Running `demo_mod.tess` natively and in a WebGPU browser via `tess-runtime.mjs` + `naga.wasm`.
 
 ## Module Map
 
@@ -33,6 +33,7 @@ Import `grout` from another package via `package.tess`:
 | `/grout/app` | Concrete realtime `App RM RSlab` with six Hook Chain schedules (`startup`, `fixed_update`, `frame_update`, `render`, `reload`, `shutdown`), `FrameTime` / `"grout.time"`, and unified `addNativeExtension` / `addWasmMod`. |
 | `/grout/reload` | `/refl` `FieldSchema` migration (add/remove/reorder/lossless widening across archetypes, resources, and snapshots), `GuestReloader` (`libtess`/CLI + `MemoryFs`/`StepClock` + inline shader `HotPipeline` swap + `DualModeExtension`), `AssetReloader` for live `.tesspack` hot reload, and versioned `--emit=sharedlib` `NativeReloader` (`/host/dlOpen`/`dlSym`/`dlClose`) with `PersistentShell`. |
 | `/grout/gfx` | Portable `effect [/attr/abi "grout.gfx"]` inline-shader and GPU resource/pass contract across Vulkan and WebGPU, freestanding `GfxRecorder` + `ShaderPipelineSwapper` bridge, and dual native/`wasm32` `TrustedPluginCallbacks` facade. |
+| `/grout/ui` | Portable inline `.spirv32` SDF UI renderer over `/grout/gfx` (WebGPU + WebGL2 + Vulkan) driving `/slate/*` immediate-mode UIs. |
 | `/grout/window` | Zero-external-dep vendored GLFW 3.4 (`grout/deps/glfw/`, runtime `dlopen` loaders for X11/Wayland/Win32/Cocoa/Vulkan) with `/thread/Affinity 'Main`, `effect [/attr/abi "grout.window"]` / `"grout.input"`, and browser `<canvas>`/`DOM` backend helpers. |
 | `/grout/host` | Opt-in native Wasmtime + `/tess/embed` host adapter (`WasmHost`, `NativeHostRunner`, `EmbedCompiler`, `configureGroutEnv`, `ExtraEnvConfigFn`) excluded from freestanding `/grout` so `wasm32` mods and browser hosts stay zero-dependency. |
 

@@ -84,10 +84,13 @@ public World = fun RM: Region, RSlab: Region -> Type.
         .state: opt ptr RM State = null
     } with
         ;;; Event handler context type for this `World`.
+        ;; tess-lint: allow(unused_binding)
         EventCtx = Ctx
         ;;; Type-erased event handler callback pointer for this `World`.
+        ;; tess-lint: allow(unused_binding)
         ErasedHandlerFn = HandlerFn
         ;;; Underlying `SlabAllocator` type for this `World`.
+        ;; tess-lint: allow(unused_binding)
         SlabType = Slab
 
         ;;; Create a standalone `World` with default `WorldId.sim_first` and an owned 64 KiB slab.

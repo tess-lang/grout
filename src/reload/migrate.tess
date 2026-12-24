@@ -287,7 +287,6 @@ public FieldMigrationPlan = fun RM: Region -> Type.
         ;;; Release all heap buffers owned by this migration plan.
         deinit = fun self: ptr $R Self -> () with [
             /mem/ReadWrite R
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.steps.deinit ()
@@ -518,7 +517,7 @@ public migrateComponentSchema = fun
 ].
     new_sc = local new_schema_in
     transferred = local false
-    defer when not transferred. new_sc.deinit ()
+    defer unless transferred. new_sc.deinit ()
 
     st = world.statePtr ()
     name = new_sc.name ()
@@ -663,7 +662,7 @@ public migrateResourceSchema = fun
 ].
     new_sc = local new_schema_in
     transferred = local false
-    defer when not transferred. new_sc.deinit ()
+    defer unless transferred. new_sc.deinit ()
 
     st = world.statePtr ()
     name = new_sc.name ()
@@ -783,7 +782,7 @@ private readU64LeChecked = fun src: str $R, pos: ptr $Rp USize -> U64
         U64 lo bor (U64 hi bshl 32)
 
 private readBytesChecked = fun src: str $R, pos: ptr $Rp USize, len: USize -> str R
-    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+    with [/mem/ReadWrite Rp, /ctrl/Err].
         when len > src.len - pos.*.
             /ctrl/fail 'CorruptSnapshot "snapshot payload extends past end of buffer"
         start = pos.*
@@ -854,7 +853,7 @@ public deserializeWorldMigrating = fun
     while ci < snap_comp_count.
         sc = local (ecs/TypeSchema RM).decodeBinary bytes @pos
         transferred = local false
-        defer when not transferred. sc.deinit ()
+        defer unless transferred. sc.deinit ()
         match st.registry.findComponentByName (sc.name ()).
             val existing_cid => do
                 dst_sc = st.registry.getComponentSchema existing_cid
@@ -878,7 +877,7 @@ public deserializeWorldMigrating = fun
     while ri < snap_res_count.
         sc = local (ecs/TypeSchema RM).decodeBinary bytes @pos
         transferred = local false
-        defer when not transferred. sc.deinit ()
+        defer unless transferred. sc.deinit ()
         payload_len = USize (readU32LeChecked bytes @pos)
         payload = readBytesChecked bytes @pos payload_len
         match st.registry.findResourceByName (sc.name ()).

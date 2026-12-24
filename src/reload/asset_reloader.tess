@@ -29,7 +29,6 @@ public AssetWatchInput = fun RM: Region -> Type.
         ;;; Release owned string buffers.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.virtual_path.deinit ()
@@ -58,7 +57,6 @@ public CompiledAssetPack = fun RM: Region -> Type.
         ;;; Release owned byte buffers.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.pack_bytes.deinit ()
@@ -100,7 +98,6 @@ public AssetReloadEvent = fun RM: Region -> Type.
         ;;; Release owned diagnostic buffer.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite RM
             /mem/Alloc RM
         ].
             self.detail.deinit ()
