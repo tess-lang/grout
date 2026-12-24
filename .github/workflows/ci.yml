@@ -46,6 +46,12 @@ jobs:
           repository: tess-lang/tess
           path: tess
 
+      - name: Checkout base (embedded by tess/src/lib/embed_std.tess)
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/base
+          path: base
+
       - name: Checkout mica (transitive manifest dep of tess)
         uses: actions/checkout@v4
         with:
