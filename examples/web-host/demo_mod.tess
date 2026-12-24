@@ -83,11 +83,15 @@ private waveBoost = fun x: F32 -> F32.
 
 ;;; Inline `.spirv32` graphics shader (WebGPU + Vulkan compatible) rendering an interactive procedural wave field.
 public wave_shader = shader.
+    Varyings = struct {
+        .uv: vec 2 F32
+    }
+
     uniforms = shared 'Uniform [/attr/binding 0 0] FrameUniforms
     vertex_index = shared 'Input [/attr/builtin .vertexIndex] U32
     position = shared 'Output [/attr/builtin .position] vec 4 F32
-    vs_uv = shared 'Output [/attr/location 0] vec 2 F32
-    fs_uv = shared 'Input [/attr/location 0] vec 2 F32
+    vs_out = shared 'Output Varyings
+    fs_in = shared 'Input Varyings
     out_color = shared 'Output [/attr/location 0] vec 4 F32
 
     public vert = fun -> () with [
@@ -101,7 +105,7 @@ public wave_shader = shader.
         ux: F32 = if vid == 1. 2.0 else 0.0
         uy: F32 = if vid == 2. 2.0 else 0.0
         position <- /math/vec4 px py 0.0 1.0
-        vs_uv <- /math/vec2 ux uy
+        vs_out <- Varyings{ .uv = /math/vec2 ux uy }
 
     public frag = fun -> () with [
         /attr/stage .fragment
@@ -110,7 +114,7 @@ public wave_shader = shader.
         /mem/Write 'Output
     ].
         u: FrameUniforms = uniforms
-        uv: vec 2 F32 = fs_uv
+        uv: vec 2 F32 = fs_in.uv
         p = /math/vec2 ((uv[0] - 0.5) * u.aspect) (uv[1] - 0.5)
         m = /math/vec2 ((u.mouse_x - 0.5) * u.aspect) (0.5 - u.mouse_y)
         dist = /math/length (p - m)

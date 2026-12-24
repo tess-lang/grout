@@ -44,7 +44,7 @@ private withModHeap = fun
 -> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
     unless g_heap_ready.
         g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
-        ok = g_heap_alloc.initSlice g_heap_mem[0 ..< 4194304]
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
         /ctrl/assert 'OutOfMemory ok. "failed to initialize ui_demo_mod heap"
         g_heap_ready <- true
     g_heap_alloc.run body
@@ -116,12 +116,12 @@ private buildShowcaseUi = fun -> () with [
     else
         null
     inc_buf = local [U8 0] ** 32
-    inc_label = /io/bufFmt inc_buf[0 ..< 32] "Increment ({})" g_clicks
+    inc_label = /io/bufFmt inc_buf[..] "Increment ({})" g_clicks
 
     using sc/withStyleSheet sheet
     using sc/withDirection dir
     using sc/withTextStyle { .font_id = g_ui_font }
-    _ = sc/col {
+    sc/col {
         .class = sc/class_panel
         .sizing = sc/grow2 ()
         .style = { .padding = sc/pad 16.0, .gap = 12.0 }
@@ -197,7 +197,7 @@ private buildShowcaseUi = fun -> () with [
                 }
 
                 dd_sel = local g_dd_sel
-                sw/dropdown g_dd_opts[0 ..< 3] @dd_sel { .id = "dd_mode" }
+                sw/dropdown g_dd_opts[..] @dd_sel { .id = "dd_mode" }
                 g_dd_sel <- dd_sel
 
             ;; Right scrollable list panel exercising hardware scissor clipping.

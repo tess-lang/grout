@@ -39,6 +39,17 @@ public ui_shader = shader.
         else
             col
 
+    Varyings = struct {
+        .px: vec 2 F32
+        .uv: vec 4 F32
+        .rect [/attr/flat]: vec 4 F32
+        .fill [/attr/flat]: vec 4 F32
+        .border [/attr/flat]: vec 4 F32
+        .radii [/attr/flat]: vec 4 F32
+        .params [/attr/flat]: vec 4 F32
+        .aa [/attr/flat]: F32
+    }
+
     batch = shared 'Uniform [/attr/binding 0 0] UiQuadBatchUniform
     tex_img = shared 'UniformConstant [/attr/binding 0 1] /gpu/Image2D
     tex_samp = shared 'UniformConstant [/attr/binding 0 2] /gpu/Sampler
@@ -47,23 +58,8 @@ public ui_shader = shader.
     instance_index = shared 'Input [/attr/builtin .instanceIndex] U32
 
     position = shared 'Output [/attr/builtin .position] vec 4 F32
-    vs_px = shared 'Output [/attr/location 0] vec 2 F32
-    vs_uv = shared 'Output [/attr/location 1] vec 4 F32
-    vs_rect = shared 'Output [/attr/location 2, /attr/flat] vec 4 F32
-    vs_fill = shared 'Output [/attr/location 3, /attr/flat] vec 4 F32
-    vs_border = shared 'Output [/attr/location 4, /attr/flat] vec 4 F32
-    vs_radii = shared 'Output [/attr/location 5, /attr/flat] vec 4 F32
-    vs_params = shared 'Output [/attr/location 6, /attr/flat] vec 4 F32
-    vs_aa = shared 'Output [/attr/location 7, /attr/flat] F32
-
-    fs_px = shared 'Input [/attr/location 0] vec 2 F32
-    fs_uv = shared 'Input [/attr/location 1] vec 4 F32
-    fs_rect = shared 'Input [/attr/location 2, /attr/flat] vec 4 F32
-    fs_fill = shared 'Input [/attr/location 3, /attr/flat] vec 4 F32
-    fs_border = shared 'Input [/attr/location 4, /attr/flat] vec 4 F32
-    fs_radii = shared 'Input [/attr/location 5, /attr/flat] vec 4 F32
-    fs_params = shared 'Input [/attr/location 6, /attr/flat] vec 4 F32
-    fs_aa = shared 'Input [/attr/location 7, /attr/flat] F32
+    vs_out = shared 'Output Varyings
+    fs_in = shared 'Input Varyings
     out_color = shared 'Output [/attr/location 0] vec 4 F32
 
     public vert = fun -> () with [
@@ -85,20 +81,22 @@ public ui_shader = shader.
         ndc_x = (px_x / vp_w) * 2.0 - 1.0
         ndc_y = batch.y_flip * ((px_y / vp_h) * 2.0 - 1.0)
 
-        ;; For drop shadows (`kind == kind_shadow`), forward the inner shadow box verbatim in `vs_uv`.
+        ;; For drop shadows (`kind == kind_shadow`), forward the inner shadow box verbatim in `uv`.
         is_shadow = q.params[3] >= 3.5 and q.params[3] < 4.5
         uv_x = if is_shadow. q.uv[0] else q.uv[0] + (q.uv[2] - q.uv[0]) * cx
         uv_y = if is_shadow. q.uv[1] else q.uv[1] + (q.uv[3] - q.uv[1]) * cy
 
         position <- /math/vec4 ndc_x ndc_y 0.0 1.0
-        vs_px <- /math/vec2 px_x px_y
-        vs_uv <- /math/vec4 uv_x uv_y q.uv[2] q.uv[3]
-        vs_rect <- q.rect
-        vs_fill <- q.fill
-        vs_border <- q.border_color
-        vs_radii <- q.corner_radii
-        vs_params <- q.params
-        vs_aa <- batch.aa_px
+        vs_out <- Varyings{
+            .px = /math/vec2 px_x px_y
+            .uv = /math/vec4 uv_x uv_y q.uv[2] q.uv[3]
+            .rect = q.rect
+            .fill = q.fill
+            .border = q.border_color
+            .radii = q.corner_radii
+            .params = q.params
+            .aa = batch.aa_px
+        }
 
     public frag = fun -> () with [
         /attr/stage .fragment
@@ -106,15 +104,16 @@ public ui_shader = shader.
         /mem/Read 'UniformConstant
         /mem/Write 'Output
     ].
+        v: Varyings = fs_in
         ;; Sample unconditionally in uniform control flow to satisfy WebGPU WGSL static uniformity.
-        sample_uv = /math/vec2 fs_uv[0] fs_uv[1]
+        sample_uv = /math/vec2 v.uv[0] v.uv[1]
         tex = /gpu/sample2d tex_img tex_samp sample_uv
 
-        srgb_out = fs_aa < 0.0
-        fill = decodeColor fs_fill srgb_out
-        border = decodeColor fs_border srgb_out
-        aa = /math/max (/math/abs fs_aa) 0.25
-        kind = fs_params[3]
+        srgb_out = v.aa < 0.0
+        fill = decodeColor v.fill srgb_out
+        border = decodeColor v.border srgb_out
+        aa = /math/max (/math/abs v.aa) 0.25
+        kind = v.params[3]
 
         if kind >= 4.5.
             ;; Premultiplied RGBA8 color glyph (`COLR`/`CBDT`) modulated by inherited opacity.
@@ -130,17 +129,17 @@ public ui_shader = shader.
             else
                 out_color <- /math/vec4 (tex[0] * op) (tex[1] * op) (tex[2] * op) (tex[3] * op)
         else if kind >= 3.5.
-            ;; Analytical rounded-box soft drop shadow (`fs_uv` holds `[inner_x, inner_y, inner_w, inner_h]`).
-            center = /math/vec2 (fs_uv[0] + fs_uv[2] * 0.5) (fs_uv[1] + fs_uv[3] * 0.5)
-            half_sz = /math/vec2 (fs_uv[2] * 0.5) (fs_uv[3] * 0.5)
-            d = sdRoundedBox (fs_px - center) half_sz fs_radii
-            sigma = /math/max (fs_params[1] * 0.5) 0.5
+            ;; Analytical rounded-box soft drop shadow (`v.uv` holds `[inner_x, inner_y, inner_w, inner_h]`).
+            center = /math/vec2 (v.uv[0] + v.uv[2] * 0.5) (v.uv[1] + v.uv[3] * 0.5)
+            half_sz = /math/vec2 (v.uv[2] * 0.5) (v.uv[3] * 0.5)
+            d = sdRoundedBox (v.px - center) half_sz v.radii
+            sigma = /math/max (v.params[1] * 0.5) 0.5
             cov = 0.5 * (1.0 - erfApprox (d / (sigma * 1.41421356)))
             a = /math/clamp (fill[3] * cov) 0.0 1.0
             out_color <- /math/vec4 (fill[0] * a) (fill[1] * a) (fill[2] * a) a
         else if kind >= 2.5.
             ;; Single-channel SDF glyph.
-            soft = /math/max fs_params[2] 0.05
+            soft = /math/max v.params[2] 0.05
             cov = /math/smoothstep (0.5 - soft) (0.5 + soft) tex[0]
             a = /math/clamp (fill[3] * cov) 0.0 1.0
             out_color <- /math/vec4 (fill[0] * a) (fill[1] * a) (fill[2] * a) a
@@ -150,19 +149,19 @@ public ui_shader = shader.
             out_color <- /math/vec4 (fill[0] * a) (fill[1] * a) (fill[2] * a) a
         else if kind >= 0.5.
             ;; Rounded textured image quad.
-            center = /math/vec2 (fs_rect[0] + fs_rect[2] * 0.5) (fs_rect[1] + fs_rect[3] * 0.5)
-            half_sz = /math/vec2 (fs_rect[2] * 0.5) (fs_rect[3] * 0.5)
-            d = sdRoundedBox (fs_px - center) half_sz fs_radii
+            center = /math/vec2 (v.rect[0] + v.rect[2] * 0.5) (v.rect[1] + v.rect[3] * 0.5)
+            half_sz = /math/vec2 (v.rect[2] * 0.5) (v.rect[3] * 0.5)
+            d = sdRoundedBox (v.px - center) half_sz v.radii
             mask = 1.0 - /math/smoothstep (-aa) aa d
             a = /math/clamp (tex[3] * fill[3] * mask) 0.0 1.0
             out_color <- /math/vec4 (tex[0] * fill[0] * a) (tex[1] * fill[1] * a) (tex[2] * fill[2] * a) a
         else
             ;; Solid or rounded rectangle with optional uniform SDF border.
-            center = /math/vec2 (fs_rect[0] + fs_rect[2] * 0.5) (fs_rect[1] + fs_rect[3] * 0.5)
-            half_sz = /math/vec2 (fs_rect[2] * 0.5) (fs_rect[3] * 0.5)
-            d = sdRoundedBox (fs_px - center) half_sz fs_radii
+            center = /math/vec2 (v.rect[0] + v.rect[2] * 0.5) (v.rect[1] + v.rect[3] * 0.5)
+            half_sz = /math/vec2 (v.rect[2] * 0.5) (v.rect[3] * 0.5)
+            d = sdRoundedBox (v.px - center) half_sz v.radii
             outer_cov = 1.0 - /math/smoothstep (-aa) aa d
-            bw = fs_params[0]
+            bw = v.params[0]
             if bw > 0.001.
                 inner_cov = 1.0 - /math/smoothstep (-aa) aa (d + bw)
                 border_cov = /math/max (outer_cov - inner_cov) 0.0
