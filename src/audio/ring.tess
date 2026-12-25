@@ -157,8 +157,7 @@ public AudioCmdRing = newtype struct {
         when /instr/subWrap U32 tail head >= /instr/castWrap U32 cmd_ring_capacity.
             self.dropped_count <- self.dropped_count + 1
             return false
-        sl = self.slots[..]
-        sl[USize (tail band cmd_ring_mask)] <- cmd
+        self.slots[USize (tail band cmd_ring_mask)] <- cmd
         self.tail <- /instr/addWrap U32 tail 1
         true
 
@@ -167,8 +166,7 @@ public AudioCmdRing = newtype struct {
         head = self.head
         tail = self.tail
         when head == tail. return null
-        sl = self.slots[..]
-        cmd = sl[USize (head band cmd_ring_mask)]
+        cmd = self.slots[USize (head band cmd_ring_mask)]
         self.head <- /instr/addWrap U32 head 1
         cmd
 
@@ -182,8 +180,7 @@ public AudioCmdRing = newtype struct {
         when /instr/subWrap U32 tail head >= /instr/castWrap U32 cmd_ring_capacity.
             self.dropped_count <- self.dropped_count + 1
             return false
-        sl = self.slots[..]
-        sl[USize (tail band cmd_ring_mask)] <- cmd
+        self.slots[USize (tail band cmd_ring_mask)] <- cmd
         storeU32Atomic @self.tail (/instr/addWrap U32 tail 1) .release
         true
 
@@ -195,8 +192,7 @@ public AudioCmdRing = newtype struct {
         head = loadU32Atomic @self.head .relaxed
         tail = loadU32Atomic @self.tail .acquire
         when head == tail. return null
-        sl = self.slots[..]
-        cmd = sl[USize (head band cmd_ring_mask)]
+        cmd = self.slots[USize (head band cmd_ring_mask)]
         storeU32Atomic @self.head (/instr/addWrap U32 head 1) .release
         cmd
 

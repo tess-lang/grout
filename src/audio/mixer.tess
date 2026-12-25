@@ -221,8 +221,7 @@ public AudioMixer = fun Rc: Region -> Type.
             unless voice_id.isValid (). return false
             i = local USize 0
             while i < at/max_voices.
-                v = @self.voices[i]
-                when v.active, v.voice_id == voice_id.
+                when self.voices[i].active, self.voices[i].voice_id == voice_id.
                     return true
                 i <- i + 1
             false
@@ -232,8 +231,7 @@ public AudioMixer = fun Rc: Region -> Type.
             cnt = local U32 0
             i = local USize 0
             while i < at/max_voices.
-                v = @self.voices[i]
-                when v.active. cnt <- cnt + 1
+                when self.voices[i].active. cnt <- cnt + 1
                 i <- i + 1
             cnt
 
@@ -242,8 +240,7 @@ public AudioMixer = fun Rc: Region -> Type.
             cnt = local U32 0
             i = local USize 0
             while i < at/max_clips.
-                c = @self.clips[i]
-                when c.active. cnt <- cnt + 1
+                when self.clips[i].active. cnt <- cnt + 1
                 i <- i + 1
             cnt
 
@@ -446,14 +443,13 @@ public AudioMixer = fun Rc: Region -> Type.
             /mem/ReadWrite Rpr
             /mem/Read Rc
         ].
-            bb = self.bus_buf[..]
             ;; Clear only the active frame prefix of each bus slice inside `self.bus_buf`.
             zb = local USize 0
             while zb < at/max_buses.
                 base = zb * 256
                 zf = local USize 0
                 while zf < frames * 2.
-                    bb[base + zf] <- 0.0
+                    self.bus_buf[base + zf] <- 0.0
                     zf <- zf + 1
                 zb <- zb + 1
 
@@ -549,8 +545,8 @@ public AudioMixer = fun Rc: Region -> Type.
 
                                 g = v.gain
                                 b_off = bi * 256 + fi * 2
-                                bb[b_off] <- bb[b_off] + sl * g * v.cur_pan_l
-                                bb[b_off + 1] <- bb[b_off + 1] + sr_s * g * v.cur_pan_r
+                                self.bus_buf[b_off] <- self.bus_buf[b_off] + sl * g * v.cur_pan_l
+                                self.bus_buf[b_off + 1] <- self.bus_buf[b_off + 1] + sr_s * g * v.cur_pan_r
 
                                 v.phase <- v.phase + phase_inc
                                 fi <- fi + 1
@@ -587,8 +583,8 @@ public AudioMixer = fun Rc: Region -> Type.
                             b.mute_gain <- nm
 
                     b_off = b_rev * 256 + fi * 2
-                    xl = local bb[b_off]
-                    xr = local bb[b_off + 1]
+                    xl = local self.bus_buf[b_off]
+                    xr = local self.bus_buf[b_off + 1]
                     if use_lp.
                         b.lp_l <- b.lp_l + alpha * (xl - b.lp_l)
                         b.lp_r <- b.lp_r + alpha * (xr - b.lp_r)
@@ -614,8 +610,8 @@ public AudioMixer = fun Rc: Region -> Type.
                         when ar > blk_peak_r.*. blk_peak_r.* <- ar
                     else
                         p_off = pidx * 256 + fi * 2
-                        bb[p_off] <- bb[p_off] + xl
-                        bb[p_off + 1] <- bb[p_off + 1] + xr
+                        self.bus_buf[p_off] <- self.bus_buf[p_off] + xl
+                        self.bus_buf[p_off + 1] <- self.bus_buf[p_off + 1] + xr
                     fi <- fi + 1
 
         ;;; Drain `cmd_ring` and render `frame_count` interleaved stereo `F32` frames into `out` (freestanding).
