@@ -1,0 +1,266 @@
+;;; Compiler-lowered boundary effect (`"grout.audio"`), ergonomic Tess wrappers, and
+;;; freestanding / atomic `AudioEngine` handlers for portable desktop and browser hosts.
+
+at = ~/audio/types
+eng = ~/audio/engine
+asset = ~/asset
+
+;;; Compiler-lowered boundary effect (`"grout.audio"`) exposing portable audio clip loading,
+;;; 2D/3D voice playback, mixing buses, low-pass filtering, and 3D listener pose control.
+public GroutAudio = effect [/attr/abi "grout.audio"].
+    ;;; Decode a WAV byte slice and register it, returning a generational `ClipId` (`invalid` on error).
+    loadWavBytes : fun bytes: str $R -> at/ClipId with [/mem/Read R]
+    ;;; Register a QOA bitstream for streaming playback, returning a generational `ClipId`.
+    loadQoaBytes : fun bytes: str $R -> at/ClipId with [/mem/Read R]
+    ;;; Decode an Ogg Vorbis I byte slice and register it, returning a generational `ClipId`.
+    loadOggBytes : fun bytes: str $R -> at/ClipId with [/mem/Read R]
+    ;;; Register raw interleaved `F32` PCM samples (`1` or `2` channels), returning a `ClipId`.
+    loadPcmF32 : fun samples: ptr $R slice F32, sample_rate: U32, channels: U32 -> at/ClipId with [
+        /mem/Read R
+    ]
+    ;;; Unload a previously registered clip and stop any active voices reading it.
+    unloadClip : fun clip: at/ClipId -> ()
+    ;;; Start playing a 2D voice on `bus`, returning its generational `VoiceId`.
+    play : fun clip: at/ClipId, bus: at/BusId, gain: F32, pitch: F32, pan: F32, looping: Bool -> at/VoiceId
+    ;;; Start playing a 3D spatialized voice on `bus`, returning its generational `VoiceId`.
+    play3D : fun
+        clip: at/ClipId
+        bus: at/BusId
+        gain: F32
+        pitch: F32
+        looping: Bool
+        x: F32
+        y: F32
+        z: F32
+        ref_dist: F32
+        max_dist: F32
+    -> at/VoiceId
+    ;;; Fade out and stop a voice (`fade_out_sec <= 0.0` uses a 5 ms click-free ramp).
+    stop : fun voice: at/VoiceId, fade_out_sec: F32 -> ()
+    ;;; Pause or resume an active voice.
+    setVoicePaused : fun voice: at/VoiceId, paused: Bool -> ()
+    ;;; Smoothly adjust an active voice's linear gain over `ramp_sec` seconds.
+    setVoiceGain : fun voice: at/VoiceId, gain: F32, ramp_sec: F32 -> ()
+    ;;; Update an active voice's pitch / playback speed multiplier.
+    setVoicePitch : fun voice: at/VoiceId, pitch: F32 -> ()
+    ;;; Update a non-spatial voice's stereo pan (`[-1.0, 1.0]`).
+    setVoicePan : fun voice: at/VoiceId, pan: F32 -> ()
+    ;;; Update a 3D spatialized voice's world-space position.
+    setVoicePosition : fun voice: at/VoiceId, x: F32, y: F32, z: F32 -> ()
+    ;;; Return `true` while `voice` is still active in the mixer.
+    isVoicePlaying : fun voice: at/VoiceId -> Bool
+    ;;; Smoothly adjust mixing bus `bus` gain over `ramp_sec` seconds.
+    setBusGain : fun bus: at/BusId, gain: F32, ramp_sec: F32 -> ()
+    ;;; Mute or unmute mixing bus `bus`.
+    setBusMuted : fun bus: at/BusId, muted: Bool -> ()
+    ;;; Set the 1-pole low-pass cutoff frequency in Hz for `bus` (`0.0` disables filtering).
+    setBusLowpass : fun bus: at/BusId, cutoff_hz: F32 -> ()
+    ;;; Update the 3D audio listener pose (`pos`, `forward`, `up`).
+    setListener3D : fun
+        px: F32
+        py: F32
+        pz: F32
+        fx: F32
+        fy: F32
+        fz: F32
+        ux: F32
+        uy: F32
+        uz: F32
+    -> ()
+    ;;; Fade out and stop every active voice.
+    stopAll : fun fade_out_sec: F32 -> ()
+    ;;; Return the active output sample rate in Hz.
+    sampleRate : fun -> U32
+
+;;; Decode a WAV byte slice via `GroutAudio`.
+public loadWav = fun bytes: str $R -> at/ClipId with [GroutAudio, /mem/Read R].
+    GroutAudio.loadWavBytes bytes
+
+;;; Load a streaming QOA byte slice via `GroutAudio`.
+public loadQoa = fun bytes: str $R -> at/ClipId with [GroutAudio, /mem/Read R].
+    GroutAudio.loadQoaBytes bytes
+
+;;; Decode an Ogg Vorbis I byte slice via `GroutAudio`.
+public loadOgg = fun bytes: str $R -> at/ClipId with [GroutAudio, /mem/Read R].
+    GroutAudio.loadOggBytes bytes
+
+;;; Auto-detect WAV (`RIFF`), QOA (`qoaf`), or Ogg Vorbis (`OggS`) from an `AssetBytes` view via `GroutAudio`.
+public loadAssetClip = fun view: asset/AssetBytes $Rm -> at/ClipId with [
+    GroutAudio
+    /mem/Read Rm
+].
+    match view.
+        .embedded s => loadAutoViaEffect s
+        .owned s => loadAutoViaEffect s
+
+private loadAutoViaEffect = fun bytes: str $R -> at/ClipId with [GroutAudio, /mem/Read R].
+    when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "RIFF".
+        return GroutAudio.loadWavBytes bytes
+    when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "qoaf".
+        return GroutAudio.loadQoaBytes bytes
+    when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "OggS".
+        return GroutAudio.loadOggBytes bytes
+    at/ClipId.invalid
+
+;;; Start playing a clip with a structured `PlayParams` configuration via `GroutAudio`.
+public playWithParams = fun clip: at/ClipId, params: at/PlayParams = at/PlayParams{} -> at/VoiceId
+    with [GroutAudio].
+        if params.spatial.
+            GroutAudio.play3D
+                clip
+                params.bus
+                params.gain
+                params.pitch
+                params.looping
+                params.pos[0]
+                params.pos[1]
+                params.pos[2]
+                params.ref_distance
+                params.max_distance
+        else
+            GroutAudio.play clip params.bus params.gain params.pitch params.pan params.looping
+
+;;; Start playing a 2D sound effect clip on `BusId.sfx` at unity gain via `GroutAudio`.
+public playClip = fun clip: at/ClipId, gain: F32 = 1.0 -> at/VoiceId with [GroutAudio].
+    GroutAudio.play clip at/BusId.sfx gain 1.0 0.0 false
+
+;;; Update the 3D audio listener from a `Listener3D` struct via `GroutAudio`.
+public setListener = fun l: at/Listener3D -> () with [GroutAudio].
+    GroutAudio.setListener3D
+        l.pos[0]
+        l.pos[1]
+        l.pos[2]
+        l.forward[0]
+        l.forward[1]
+        l.forward[2]
+        l.up[0]
+        l.up[1]
+        l.up[2]
+
+;;; Discharge `GroutAudio` directly against a freestanding `AudioEngine Rm` (zero `/host/Interop`).
+public runWithAudioEngine = fun
+    engine: ptr $Re (eng/AudioEngine $Rm)
+    body: fun -> $Out with [GroutAudio, ...$Rest]
+-> Out with [/mem/ReadWrite Re, /mem/ReadWrite Rm, /mem/Alloc Rm, ...Rest].
+    do body () where
+        GroutAudio.loadWavBytes bytes => do
+            engine.loadWavBytes bytes catch at/ClipId.invalid
+        GroutAudio.loadQoaBytes bytes => do
+            engine.loadQoaBytes bytes catch at/ClipId.invalid
+        GroutAudio.loadOggBytes bytes => do
+            engine.loadOggBytes bytes catch at/ClipId.invalid
+        GroutAudio.loadPcmF32 samples sr ch => do
+            engine.loadPcmF32 samples sr ch catch at/ClipId.invalid
+        GroutAudio.unloadClip cid => do
+            engine.unloadClip cid catch ()
+        GroutAudio.play cid bus gain pitch pan looping => do
+            engine.playWithParams cid at/PlayParams{
+                .bus = bus
+                .gain = gain
+                .pitch = pitch
+                .pan = pan
+                .looping = looping
+            }
+        GroutAudio.play3D cid bus gain pitch looping x y z ref_d max_d => do
+            engine.playWithParams cid at/PlayParams{
+                .bus = bus
+                .gain = gain
+                .pitch = pitch
+                .looping = looping
+                .spatial = true
+                .pos = [x, y, z]
+                .ref_distance = ref_d
+                .max_distance = max_d
+            }
+        GroutAudio.stop vid fade_sec => do
+            _ = (engine.ringPtr ()).push (.stop_voice { .voice_id = vid, .fade_out_sec = fade_sec })
+        GroutAudio.setVoicePaused vid paused => do
+            _ = (engine.ringPtr ()).push (.set_voice_paused { .voice_id = vid, .paused = paused })
+        GroutAudio.setVoiceGain vid gain ramp_sec => do
+            _ = (engine.ringPtr ()).push (.set_voice_gain { .voice_id = vid, .gain = gain, .ramp_sec = ramp_sec })
+        GroutAudio.setVoicePitch vid pitch => do
+            _ = (engine.ringPtr ()).push (.set_voice_pitch { .voice_id = vid, .pitch = pitch })
+        GroutAudio.setVoicePan vid pan => do
+            _ = (engine.ringPtr ()).push (.set_voice_pan { .voice_id = vid, .pan = pan })
+        GroutAudio.setVoicePosition vid x y z => do
+            _ = (engine.ringPtr ()).push (.set_voice_pos { .voice_id = vid, .pos = [x, y, z] })
+        GroutAudio.isVoicePlaying vid => (engine.mixerPtr ()).isVoiceActive vid
+        GroutAudio.setBusGain bus gain ramp_sec => do
+            _ = (engine.ringPtr ()).push (.set_bus_gain { .bus = bus, .gain = gain, .ramp_sec = ramp_sec })
+        GroutAudio.setBusMuted bus muted => do
+            _ = (engine.ringPtr ()).push (.set_bus_mute { .bus = bus, .muted = muted })
+        GroutAudio.setBusLowpass bus cutoff_hz => do
+            _ = (engine.ringPtr ()).push (.set_bus_lowpass { .bus = bus, .cutoff_hz = cutoff_hz })
+        GroutAudio.setListener3D px py pz fx fy fz ux uy uz => do
+            _ = (engine.ringPtr ()).push (.set_listener at/Listener3D{
+                .pos = [px, py, pz]
+                .forward = [fx, fy, fz]
+                .up = [ux, uy, uz]
+            })
+        GroutAudio.stopAll fade_sec => do
+            _ = (engine.ringPtr ()).push (.stop_all fade_sec)
+        GroutAudio.sampleRate () => engine.sampleRate ()
+
+;;; Discharge `GroutAudio` against a live multi-threaded native `AudioEngine Rm` using hardware atomics.
+public runWithNativeAudioEngine = fun
+    engine: ptr $Re (eng/AudioEngine $Rm)
+    body: fun -> $Out with [GroutAudio, ...$Rest]
+-> Out with [/mem/ReadWrite Re, /mem/ReadWrite Rm, /mem/Alloc Rm, /host/Interop, ...Rest].
+    do body () where
+        GroutAudio.loadWavBytes bytes => do
+            engine.loadWavBytesAtomic bytes catch at/ClipId.invalid
+        GroutAudio.loadQoaBytes bytes => do
+            engine.loadQoaBytesAtomic bytes catch at/ClipId.invalid
+        GroutAudio.loadOggBytes bytes => do
+            engine.loadOggBytesAtomic bytes catch at/ClipId.invalid
+        GroutAudio.loadPcmF32 samples sr ch => do
+            engine.loadPcmF32Atomic samples sr ch catch at/ClipId.invalid
+        GroutAudio.unloadClip cid => do
+            engine.unloadClipAtomic cid catch ()
+        GroutAudio.play cid bus gain pitch pan looping => do
+            engine.playWithParamsAtomic cid at/PlayParams{
+                .bus = bus
+                .gain = gain
+                .pitch = pitch
+                .pan = pan
+                .looping = looping
+            }
+        GroutAudio.play3D cid bus gain pitch looping x y z ref_d max_d => do
+            engine.playWithParamsAtomic cid at/PlayParams{
+                .bus = bus
+                .gain = gain
+                .pitch = pitch
+                .looping = looping
+                .spatial = true
+                .pos = [x, y, z]
+                .ref_distance = ref_d
+                .max_distance = max_d
+            }
+        GroutAudio.stop vid fade_sec => do
+            _ = (engine.ringPtr ()).pushAtomic (.stop_voice { .voice_id = vid, .fade_out_sec = fade_sec })
+        GroutAudio.setVoicePaused vid paused => do
+            _ = (engine.ringPtr ()).pushAtomic (.set_voice_paused { .voice_id = vid, .paused = paused })
+        GroutAudio.setVoiceGain vid gain ramp_sec => do
+            _ = (engine.ringPtr ()).pushAtomic (.set_voice_gain { .voice_id = vid, .gain = gain, .ramp_sec = ramp_sec })
+        GroutAudio.setVoicePitch vid pitch => do
+            _ = (engine.ringPtr ()).pushAtomic (.set_voice_pitch { .voice_id = vid, .pitch = pitch })
+        GroutAudio.setVoicePan vid pan => do
+            _ = (engine.ringPtr ()).pushAtomic (.set_voice_pan { .voice_id = vid, .pan = pan })
+        GroutAudio.setVoicePosition vid x y z => do
+            _ = (engine.ringPtr ()).pushAtomic (.set_voice_pos { .voice_id = vid, .pos = [x, y, z] })
+        GroutAudio.isVoicePlaying vid => (engine.mixerPtr ()).isVoiceActive vid
+        GroutAudio.setBusGain bus gain ramp_sec => do
+            _ = (engine.ringPtr ()).pushAtomic (.set_bus_gain { .bus = bus, .gain = gain, .ramp_sec = ramp_sec })
+        GroutAudio.setBusMuted bus muted => do
+            _ = (engine.ringPtr ()).pushAtomic (.set_bus_mute { .bus = bus, .muted = muted })
+        GroutAudio.setBusLowpass bus cutoff_hz => do
+            _ = (engine.ringPtr ()).pushAtomic (.set_bus_lowpass { .bus = bus, .cutoff_hz = cutoff_hz })
+        GroutAudio.setListener3D px py pz fx fy fz ux uy uz => do
+            _ = (engine.ringPtr ()).pushAtomic (.set_listener at/Listener3D{
+                .pos = [px, py, pz]
+                .forward = [fx, fy, fz]
+                .up = [ux, uy, uz]
+            })
+        GroutAudio.stopAll fade_sec => do
+            _ = (engine.ringPtr ()).pushAtomic (.stop_all fade_sec)
+        GroutAudio.sampleRate () => engine.sampleRate ()

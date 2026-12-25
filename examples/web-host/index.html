@@ -194,6 +194,93 @@
       .error-banner.visible {
         display: block;
       }
+      .audio-stage {
+        display: none;
+        position: absolute;
+        inset: 0;
+        padding: 18px;
+        background: radial-gradient(circle at 50% 38%, #0e1930 0%, #050912 100%);
+        flex-direction: column;
+        gap: 14px;
+      }
+      .audio-stage.visible {
+        display: flex;
+      }
+      .audio-radar-wrap {
+        position: relative;
+        flex: 1;
+        min-height: 220px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: #040811;
+        overflow: hidden;
+      }
+      .audio-radar-wrap canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+        cursor: grab;
+      }
+      .audio-deck {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .audio-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      .audio-btn {
+        cursor: pointer;
+        padding: 7px 12px;
+        border-radius: 8px;
+        border: 1px solid #28406e;
+        background: #0e1b33;
+        color: var(--text);
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .audio-btn:hover {
+        border-color: var(--accent);
+        background: #142646;
+      }
+      .audio-btn.primary {
+        border-color: rgba(56, 189, 248, 0.55);
+        background: rgba(56, 189, 248, 0.16);
+        color: #bae6fd;
+      }
+      .audio-btn.active {
+        border-color: rgba(52, 211, 153, 0.65);
+        background: rgba(52, 211, 153, 0.18);
+        color: #a7f3d0;
+      }
+      .audio-btn.danger {
+        border-color: rgba(251, 113, 133, 0.5);
+        background: rgba(251, 113, 133, 0.12);
+        color: #fecdd3;
+      }
+      .audio-sliders {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+      }
+      .audio-slider-box {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: #091020;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .audio-slider-box strong {
+        color: var(--text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
     </style>
   </head>
   <body>
@@ -213,11 +300,37 @@
       <section class="stage-card">
         <div class="stage-wrap">
           <canvas id="tess-canvas" width="960" height="540"></canvas>
+          <div id="audio-stage" class="audio-stage">
+            <div class="audio-radar-wrap">
+              <canvas id="audio-radar" width="760" height="300"></canvas>
+            </div>
+            <div class="audio-deck">
+              <div class="audio-row">
+                <button id="aud-chime-l" class="audio-btn" type="button">WAV Chime Left</button>
+                <button id="aud-chime-c" class="audio-btn primary" type="button">WAV Chime Center</button>
+                <button id="aud-chime-r" class="audio-btn" type="button">WAV Chime Right</button>
+                <button id="aud-ogg" class="audio-btn primary" type="button">Play Ogg Vorbis Chord</button>
+                <button id="aud-orbit" class="audio-btn" type="button">Start 3D Orbiting QOA</button>
+                <button id="aud-stop" class="audio-btn danger" type="button">Stop All</button>
+              </div>
+              <div class="audio-sliders">
+                <label class="audio-slider-box">
+                  <span>Master Gain: <strong id="aud-gain-val">100%</strong></span>
+                  <input id="aud-gain" type="range" min="0" max="100" value="100" />
+                </label>
+                <label class="audio-slider-box">
+                  <span>SFX Low-Pass Cutoff: <strong id="aud-lp-val">Off</strong></span>
+                  <input id="aud-lp" type="range" min="200" max="20000" step="100" value="20000" />
+                </label>
+              </div>
+            </div>
+          </div>
         </div>
       <div class="controls">
           <div>
             <button id="mode-wave" class="badge ok" type="button" style="cursor:pointer">Wave Mod</button>
             <button id="mode-ui" class="badge" type="button" style="cursor:pointer">Slate UI Demo</button>
+            <button id="mode-audio" class="badge" type="button" style="cursor:pointer">Audio Demo</button>
             <span id="hint-text" style="margin-left:8px">Move pointer to warp ripples · <kbd>Space</kbd> Pause / Resume · <kbd>R</kbd> Reset clock</span>
           </div>
           <div id="fps-readout">0 fps</div>

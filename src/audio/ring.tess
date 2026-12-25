@@ -1,0 +1,223 @@
+;;; Lock-free single-producer / single-consumer (SPSC) command ring buffer for `/grout/audio`.
+;;;
+;;; The game/host thread enqueues typed `AudioCmd` messages without ever taking a lock or
+;;; allocating on the audio thread; the audio callback drains all pending commands before
+;;; rendering each PCM block.
+;;;
+;;; Freestanding methods (`push`, `pop`, `setCompletedSeq`, `completedSeq`) require no
+;;; `/host/Interop` effect so the mixer runs identically on `wasm32` and in headless tests.
+;;; Native multi-threaded devices use the `*Atomic` counterparts backed by `/thread/Atomic`
+;;; acquire/release hardware ordering.
+
+at = ~/audio/types
+
+;;; Capacity of `AudioCmdRing` in command slots (must be a power of two).
+public cmd_ring_capacity : USize = 128
+private cmd_ring_mask : U32 = 127
+
+;;; Immutable clip descriptor transferred from the host thread to the audio thread.
+public AudioClipDesc = struct {
+    ;;; Generational clip identifier assigned by `AudioEngine`.
+    .clip_id: at/ClipId = at/ClipId.invalid
+    ;;; Storage format (`pcm_f32` or `qoa_stream`).
+    .format: at/AudioFormat = .pcm_f32
+    ;;; Source sample rate in Hz.
+    .sample_rate: U32 = 48000
+    ;;; Source channel count (`1` or `2`).
+    .channels: U32 = 1
+    ;;; Total source frames per channel.
+    .frame_count: U32 = 0
+    ;;; Raw address of immutable host-owned sample or QOA bytes (`0` = empty; guarded by epoch retirement).
+    .data_addr: USize = 0
+    ;;; Byte length of the backing buffer pointed to by `data_ptr`.
+    .byte_len: U32 = 0
+}
+
+;;; Payload for starting a 2D or 3D playback voice.
+public PlayCmd = struct {
+    ;;; Pre-allocated generational voice handle returned to the caller.
+    .voice_id: at/VoiceId = at/VoiceId.invalid
+    ;;; Target clip handle.
+    .clip_id: at/ClipId = at/ClipId.invalid
+    ;;; Playback parameters (bus, gain, pitch, pan, looping, 3D spatialization, fade-in).
+    .params: at/PlayParams = at/PlayParams{}
+}
+
+;;; Command message enqueued from the game/host thread to the real-time audio mixer.
+public AudioCmd = union [/attr/tagged] {
+    ;;; No-op sentinel slot.
+    .none: ()
+    ;;; Publish an immutable clip descriptor to the mixer's clip table.
+    .register_clip: AudioClipDesc
+    ;;; Unregister a clip and stop any voices reading it, retiring at `retire_seq`.
+    .unregister_clip: struct { .clip_id: at/ClipId, .retire_seq: U64 }
+    ;;; Start playing a voice with pre-allocated `VoiceId`.
+    .play_voice: PlayCmd
+    ;;; Fade out and stop a voice (`fade_out_sec <= 0` uses a click-free 5 ms ramp).
+    .stop_voice: struct { .voice_id: at/VoiceId, .fade_out_sec: F32 }
+    ;;; Pause or resume an active voice.
+    .set_voice_paused: struct { .voice_id: at/VoiceId, .paused: Bool }
+    ;;; Smoothly update a voice's target linear gain.
+    .set_voice_gain: struct { .voice_id: at/VoiceId, .gain: F32, .ramp_sec: F32 }
+    ;;; Update a voice's pitch / playback speed multiplier.
+    .set_voice_pitch: struct { .voice_id: at/VoiceId, .pitch: F32 }
+    ;;; Update a non-spatial voice's stereo pan (`[-1, 1]`).
+    .set_voice_pan: struct { .voice_id: at/VoiceId, .pan: F32 }
+    ;;; Update a spatial voice's 3D world-space position.
+    .set_voice_pos: struct { .voice_id: at/VoiceId, .pos: /math/Vec3 }
+    ;;; Smoothly update a mixing bus's target gain.
+    .set_bus_gain: struct { .bus: at/BusId, .gain: F32, .ramp_sec: F32 }
+    ;;; Mute or unmute a mixing bus.
+    .set_bus_mute: struct { .bus: at/BusId, .muted: Bool }
+    ;;; Configure a mixing bus's 1-pole low-pass cutoff frequency in Hz (`0` or `>= nyquist` disables).
+    .set_bus_lowpass: struct { .bus: at/BusId, .cutoff_hz: F32 }
+    ;;; Route a user bus (`bus != master`) into `parent` bus.
+    .set_bus_parent: struct { .bus: at/BusId, .parent: at/BusId }
+    ;;; Update the 3D listener pose.
+    .set_listener: at/Listener3D
+    ;;; Fade out and stop every active voice.
+    .stop_all: F32
+}
+
+private loadU32Atomic = fun p: ptr $R U32, order: /thread/MemoryOrder -> U32 with [
+    /mem/Read R
+    /host/Interop
+].
+    if /comptime/targetArch == .wasm32.
+        p.*
+    else
+        ap = /unsafe/eraseAction (/refl/bitCast (ptr R (/thread/Atomic U32)) p)
+        ap.load order
+
+private storeU32Atomic = fun p: ptr $R U32, v: U32, order: /thread/MemoryOrder -> () with [
+    /mem/Write R
+    /host/Interop
+].
+    if /comptime/targetArch == .wasm32.
+        p.* <- v
+    else
+        ap = /unsafe/eraseAction (/refl/bitCast (ptr R (/thread/Atomic U32)) p)
+        ap.store v order
+
+private loadU64Atomic = fun p: ptr $R U64, order: /thread/MemoryOrder -> U64 with [
+    /mem/Read R
+    /host/Interop
+].
+    if /comptime/targetArch == .wasm32.
+        p.*
+    else
+        ap = /unsafe/eraseAction (/refl/bitCast (ptr R (/thread/Atomic U64)) p)
+        ap.load order
+
+private storeU64Atomic = fun p: ptr $R U64, v: U64, order: /thread/MemoryOrder -> () with [
+    /mem/Write R
+    /host/Interop
+].
+    if /comptime/targetArch == .wasm32.
+        p.* <- v
+    else
+        ap = /unsafe/eraseAction (/refl/bitCast (ptr R (/thread/Atomic U64)) p)
+        ap.store v order
+
+;;; Bounded lock-free SPSC queue carrying `AudioCmd` messages and epoch retirement sequences.
+public AudioCmdRing = newtype struct {
+    ;;; Consumer read cursor (advanced strictly by the audio thread).
+    .head: U32 = 0
+    ;;; Producer write cursor (advanced strictly by the host/game thread).
+    .tail: U32 = 0
+    ;;; Latest epoch sequence observed and rendered past by the audio thread.
+    .completed_seq: U64 = 0
+    ;;; Cumulative commands dropped due to a full ring buffer.
+    .dropped_count: U64 = 0
+    ;;; Fixed circular command storage (`cmd_ring_capacity` slots).
+    .slots: array 128 AudioCmd = [.none] ** 128
+} with
+    ;;; Construct an empty command ring.
+    empty = Self{}
+
+    ;;; Initialize a command ring in place without copying the slot array on the stack.
+    initAt = fun self: ptr $R Self -> () with [/mem/Write R].
+        self.head <- 0
+        self.tail <- 0
+        self.completed_seq <- 0
+        self.dropped_count <- 0
+        i = local USize 0
+        while i < cmd_ring_capacity.
+            self.slots[i] <- .none
+            i <- i + 1
+
+    ;;; Return the number of queued commands (single-threaded / freestanding view).
+    len = fun self: ptr $R Self -> U32 with [/mem/Read R].
+        /instr/subWrap U32 self.tail self.head
+
+    ;;; Enqueue `cmd` in single-threaded / freestanding mode. Returns `false` if the ring is full.
+    push = fun self: ptr $R Self, cmd: AudioCmd -> Bool with [/mem/ReadWrite R].
+        tail = self.tail
+        head = self.head
+        when /instr/subWrap U32 tail head >= /instr/castWrap U32 cmd_ring_capacity.
+            self.dropped_count <- self.dropped_count + 1
+            return false
+        sl = self.slots[..]
+        sl[USize (tail band cmd_ring_mask)] <- cmd
+        self.tail <- /instr/addWrap U32 tail 1
+        true
+
+    ;;; Dequeue the oldest command in single-threaded / freestanding mode.
+    pop = fun self: ptr $R Self -> opt AudioCmd with [/mem/ReadWrite R].
+        head = self.head
+        tail = self.tail
+        when head == tail. return null
+        sl = self.slots[..]
+        cmd = sl[USize (head band cmd_ring_mask)]
+        self.head <- /instr/addWrap U32 head 1
+        cmd
+
+    ;;; Enqueue `cmd` with acquire/release hardware atomics for multi-threaded native audio.
+    pushAtomic = fun self: ptr $R Self, cmd: AudioCmd -> Bool with [
+        /mem/ReadWrite R
+        /host/Interop
+    ].
+        tail = loadU32Atomic @self.tail .relaxed
+        head = loadU32Atomic @self.head .acquire
+        when /instr/subWrap U32 tail head >= /instr/castWrap U32 cmd_ring_capacity.
+            self.dropped_count <- self.dropped_count + 1
+            return false
+        sl = self.slots[..]
+        sl[USize (tail band cmd_ring_mask)] <- cmd
+        storeU32Atomic @self.tail (/instr/addWrap U32 tail 1) .release
+        true
+
+    ;;; Dequeue the oldest command with acquire/release hardware atomics for multi-threaded native audio.
+    popAtomic = fun self: ptr $R Self -> opt AudioCmd with [
+        /mem/ReadWrite R
+        /host/Interop
+    ].
+        head = loadU32Atomic @self.head .relaxed
+        tail = loadU32Atomic @self.tail .acquire
+        when head == tail. return null
+        sl = self.slots[..]
+        cmd = sl[USize (head band cmd_ring_mask)]
+        storeU32Atomic @self.head (/instr/addWrap U32 head 1) .release
+        cmd
+
+    ;;; Publish `seq` as completed (single-threaded / freestanding mode).
+    publishCompletedSeq = fun self: ptr $R Self, seq: U64 -> () with [/mem/ReadWrite R].
+        when seq > self.completed_seq.
+            self.completed_seq <- seq
+
+    ;;; Read the latest completed retirement sequence (single-threaded / freestanding mode).
+    completedSeq = fun self: ptr $R Self -> U64 with [/mem/Read R].
+        self.completed_seq
+
+    ;;; Publish `seq` as completed with `.release` ordering (multi-threaded native audio).
+    publishCompletedSeqAtomic = fun self: ptr $R Self, seq: U64 -> () with [
+        /mem/ReadWrite R
+        /host/Interop
+    ].
+        cur = loadU64Atomic @self.completed_seq .relaxed
+        when seq > cur.
+            storeU64Atomic @self.completed_seq seq .release
+
+    ;;; Read the latest completed retirement sequence with `.acquire` ordering.
+    completedSeqAtomic = fun self: ptr $R Self -> U64 with [/mem/Read R, /host/Interop].
+        loadU64Atomic @self.completed_seq .acquire

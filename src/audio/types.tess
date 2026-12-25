@@ -1,0 +1,237 @@
+;;; Portable value types, generational handles, spatialization settings, and statistics for `/grout/audio`.
+
+;;; Maximum number of concurrently registered audio clips in an `AudioEngine`.
+public max_clips : USize = 256
+;;; Maximum number of concurrently active mixing voices in an `AudioMixer`.
+public max_voices : USize = 64
+;;; Maximum number of mixing buses in an `AudioMixer`.
+public max_buses : USize = 16
+
+;;; Built-in Master output bus identifier (`0`).
+public bus_master : U8 = 0
+;;; Built-in sound effects bus identifier (`1`, routed to Master).
+public bus_sfx : U8 = 1
+;;; Built-in music bus identifier (`2`, routed to Master).
+public bus_music : U8 = 2
+;;; Built-in user interface audio bus identifier (`3`, routed to Master).
+public bus_ui : U8 = 3
+
+;;; Generational 32-bit handle identifying a loaded audio clip (`0` is invalid).
+public ClipId = newtype U32 with
+    ;;; Sentinel invalid clip identifier (`0`).
+    invalid = Self 0
+
+    ;;; Pack a zero-based `slot` and 16-bit `generation` into a valid `ClipId`.
+    make = fun slot: U32, generation: U32 -> Self.
+        s = (slot + 1) band 0xFFFF
+        g = (if generation == 0. U32 1 else generation) band 0xFFFF
+        Self ((g bshl 16) bor s)
+
+    ;;; Return the raw 32-bit integer value.
+    raw = fun self: Self -> U32.
+        U32 self
+
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool.
+        U32 self != 0
+
+    ;;; Return the zero-based slot index (undefined for `invalid`).
+    slot = fun self: Self -> USize.
+        raw_slot = U32 self band 0xFFFF
+        if raw_slot == 0. 0 else USize (raw_slot - 1)
+
+    ;;; Return the 16-bit generation tag.
+    generation = fun self: Self -> U32.
+        (U32 self bshr 16) band 0xFFFF
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Generational 32-bit handle identifying a playing mixer voice (`0` is invalid).
+public VoiceId = newtype U32 with
+    ;;; Sentinel invalid voice identifier (`0`).
+    invalid = Self 0
+
+    ;;; Pack a zero-based `slot` and 16-bit `generation` into a valid `VoiceId`.
+    make = fun slot: U32, generation: U32 -> Self.
+        s = (slot + 1) band 0xFFFF
+        g = (if generation == 0. U32 1 else generation) band 0xFFFF
+        Self ((g bshl 16) bor s)
+
+    ;;; Return the raw 32-bit integer value.
+    raw = fun self: Self -> U32.
+        U32 self
+
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool.
+        U32 self != 0
+
+    ;;; Return the zero-based voice slot index (undefined for `invalid`).
+    slot = fun self: Self -> USize.
+        raw_slot = U32 self band 0xFFFF
+        if raw_slot == 0. 0 else USize (raw_slot - 1)
+
+    ;;; Return the 16-bit generation tag.
+    generation = fun self: Self -> U32.
+        (U32 self bshr 16) band 0xFFFF
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Mixing bus identifier (`0..15`).
+public BusId = newtype U8 with
+    ;;; Master output bus (`0`).
+    master = Self bus_master
+    ;;; Sound effects bus (`1`).
+    sfx = Self bus_sfx
+    ;;; Music bus (`2`).
+    music = Self bus_music
+    ;;; UI sound effects bus (`3`).
+    ui = Self bus_ui
+
+    ;;; Return the raw 8-bit bus index.
+    raw = fun self: Self -> U8.
+        U8 self
+
+    ;;; Return the zero-based bus index clamped to `0 ..< max_buses`.
+    index = fun self: Self -> USize.
+        idx = USize (U8 self)
+        if idx < max_buses. idx else 0
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U8 a == U8 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U8 a < U8 b
+
+;;; Distance attenuation curve used by 3D spatialized voices.
+public AttenuationModel = enum [/attr/backing U8] {
+    ;;; No distance attenuation (constant gain regardless of distance).
+    .none = 0
+    ;;; Inverse-distance rolloff (`ref / (ref + rolloff * (d - ref))`).
+    .inverse = 1
+    ;;; Linear rolloff reaching zero at `max_distance`.
+    .linear = 2
+    ;;; Exponential rolloff (`(d / ref) ^ (-rolloff)`).
+    .exponential = 3
+}
+
+;;; Backing sample storage representation of a loaded audio clip.
+public AudioFormat = enum [/attr/backing U8] {
+    ;;; Decoded interleaved 32-bit floating-point PCM (`[-1.0, 1.0]`).
+    .pcm_f32 = 0
+    ;;; Compressed QOA bitstream decoded lazily in 20-sample slices during mixing.
+    .qoa_stream = 1
+}
+
+;;; Native or browser audio output backend selector.
+public AudioBackendKind = enum [/attr/backing U8] {
+    ;;; Automatically select the best available platform audio backend.
+    .auto = 0
+    ;;; Headless null device backend (real background timer callback, no sound hardware).
+    .null_headless = 1
+    ;;; Browser Web Audio `AudioWorklet` backend.
+    .web_worklet = 2
+}
+
+;;; Device and mixer initialization configuration.
+public AudioConfig = struct {
+    ;;; Target output sample rate in Hz (`48000` by default).
+    .sample_rate: U32 = 48000
+    ;;; Output channel count (`2` for stereo).
+    .channels: U32 = 2
+    ;;; Preferred hardware callback period in frames (`256` frames = ~5.3 ms at 48 kHz).
+    .period_frames: U32 = 256
+    ;;; Output backend selection.
+    .backend: AudioBackendKind = .auto
+}
+
+;;; Playback parameters for starting a 2D or 3D voice.
+public PlayParams = struct {
+    ;;; Target mixing bus (`BusId.sfx` by default).
+    .bus: BusId = BusId.sfx
+    ;;; Linear playback gain (`1.0` = unity).
+    .gain: F32 = 1.0
+    ;;; Playback speed / pitch multiplier (`1.0` = original pitch).
+    .pitch: F32 = 1.0
+    ;;; Stereo balance in `[-1.0, 1.0]` (`-1` = hard left, `0` = center, `1` = hard right).
+    .pan: F32 = 0.0
+    ;;; When `true`, wrap seamlessly back to frame `0` on end-of-clip.
+    .looping: Bool = false
+    ;;; When `true`, compute stereo panning and distance attenuation from `pos` and the 3D listener.
+    .spatial: Bool = false
+    ;;; World-space emitter position `[x, y, z]` when `spatial == true`.
+    .pos: /math/Vec3 = [0.0, 0.0, 0.0]
+    ;;; Reference distance at which 3D gain equals `1.0`.
+    .ref_distance: F32 = 1.0
+    ;;; Maximum distance beyond which linear attenuation reaches `0.0` (and other curves clamp).
+    .max_distance: F32 = 64.0
+    ;;; Distance rolloff factor for `.inverse` and `.exponential` curves.
+    .rolloff: F32 = 1.0
+    ;;; Distance attenuation curve when `spatial == true`.
+    .attenuation: AttenuationModel = .inverse
+    ;;; Optional linear fade-in duration in seconds (`0.0` uses a 5 ms click-free ramp).
+    .fade_in_sec: F32 = 0.0
+    ;;; Voice priority used when stealing an active slot at full polyphony (higher is kept).
+    .priority: U8 = 128
+}
+
+;;; 3D audio listener pose in right-handed world space.
+public Listener3D = struct {
+    ;;; Listener world-space position `[x, y, z]`.
+    .pos: /math/Vec3 = [0.0, 0.0, 0.0]
+    ;;; Unit forward direction `[x, y, z]`.
+    .forward: /math/Vec3 = [0.0, 0.0, -1.0]
+    ;;; Unit up direction `[x, y, z]`.
+    .up: /math/Vec3 = [0.0, 1.0, 0.0]
+}
+
+;;; Snapshot of mixer runtime telemetry and peak levels.
+public AudioStats = struct {
+    ;;; Number of currently active (non-finished) voices.
+    .active_voices: U32 = 0
+    ;;; Number of currently registered clips.
+    .clips_loaded: U32 = 0
+    ;;; Cumulative number of stereo frames rendered by the mixer.
+    .frames_rendered: U64 = 0
+    ;;; Cumulative commands dropped due to a full SPSC command ring.
+    .commands_dropped: U64 = 0
+    ;;; Peak absolute left-channel amplitude observed in the most recent render block.
+    .peak_l: F32 = 0.0
+    ;;; Peak absolute right-channel amplitude observed in the most recent render block.
+    .peak_r: F32 = 0.0
+}
+
+;;; Owned interleaved `F32` PCM buffer returned by freestanding audio decoders.
+public DecodedPcm = fun R: Region -> Type.
+    newtype struct {
+        ;;; Interleaved normalized floating-point samples (`frame_count * channels`).
+        .samples: /mem/ArrayList R F32 = (/mem/ArrayList R F32).empty
+        ;;; Source sample rate in Hz.
+        .sample_rate: U32 = 48000
+        ;;; Source channel count (`1` for mono, `2` for stereo).
+        .channels: U32 = 1
+        ;;; Total number of multi-channel sample frames.
+        .frame_count: U32 = 0
+    } with
+        ;;; Release the underlying sample buffer.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.samples.deinit ()
+
+        ;;; Borrow the interleaved sample buffer as a slice.
+        asSlice = fun self: ptr $Rs Self -> ptr R slice F32 with [/mem/Read Rs].
+            self.samples.slice ()

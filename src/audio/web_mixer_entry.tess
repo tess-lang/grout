@@ -1,0 +1,319 @@
+;;; Standalone freestanding `wasm32` audio mixer entry point (`grout_audio_mixer.wasm`).
+;;;
+;;; Compiled into `grout/tess-out/web-host/grout_audio_mixer.wasm` so both the browser
+;;; `AudioWorkletProcessor` (`audio_worklet.mjs`) and headless Node.js tests (`web_host.mjs`)
+;;; execute the exact same pure-Tess `AudioEngine`, codecs (WAV/QOA/Ogg Vorbis), and
+;;; `AudioMixer` used on native desktops.
+
+at = ~/audio/types
+eng = ~/audio/engine
+
+;; 2 MiB internal freestanding heap inside Wasm linear memory (holds decoded clips & scratch).
+private g_heap_mem = shared (array 2097152 U8) undefined
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+
+private g_engine = shared (eng/AudioEngine 'Shared) undefined
+private g_initialized = shared false
+
+;; Reusable staging buffer for transferring clip bytes and rendered stereo PCM across JS <-> Wasm.
+private g_xfer_buf = shared (opt str 'Shared) null
+private g_render_buf = shared (array 4096 F32) undefined
+
+private withMixerHeap = fun
+    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize grout_audio_mixer heap"
+        g_heap_ready <- true
+    g_heap_alloc.run body
+
+;;; Initialize (or re-initialize) the pure-Tess audio engine at `sample_rate` Hz. Returns `1` on success.
+public grout_audio_init = fun sample_rate: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        withMixerHeap fun.
+            when g_initialized.
+                g_engine.deinit ()
+                g_initialized <- false
+            sr = if sample_rate > 0. sample_rate else U32 48000
+            g_engine <- (eng/AudioEngine 'Shared).init sr
+            g_initialized <- true
+            U32 1
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Allocate or resize the linear-memory transfer buffer for staging `byte_len` clip bytes.
+public grout_audio_alloc = fun byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    when byte_len == 0. return 0
+    do
+        withMixerHeap fun.
+            when g_xfer_buf is val prev.
+                /mem/free prev
+                g_xfer_buf <- null
+            buf = /mem/allocZeroed 'Shared U8 (USize byte_len)
+            g_xfer_buf <- buf
+            /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize buf.ptr))
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Free the staging transfer buffer if allocated.
+public grout_audio_free_xfer = fun -> () with [/mem/ReadWrite 'Shared].
+    do
+        withMixerHeap fun.
+            when g_xfer_buf is val prev.
+                /mem/free prev
+                g_xfer_buf <- null
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+;;; Decode WAV bytes previously copied into `grout_audio_alloc`, returning a packed `ClipId`.
+public grout_audio_load_wav = fun byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    when not g_initialized or byte_len == 0. return 0
+    do
+        withMixerHeap fun.
+            buf = g_xfer_buf orelse return 0
+            n = /math/min (USize byte_len) buf.len
+            cid = g_engine.loadWavBytes buf[0 ..< n]
+            cid.raw ()
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Register QOA bitstream bytes previously copied into `grout_audio_alloc` for streaming playback.
+public grout_audio_load_qoa = fun byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    when not g_initialized or byte_len == 0. return 0
+    do
+        withMixerHeap fun.
+            buf = g_xfer_buf orelse return 0
+            n = /math/min (USize byte_len) buf.len
+            cid = g_engine.loadQoaBytes buf[0 ..< n]
+            cid.raw ()
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Decode Ogg Vorbis I bytes previously copied into `grout_audio_alloc`, returning a packed `ClipId`.
+public grout_audio_load_ogg = fun byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    when not g_initialized or byte_len == 0. return 0
+    do
+        withMixerHeap fun.
+            buf = g_xfer_buf orelse return 0
+            n = /math/min (USize byte_len) buf.len
+            cid = g_engine.loadOggBytes buf[0 ..< n]
+            cid.raw ()
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Load interleaved little-endian `F32` PCM samples previously copied into `grout_audio_alloc`.
+public grout_audio_load_pcm_f32 = fun sample_count: U32, sample_rate: U32, channels: U32 -> U32
+    with [/mem/ReadWrite 'Shared].
+        when not g_initialized or sample_count == 0. return 0
+        do
+            withMixerHeap fun.
+                buf = g_xfer_buf orelse return 0
+                max_samples = buf.len / 4
+                n = /math/min (USize sample_count) max_samples
+                tmp = local (/mem/ArrayList 'Shared F32).empty
+                defer tmp.deinit ()
+                tmp.ensureCapacity n
+                i = local USize 0
+                while i < n.
+                    raw = /bits/readLeU32 buf (i * 4)
+                    tmp.append (/refl/bitCast F32 raw)
+                    i <- i + 1
+                cid = g_engine.loadPcmF32 (tmp.slice ()) sample_rate channels
+                cid.raw ()
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Unload clip `clip_id` and schedule deferred retirement.
+public grout_audio_unload_clip = fun clip_id: U32 -> () with [/mem/ReadWrite 'Shared].
+    unless g_initialized. return
+    do
+        withMixerHeap fun.
+            g_engine.unloadClip (at/ClipId clip_id)
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+;;; Start playing a 2D voice and return its packed `VoiceId`.
+public grout_audio_play = fun
+    clip_id: U32
+    bus: U32
+    gain: F32
+    pitch: F32
+    pan: F32
+    looping: U32
+-> U32 with [/mem/ReadWrite 'Shared].
+    unless g_initialized. return 0
+    vid = g_engine.playWithParams (at/ClipId clip_id) at/PlayParams{
+        .bus = at/BusId (/instr/castWrap U8 bus)
+        .gain = gain
+        .pitch = pitch
+        .pan = pan
+        .looping = looping != 0
+    }
+    vid.raw ()
+
+;;; Start playing a 3D spatialized voice and return its packed `VoiceId`.
+public grout_audio_play_3d = fun
+    clip_id: U32
+    bus: U32
+    gain: F32
+    pitch: F32
+    looping: U32
+    x: F32
+    y: F32
+    z: F32
+    ref_dist: F32
+    max_dist: F32
+-> U32 with [/mem/ReadWrite 'Shared].
+    unless g_initialized. return 0
+    vid = g_engine.playWithParams (at/ClipId clip_id) at/PlayParams{
+        .bus = at/BusId (/instr/castWrap U8 bus)
+        .gain = gain
+        .pitch = pitch
+        .looping = looping != 0
+        .spatial = true
+        .pos = [x, y, z]
+        .ref_distance = ref_dist
+        .max_distance = max_dist
+    }
+    vid.raw ()
+
+;;; Fade out and stop a voice.
+public grout_audio_stop = fun voice_id: U32, fade_out_sec: F32 -> () with [/mem/ReadWrite 'Shared].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.stop_voice {
+        .voice_id = at/VoiceId voice_id
+        .fade_out_sec = fade_out_sec
+    })
+
+;;; Pause or resume an active voice.
+public grout_audio_set_voice_paused = fun voice_id: U32, paused: U32 -> () with [
+    /mem/ReadWrite 'Shared
+].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.set_voice_paused {
+        .voice_id = at/VoiceId voice_id
+        .paused = paused != 0
+    })
+
+;;; Smoothly adjust a voice's linear gain.
+public grout_audio_set_voice_gain = fun voice_id: U32, gain: F32, ramp_sec: F32 -> () with [
+    /mem/ReadWrite 'Shared
+].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.set_voice_gain {
+        .voice_id = at/VoiceId voice_id
+        .gain = gain
+        .ramp_sec = ramp_sec
+    })
+
+;;; Update a voice's pitch multiplier.
+public grout_audio_set_voice_pitch = fun voice_id: U32, pitch: F32 -> () with [
+    /mem/ReadWrite 'Shared
+].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.set_voice_pitch {
+        .voice_id = at/VoiceId voice_id
+        .pitch = pitch
+    })
+
+;;; Update a non-spatial voice's stereo pan.
+public grout_audio_set_voice_pan = fun voice_id: U32, pan: F32 -> () with [/mem/ReadWrite 'Shared].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.set_voice_pan {
+        .voice_id = at/VoiceId voice_id
+        .pan = pan
+    })
+
+;;; Update a 3D spatialized voice's world position.
+public grout_audio_set_voice_pos = fun voice_id: U32, x: F32, y: F32, z: F32 -> () with [
+    /mem/ReadWrite 'Shared
+].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.set_voice_pos {
+        .voice_id = at/VoiceId voice_id
+        .pos = [x, y, z]
+    })
+
+;;; Return `1` while `voice_id` is active in the mixer, `0` otherwise.
+public grout_audio_is_voice_playing = fun voice_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    if (g_engine.mixerPtr ()).isVoiceActive (at/VoiceId voice_id). 1 else 0
+
+;;; Smoothly adjust a bus's linear gain.
+public grout_audio_set_bus_gain = fun bus: U32, gain: F32, ramp_sec: F32 -> () with [
+    /mem/ReadWrite 'Shared
+].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.set_bus_gain {
+        .bus = at/BusId (/instr/castWrap U8 bus)
+        .gain = gain
+        .ramp_sec = ramp_sec
+    })
+
+;;; Mute or unmute a bus.
+public grout_audio_set_bus_muted = fun bus: U32, muted: U32 -> () with [/mem/ReadWrite 'Shared].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.set_bus_mute {
+        .bus = at/BusId (/instr/castWrap U8 bus)
+        .muted = muted != 0
+    })
+
+;;; Set a bus's 1-pole low-pass cutoff frequency in Hz (`0.0` disables filtering).
+public grout_audio_set_bus_lowpass = fun bus: U32, cutoff_hz: F32 -> () with [
+    /mem/ReadWrite 'Shared
+].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.set_bus_lowpass {
+        .bus = at/BusId (/instr/castWrap U8 bus)
+        .cutoff_hz = cutoff_hz
+    })
+
+;;; Update the 3D audio listener pose.
+public grout_audio_set_listener = fun
+    px: F32
+    py: F32
+    pz: F32
+    fx: F32
+    fy: F32
+    fz: F32
+    ux: F32
+    uy: F32
+    uz: F32
+-> () with [/mem/ReadWrite 'Shared].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.set_listener at/Listener3D{
+        .pos = [px, py, pz]
+        .forward = [fx, fy, fz]
+        .up = [ux, uy, uz]
+    })
+
+;;; Fade out and stop every active voice.
+public grout_audio_stop_all = fun fade_out_sec: F32 -> () with [/mem/ReadWrite 'Shared].
+    unless g_initialized. return
+    _ = (g_engine.ringPtr ()).push (.stop_all fade_out_sec)
+
+;;; Return the active mixer sample rate in Hz.
+public grout_audio_sample_rate = fun -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 48000
+    g_engine.sampleRate ()
+
+;;; Return the byte offset of the internal `F32` stereo render buffer (`4096` floats = `2048` stereo frames).
+public grout_audio_render_buf_ptr = fun -> U32.
+    /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize @g_render_buf[0]))
+
+;;; Render up to `2048` interleaved stereo `F32` frames into the internal render buffer and collect retired clips.
+public grout_audio_render = fun frame_count: U32 -> U32 with [
+    /mem/ReadWrite 'Shared
+].
+    unless g_initialized. return 0
+    n = if frame_count <= 2048. frame_count else U32 2048
+    g_engine.renderFrames g_render_buf[0 ..< (USize n * 2)] n
+    do
+        withMixerHeap fun.
+            _ = g_engine.collectRetired ()
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> (). ()
+    n

@@ -1,0 +1,82 @@
+;;; Layer 2 portable audio module (`/grout/audio`).
+;;;
+;;; Provides:
+;;; - Portable audio handles, spatialization settings, and stats (`ClipId`, `VoiceId`, `BusId`, `PlayParams`, `Listener3D`, `AudioStats`)
+;;; - Pure-Tess freestanding decoders for WAV (`decodeWav`, `encodeWavPcm16`), QOA (`decodeQoa`, `encodeQoa`, `QoaStream`), and Ogg Vorbis I (`decodeOgg`)
+;;; - Lock-free SPSC command ring (`AudioCmdRing`) with freestanding and hardware-atomic modes
+;;; - Deterministic zero-allocation 64-voice / 16-bus stereo `F32` mixer (`AudioMixer`) with 3D spatialization, bus low-pass filters, and soft Master limiter
+;;; - Host-side `AudioEngine R` with epoch-based deferred clip retirement and `AssetServer` integration
+;;; - Compiler-lowered boundary effect `GroutAudio` (`"grout.audio"`) and native device-only `miniaudio` backend (`NativeAudioDevice`).
+
+;;; Version tag of the `/grout/audio` module contract.
+public module_version : U32 = 1
+
+;;; Portable value types, generational handles, and spatialization structs submodule.
+public types = ~/audio/types
+;;; Pure-Tess RIFF/WAVE decoder and PCM16 encoder submodule.
+public codec_wav = ~/audio/codec_wav
+;;; Pure-Tess QOA streaming decoder and encoder submodule.
+public codec_qoa = ~/audio/codec_qoa
+;;; Pure-Tess Ogg Vorbis I decoder submodule.
+public codec_ogg = ~/audio/codec_ogg
+;;; Lock-free SPSC command ring buffer submodule.
+public ring = ~/audio/ring
+;;; Deterministic zero-allocation stereo mixer and DSP submodule.
+public mixer = ~/audio/mixer
+;;; Host-side `AudioEngine R` with deferred epoch retirement submodule.
+public engine = ~/audio/engine
+;;; Compiler-lowered `GroutAudio` boundary effect and handlers submodule.
+public contract = ~/audio/contract
+;;; Raw C FFI bindings to vendored device-only `miniaudio` shim submodule.
+public miniaudio_ffi = ~/audio/miniaudio_ffi
+;;; Multi-threaded native `miniaudio` playback device backend submodule.
+public native_backend = ~/audio/native_backend
+
+public max_clips = ~/audio/types/max_clips
+public max_voices = ~/audio/types/max_voices
+public max_buses = ~/audio/types/max_buses
+public bus_master = ~/audio/types/bus_master
+public bus_sfx = ~/audio/types/bus_sfx
+public bus_music = ~/audio/types/bus_music
+public bus_ui = ~/audio/types/bus_ui
+public ClipId = ~/audio/types/ClipId
+public VoiceId = ~/audio/types/VoiceId
+public BusId = ~/audio/types/BusId
+public AttenuationModel = ~/audio/types/AttenuationModel
+public AudioFormat = ~/audio/types/AudioFormat
+public AudioBackendKind = ~/audio/types/AudioBackendKind
+public AudioConfig = ~/audio/types/AudioConfig
+public PlayParams = ~/audio/types/PlayParams
+public Listener3D = ~/audio/types/Listener3D
+public AudioStats = ~/audio/types/AudioStats
+public DecodedPcm = ~/audio/types/DecodedPcm
+
+public decodeWav = ~/audio/codec_wav/decodeWav
+public encodeWavPcm16 = ~/audio/codec_wav/encodeWavPcm16
+public QoaHeader = ~/audio/codec_qoa/QoaHeader
+public QoaStream = ~/audio/codec_qoa/QoaStream
+public parseQoaHeader = ~/audio/codec_qoa/parseQoaHeader
+public decodeQoa = ~/audio/codec_qoa/decodeQoa
+public encodeQoa = ~/audio/codec_qoa/encodeQoa
+public decodeOgg = ~/audio/codec_ogg/decodeOgg
+
+public AudioClipDesc = ~/audio/ring/AudioClipDesc
+public PlayCmd = ~/audio/ring/PlayCmd
+public AudioCmd = ~/audio/ring/AudioCmd
+public AudioCmdRing = ~/audio/ring/AudioCmdRing
+public AudioMixer = ~/audio/mixer/AudioMixer
+public AudioEngine = ~/audio/engine/AudioEngine
+
+public GroutAudio = ~/audio/contract/GroutAudio
+public loadWav = ~/audio/contract/loadWav
+public loadQoa = ~/audio/contract/loadQoa
+public loadOgg = ~/audio/contract/loadOgg
+public loadAssetClip = ~/audio/contract/loadAssetClip
+public playWithParams = ~/audio/contract/playWithParams
+public playClip = ~/audio/contract/playClip
+public setListener = ~/audio/contract/setListener
+public runWithAudioEngine = ~/audio/contract/runWithAudioEngine
+public runWithNativeAudioEngine = ~/audio/contract/runWithNativeAudioEngine
+
+public MiniaudioVersion = ~/audio/native_backend/MiniaudioVersion
+public NativeAudioDevice = ~/audio/native_backend/NativeAudioDevice

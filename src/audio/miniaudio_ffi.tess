@@ -1,0 +1,75 @@
+;;; Direct C-ABI bindings to the vendored device-only `miniaudio` shim (`grout/deps/miniaudio/`).
+;;;
+;;; Unused external symbols are eliminated automatically by Tess DCE on `wasm32` and
+;;; freestanding builds that do not link `libgrout_audio.a`.
+
+;;; Opaque native playback device handle allocated by `grout_audio_device_open`.
+public GroutAudioDevice = newtype Opaque
+
+;;; Real-time audio thread callback invoked by `miniaudio` to fill interleaved stereo `F32` PCM frames.
+public GroutAudioCallback = opt ptr 'C (fun (
+    user_data: opt ptr 'C Opaque
+    out_pcm: opt ptr 'C buffer F32
+    frame_count: U32
+    channels: U32
+) -> () with [/mem/ReadWrite 'C, /host/Interop])
+
+;;; Backend selector for automatic OS audio selection (`0`).
+public GROUT_AUDIO_BACKEND_AUTO : I32 = 0
+;;; Backend selector for headless null audio testing (`1`).
+public GROUT_AUDIO_BACKEND_NULL : I32 = 1
+
+;;; Query the packed upstream `miniaudio` version (`(major << 16) | (minor << 8) | rev`).
+public grout_audio_version_packed =
+    external "c"/"grout_audio_version_packed"
+        fun -> U32
+        with [/host/Interop]
+
+;;; Open an OS playback device outputting interleaved `F32` PCM frames.
+public grout_audio_device_open =
+    external "c"/"grout_audio_device_open"
+        fun (
+            sample_rate: U32
+            channels: U32
+            period_frames: U32
+            backend: I32
+            callback: GroutAudioCallback
+            user_data: opt ptr 'C Opaque
+        ) -> opt ptr 'C GroutAudioDevice
+        with [/host/Interop]
+
+;;; Start real-time playback callbacks on the opened device (`0` on success).
+public grout_audio_device_start =
+    external "c"/"grout_audio_device_start"
+        fun dev: opt ptr 'C GroutAudioDevice -> I32
+        with [/host/Interop]
+
+;;; Stop playback callbacks cleanly (`0` on success).
+public grout_audio_device_stop =
+    external "c"/"grout_audio_device_stop"
+        fun dev: opt ptr 'C GroutAudioDevice -> I32
+        with [/host/Interop]
+
+;;; Return the actual negotiated hardware sample rate in Hz.
+public grout_audio_device_sample_rate =
+    external "c"/"grout_audio_device_sample_rate"
+        fun dev: opt ptr 'C GroutAudioDevice -> U32
+        with [/host/Interop]
+
+;;; Return the actual negotiated output channel count.
+public grout_audio_device_channels =
+    external "c"/"grout_audio_device_channels"
+        fun dev: opt ptr 'C GroutAudioDevice -> U32
+        with [/host/Interop]
+
+;;; Return the active miniaudio backend enum identifier (`-1` if invalid).
+public grout_audio_device_backend_id =
+    external "c"/"grout_audio_device_backend_id"
+        fun dev: opt ptr 'C GroutAudioDevice -> I32
+        with [/host/Interop]
+
+;;; Stop and destroy the device and its miniaudio context.
+public grout_audio_device_close =
+    external "c"/"grout_audio_device_close"
+        fun dev: opt ptr 'C GroutAudioDevice -> ()
+        with [/host/Interop]

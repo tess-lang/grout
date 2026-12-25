@@ -1,0 +1,137 @@
+;;; Native multi-threaded desktop audio playback backend (`NativeAudioDevice`) built on
+;;; vendored device-only `miniaudio` (`grout/deps/miniaudio/`).
+;;;
+;;; The OS real-time audio thread invokes `nativeAudioTrampoline`, which drains the
+;;; lock-free `AudioCmdRing` using hardware acquire/release atomics and renders directly
+;;; into the device's interleaved `F32` PCM buffer with zero heap allocations or mutexes.
+
+at = ~/audio/types
+eng = ~/audio/engine
+F = ~/audio/miniaudio_ffi
+
+;;; Unpacked upstream `miniaudio` version triple.
+public MiniaudioVersion = struct {
+    ;;; Major version (`0`).
+    .major: U32 = 0
+    ;;; Minor version (`11`).
+    .minor: U32 = 0
+    ;;; Patch revision.
+    .rev: U32 = 0
+}
+
+private nativeAudioTrampoline : F/GroutAudioCallback = fun user_data, out_pcm, frame_count, channels.
+    raw_eng = user_data orelse return
+    raw_out = out_pcm orelse return
+    when frame_count == 0 or channels == 0. return
+    engine = /unsafe/eraseAction (/refl/bitCast (ptr 'C (eng/AudioEngine 'C)) raw_eng)
+    total_samples = USize frame_count * USize channels
+    if channels == 2.
+        out_sl = /unsafe/eraseAction raw_out[0 ..< total_samples]
+        engine.renderFramesAtomic out_sl frame_count
+    else
+        ;; Fallback for non-stereo devices: render stereo sub-blocks and downmix/expand cleanly.
+        tmp = local [F32 0.0] ** 256
+        done = local U32 0
+        while done < frame_count.
+            rem = frame_count - done
+            chunk = if rem < 128. rem else U32 128
+            engine.renderFramesAtomic tmp[0 ..< (USize chunk * 2)] chunk
+            fi = local U32 0
+            while fi < chunk.
+                l = tmp[USize fi * 2]
+                r = tmp[USize fi * 2 + 1]
+                base = USize (done + fi) * USize channels
+                if channels == 1.
+                    /unsafe/eraseAction do
+                        raw_out[base] <- 0.5 * (l + r)
+                else
+                    /unsafe/eraseAction do
+                        raw_out[base] <- l
+                        raw_out[base + 1] <- r
+                    ci = local U32 2
+                    while ci < channels.
+                        /unsafe/eraseAction do
+                            raw_out[base + USize ci] <- 0.0
+                        ci <- ci + 1
+                fi <- fi + 1
+            done <- done + chunk
+
+;;; Scoped handle owning a live native `miniaudio` playback stream bound to a pinned `AudioEngine 'C`.
+public NativeAudioDevice = newtype struct {
+    ;;; Raw opaque `GroutAudioDevice` pointer (`null` when closed).
+    .handle: opt ptr 'C F/GroutAudioDevice = null
+    ;;; Negotiated hardware sample rate in Hz.
+    .sample_rate: U32 = 48000
+    ;;; Negotiated hardware channel count.
+    .channels: U32 = 2
+    ;;; `true` while playback callbacks are actively running.
+    .started: Bool = false
+} with
+    ;;; Query the vendored `miniaudio` version without opening a device.
+    version = fun -> MiniaudioVersion with [/host/Interop].
+        packed = F/grout_audio_version_packed ()
+        MiniaudioVersion{
+            .major = (packed bshr 16) band 0xFF
+            .minor = (packed bshr 8) band 0xFF
+            .rev = packed band 0xFF
+        }
+
+    ;;; Open a native playback device attached to a pinned `AudioEngine 'C` (must outlive the device).
+    open = fun
+        engine: ptr 'C (eng/AudioEngine 'C)
+        cfg: at/AudioConfig = at/AudioConfig{}
+    -> Self with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+        be = match cfg.backend.
+            .null_headless => F/GROUT_AUDIO_BACKEND_NULL
+            _ => F/GROUT_AUDIO_BACKEND_AUTO
+        ud_raw: ptr 'C Opaque = /unsafe/eraseAction (/refl/bitCast (ptr 'C Opaque) engine)
+        ud: opt ptr 'C Opaque = ud_raw
+        dev = F/grout_audio_device_open cfg.sample_rate cfg.channels cfg.period_frames be nativeAudioTrampoline ud
+            orelse /ctrl/fail 'AudioDeviceOpenFailed "miniaudio failed to open playback device"
+        sr = F/grout_audio_device_sample_rate dev
+        ch = F/grout_audio_device_channels dev
+        ;; Sync mixer sample rate with the negotiated OS hardware rate before starting callbacks.
+        when sr > 0.
+            (engine.mixerPtr ()).sample_rate <- sr
+        Self{
+            .handle = dev
+            .sample_rate = sr
+            .channels = ch
+            .started = false
+        }
+
+    ;;; Start invoking real-time audio callbacks on the OS audio thread.
+    start = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /host/Interop, /ctrl/Err].
+        dev = self.handle orelse /ctrl/fail 'AudioDeviceClosed "cannot start closed NativeAudioDevice"
+        when self.started. return
+        rc = F/grout_audio_device_start dev
+        when rc != 0.
+            /ctrl/fail 'AudioDeviceStartFailed "miniaudio failed to start playback device"
+        self.started <- true
+
+    ;;; Stop real-time audio callbacks (blocks until any in-flight callback returns).
+    stop = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /host/Interop].
+        when self.handle is val dev, self.started.
+            _ = F/grout_audio_device_stop dev
+            self.started <- false
+
+    ;;; Return the negotiated device sample rate in Hz.
+    sampleRate = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs].
+        self.sample_rate
+
+    ;;; Return the negotiated device channel count.
+    channels = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs].
+        self.channels
+
+    ;;; Return the active miniaudio backend identifier (`-1` if closed).
+    backendId = fun self: ptr $Rs Self -> I32 with [/mem/Read Rs, /host/Interop].
+        match self.handle.
+            val dev => F/grout_audio_device_backend_id dev
+            null => -1
+
+    ;;; Stop and release the underlying `miniaudio` device and context cleanly.
+    close = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /host/Interop].
+        when self.handle is val dev.
+            F/grout_audio_device_close dev
+            self.handle <- null
+            self.started <- false

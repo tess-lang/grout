@@ -1,0 +1,121 @@
+;;; Native integration smoke driver linking vendored `grout/tess-out/lib/libgrout_audio.a`
+;;; (device-only `miniaudio.h`).
+;;;
+;;; Verifies:
+;;; - `NativeAudioDevice.version ()` reports vendored miniaudio `0.11.x`
+;;; - Headless `.null_headless` (`ma_backend_null`) device open, start, real OS audio thread
+;;;   callback invocation, atomic SPSC ring draining, WAV + streaming QOA playback, deferred
+;;;   epoch clip retirement (`collectRetiredAtomic`), and clean teardown (passes in headless CI).
+
+aud = ~/audio
+
+public main = fun -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
+    /c/c_allocator.run fun -> () with [
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ].
+        runAudioSmoke ()
+
+private synthSine = fun freq_hz: F32, frames: USize, sr: U32 -> /mem/ArrayList 'C F32 with [
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList 'C F32).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity frames
+    sr_f = /refl/convert F32 sr
+    i = local USize 0
+    while i < frames.
+        t = /refl/convert F32 i / sr_f
+        out.append (/math/sin (/refl/convert F32 /math/tau * freq_hz * t) * 0.5)
+        i <- i + 1
+    out
+
+private runAudioSmoke = fun -> () with [
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    ver = aud/NativeAudioDevice.version ()
+    /ctrl/assert 'MiniaudioVersion (ver.major == 0 and ver.minor == 11).
+        "expected vendored miniaudio 0.11.x"
+
+    ;; Heap-pin `AudioEngine 'C` so its address stays stable for the OS real-time audio thread.
+    eng_box = /mem/alloc 'C (aud/AudioEngine 'C) 1
+    defer /mem/free eng_box
+    eng_p = @eng_box[0]
+    eng_p.* <- (aud/AudioEngine 'C).init 48000
+    defer eng_p.deinit ()
+
+    cfg = aud/AudioConfig{
+        .sample_rate = 48000
+        .channels = 2
+        .period_frames = 256
+        .backend = .null_headless
+    }
+    dev = local aud/NativeAudioDevice.open eng_p cfg
+    defer dev.close ()
+    /ctrl/assert 'AudioRate (dev.sampleRate () == 48000).
+        "expected 48000 Hz null backend"
+    /ctrl/assert 'AudioChannels (dev.channels () == 2).
+        "expected stereo null backend"
+
+    dev.start ()
+    defer dev.stop ()
+
+    ;; Synthesize a WAV clip and a streaming QOA clip and play both through `GroutAudio`.
+    sine_a = local synthSine 440.0 2048 48000
+    defer sine_a.deinit ()
+    wav_bytes = local aud/encodeWavPcm16 'C (sine_a.slice ()) 48000 1
+    defer wav_bytes.deinit ()
+
+    sine_b = local synthSine 660.0 2048 48000
+    defer sine_b.deinit ()
+    qoa_bytes = local aud/encodeQoa 'C (sine_b.slice ()) 48000 1
+    defer qoa_bytes.deinit ()
+
+    cid_wav = local aud/ClipId.invalid
+    cid_qoa = local aud/ClipId.invalid
+    aud/runWithNativeAudioEngine eng_p fun.
+        cid_wav <- aud/loadWav (wav_bytes.slice ())
+        cid_qoa <- aud/loadQoa (qoa_bytes.slice ())
+        _ = aud/GroutAudio.play cid_wav aud/BusId.sfx 0.7 1.0 -0.5 true
+        _ = aud/GroutAudio.play cid_qoa aud/BusId.music 0.6 1.0 0.5 true
+
+    /ctrl/assert 'WavClipInvalid (cid_wav.isValid ()). "WAV clip load failed"
+    /ctrl/assert 'QoaClipInvalid (cid_qoa.isValid ()). "QOA clip load failed"
+
+    ;; Wait for miniaudio's null backend thread to render at least 1024 frames *after* play was queued.
+    base_frames = (eng_p.stats ()).frames_rendered
+    waited = local U32 0
+    while waited < 200, (eng_p.stats ()).frames_rendered < base_frames + 1024.
+        /time/sleepMs 5
+        waited <- waited + 1
+
+    st = eng_p.stats ()
+    /ctrl/assert 'AudioCallbackSilent (st.frames_rendered >= 512).
+        "miniaudio null backend did not invoke real-time audio callback"
+    /ctrl/assert 'AudioDrops (st.commands_dropped == 0).
+        "unexpected command drops on audio ring"
+    /ctrl/assert 'AudioPeakZero (st.peak_l > 0.05 and st.peak_r > 0.05).
+        "expected audible non-zero stereo output from native mixer"
+
+    ;; Unload clips and confirm deferred epoch retirement reclaims them once callback advances.
+    aud/runWithNativeAudioEngine eng_p fun.
+        aud/GroutAudio.unloadClip cid_wav
+        aud/GroutAudio.unloadClip cid_qoa
+
+    reclaimed = local USize 0
+    w2 = local U32 0
+    while w2 < 200, reclaimed < 2.
+        /time/sleepMs 5
+        reclaimed <- reclaimed + eng_p.collectRetiredAtomic ()
+        w2 <- w2 + 1
+    /ctrl/assert 'AudioRetireFailed (reclaimed == 2).
+        "expected both unloaded clips to reclaim via deferred epoch retirement"
+
+    /io/stdout.println "AUDIO_SMOKE_OK"

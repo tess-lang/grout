@@ -35,6 +35,7 @@ Import `grout` from another package via `package.tess`:
 | `/grout/gfx` | Portable `effect [/attr/abi "grout.gfx"]` inline-shader and GPU resource/pass contract across Vulkan and WebGPU, freestanding `GfxRecorder` + `ShaderPipelineSwapper` bridge, and dual native/`wasm32` `TrustedPluginCallbacks` facade. |
 | `/grout/ui` | Portable inline `.spirv32` SDF UI renderer over `/grout/gfx` (WebGPU + WebGL2 + Vulkan) driving `/slate/*` immediate-mode UIs. |
 | `/grout/window` | Zero-external-dep vendored GLFW 3.4 (`grout/deps/glfw/`, runtime `dlopen` loaders for X11/Wayland/Win32/Cocoa/Vulkan) with `/thread/Affinity 'Main`, `effect [/attr/abi "grout.window"]` / `"grout.input"`, and browser `<canvas>`/`DOM` backend helpers. |
+| `/grout/audio` | Freestanding pure-Tess deterministic 64-voice / 16-bus stereo `F32` mixer (`AudioMixer`, `AudioEngine R`) with 3D spatialization, bus low-pass filters, soft Master limiter, pure-Tess WAV/QOA/Ogg Vorbis I codecs, lock-free SPSC `AudioCmdRing` + epoch clip retirement, `effect [/attr/abi "grout.audio"]`, vendored device-only `miniaudio` (`grout/deps/miniaudio/`), and browser `AudioWorklet` (`grout_audio_mixer.wasm`). |
 | `/grout/host` | Opt-in native Wasmtime + `/tess/embed` host adapter (`WasmHost`, `NativeHostRunner`, `EmbedCompiler`, `configureGroutEnv`, `ExtraEnvConfigFn`) excluded from freestanding `/grout` so `wasm32` mods and browser hosts stay zero-dependency. |
 
 ## WebGPU Host Demo (`examples/web-host/`)
@@ -64,6 +65,9 @@ node grout/examples/web-host/serve.mjs
 
 # Build vendored GLFW 3.4 static library and run native GLFW smoke test
 (cd grout && ../tess/tess-out/bin/tess build test-glfw --stdlib-root ../base)
+
+# Build vendored device-only miniaudio static library and run native audio smoke test
+(cd grout && ../tess/tess-out/bin/tess build test-audio --stdlib-root ../base)
 
 # Verify typecheck and canonical formatting
 (cd grout && ../tess/tess-out/bin/tess build check --stdlib-root ../base)

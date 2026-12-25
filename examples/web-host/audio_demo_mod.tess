@@ -1,0 +1,215 @@
+;;; Dual-target portable audio demo mod (`audio_demo_mod.tess`) exercising `GroutAudio`
+;;; (`"grout.audio"`) across native `AudioEngine` and browser/Node `WebAudioHost`
+;;; (`grout_audio_mixer.wasm` + `AudioWorklet`).
+;;;
+;;; Demonstrates all three pure-Tess codecs (WAV, streaming QOA, and Ogg Vorbis I),
+;;; 2D stereo panning, live 3D orbiting spatialization, bus gain, and bus low-pass filtering.
+
+aud = ~/audio
+
+private g_heap_mem = shared (array 524288 U8) undefined
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+
+private embedded_tone_ogg : str 'Constant = /comptime/embedFile "../../test/fixtures/chord_stereo.ogg"
+
+private g_chime_clip = shared aud/ClipId.invalid
+private g_qoa_clip = shared aud/ClipId.invalid
+private g_ogg_clip = shared aud/ClipId.invalid
+private g_orbit_voice = shared aud/VoiceId.invalid
+private g_last_voice = shared aud/VoiceId.invalid
+private g_triggers = shared U32 0
+
+private withModHeap = fun
+    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize audio_demo_mod heap"
+        g_heap_ready <- true
+    g_heap_alloc.run body
+
+private synthTone = fun
+    R: Region
+    freq_hz: F32
+    dur_sec: F32
+    sample_rate: U32
+    decay: F32
+-> /mem/ArrayList R F32 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    n = USize (/refl/convert U32 (/math/round (dur_sec * /refl/convert F32 sample_rate)))
+    buf = local (/mem/ArrayList R F32).empty
+    unwind defer buf.deinit ()
+    buf.ensureCapacity n
+    sr_f = /refl/convert F32 sample_rate
+    fade_in_n = /math/max 1.0 (0.003 * sr_f)
+    fade_out_n = /math/max 1.0 (0.025 * sr_f)
+    n_f = /refl/convert F32 n
+    i = local USize 0
+    while i < n.
+        i_f = /refl/convert F32 i
+        t = i_f / sr_f
+        fi = /math/min 1.0 (i_f / fade_in_n)
+        fo = /math/min 1.0 ((n_f - 1.0 - i_f) / fade_out_n)
+        env = (if decay > 0.0. /math/exp (-t * decay) else 1.0) * fi * fo
+        s = (/math/sin (/refl/convert F32 /math/tau * freq_hz * t) * 0.55
+            + /math/sin (/refl/convert F32 /math/tau * freq_hz * 1.5 * t) * 0.25) * env
+        buf.append s
+        i <- i + 1
+    buf
+
+;;; Synthesize a WAV chime and looping QOA drone, decode embedded Ogg Vorbis, and register clips.
+public on_load = fun -> () with [
+    aud/GroutAudio
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    sr = aud/GroutAudio.sampleRate ()
+    g_triggers <- 0
+    g_orbit_voice <- aud/VoiceId.invalid
+    g_last_voice <- aud/VoiceId.invalid
+    withModHeap fun.
+        chime_pcm = local synthTone 'Shared 660.0 0.28 sr 7.5
+        defer chime_pcm.deinit ()
+        wav_bytes = local aud/encodeWavPcm16 'Shared (chime_pcm.slice ()) sr 1
+        defer wav_bytes.deinit ()
+        g_chime_clip <- aud/loadWav (wav_bytes.slice ())
+
+        ;; Seamless loopable QOA pad using exact integer harmonic cycles over `qoa_frames`
+        ;; so both sample value and slope match continuously across the loop wrap at any sample rate.
+        qoa_frames = USize (/math/max (U32 4096) (sr / 2))
+        qoa_frames_f = /refl/convert F32 qoa_frames
+        dur_sec = qoa_frames_f / /refl/convert F32 sr
+        k1 = /math/round (220.0 * dur_sec)
+        k2 = /math/round (330.0 * dur_sec)
+        k3 = /math/round (440.0 * dur_sec)
+        qoa_pcm = local (/mem/ArrayList 'Shared F32).empty
+        defer qoa_pcm.deinit ()
+        qoa_pcm.ensureCapacity qoa_frames
+        i = local USize 0
+        while i < qoa_frames.
+            u = /refl/convert F32 i / qoa_frames_f
+            p = /refl/convert F32 /math/tau * u
+            s = /math/sin (p * k1) * 0.42
+                + /math/sin (p * k2) * 0.22
+                + /math/sin (p * k3) * 0.14
+            qoa_pcm.append s
+            i <- i + 1
+        qoa_bytes = local aud/encodeQoa 'Shared (qoa_pcm.slice ()) sr 1
+        defer qoa_bytes.deinit ()
+        g_qoa_clip <- aud/loadQoa (qoa_bytes.slice ())
+
+        g_ogg_clip <- aud/loadOgg embedded_tone_ogg
+
+        aud/setListener aud/Listener3D{
+            .pos = [0.0, 0.0, 0.0]
+            .forward = [0.0, 0.0, -1.0]
+            .up = [0.0, 1.0, 0.0]
+        }
+        aud/GroutAudio.setBusGain aud/BusId.ui 0.9 0.005
+
+;;; Trigger a 2D UI chime via `"grout.audio"` and return the allocated `VoiceId`.
+public trigger_chime = fun pan: F32 -> U32 with [
+    aud/GroutAudio
+    /mem/ReadWrite 'Shared
+].
+    unless g_chime_clip.isValid (). return 0
+    vid = aud/GroutAudio.play g_chime_clip aud/BusId.ui 0.85 1.0 pan false
+    g_last_voice <- vid
+    g_triggers <- g_triggers + 1
+    vid.raw ()
+
+;;; Trigger the embedded Ogg Vorbis I stereo chord clip via `"grout.audio"`.
+public trigger_ogg = fun pitch: F32 -> U32 with [
+    aud/GroutAudio
+    /mem/ReadWrite 'Shared
+].
+    unless g_ogg_clip.isValid (). return 0
+    vid = aud/GroutAudio.play g_ogg_clip aud/BusId.music 0.85 pitch 0.0 false
+    g_last_voice <- vid
+    g_triggers <- g_triggers + 1
+    vid.raw ()
+
+;;; Trigger a 3D spatialized streaming QOA tone at `(x, y, z)`.
+public trigger_spatial_qoa = fun x: F32, y: F32, z: F32 -> U32 with [
+    aud/GroutAudio
+    /mem/ReadWrite 'Shared
+].
+    unless g_qoa_clip.isValid (). return 0
+    vid = aud/GroutAudio.play3D g_qoa_clip aud/BusId.sfx 0.9 1.0 false x y z 1.0 32.0
+    g_last_voice <- vid
+    g_triggers <- g_triggers + 1
+    vid.raw ()
+
+;;; Toggle a looping 3D spatialized streaming QOA emitter at `(x, 0, z)`. Returns `1` when active.
+public toggle_orbit_qoa = fun x: F32, z: F32 -> U32 with [
+    aud/GroutAudio
+    /mem/ReadWrite 'Shared
+].
+    if g_orbit_voice.isValid ().
+        aud/GroutAudio.stop g_orbit_voice 0.04
+        g_orbit_voice <- aud/VoiceId.invalid
+        0
+    else
+        unless g_qoa_clip.isValid (). return 0
+        vid = aud/GroutAudio.play3D g_qoa_clip aud/BusId.sfx 0.85 1.0 true x 0.0 z 1.0 24.0
+        g_orbit_voice <- vid
+        g_triggers <- g_triggers + 1
+        1
+
+;;; Update the looping 3D QOA emitter's world position `(x, 0, z)` smoothly while playing.
+public set_orbit_pos = fun x: F32, z: F32 -> () with [
+    aud/GroutAudio
+    /mem/Read 'Shared
+].
+    when g_orbit_voice.isValid ().
+        aud/GroutAudio.setVoicePosition g_orbit_voice x 0.0 z
+
+;;; Adjust Master bus gain (`0.0` .. `1.0`).
+public set_master_gain = fun gain: F32 -> () with [aud/GroutAudio].
+    aud/GroutAudio.setBusGain aud/BusId.master gain 0.015
+
+;;; Adjust SFX bus 1-pole low-pass cutoff frequency in Hz (`0.0` disables filtering).
+public set_sfx_lowpass = fun cutoff_hz: F32 -> () with [aud/GroutAudio].
+    aud/GroutAudio.setBusLowpass aud/BusId.sfx cutoff_hz
+
+;;; Fade out and stop all active voices.
+public stop_all_audio = fun -> () with [
+    aud/GroutAudio
+    /mem/ReadWrite 'Shared
+].
+    g_orbit_voice <- aud/VoiceId.invalid
+    aud/GroutAudio.stopAll 0.03
+
+;;; Return the registered WAV chime clip handle.
+public audio_chime_clip = fun -> U32 with [/mem/Read 'Shared].
+    g_chime_clip.raw ()
+
+;;; Return the registered streaming QOA clip handle.
+public audio_qoa_clip = fun -> U32 with [/mem/Read 'Shared].
+    g_qoa_clip.raw ()
+
+;;; Return the registered Ogg Vorbis clip handle.
+public audio_ogg_clip = fun -> U32 with [/mem/Read 'Shared].
+    g_ogg_clip.raw ()
+
+;;; Return total audio triggers invoked in this session.
+public audio_trigger_count = fun -> U32 with [/mem/Read 'Shared].
+    g_triggers
+
+;;; Unload registered clips cleanly on mod unload.
+public on_unload = fun -> () with [
+    aud/GroutAudio
+    /mem/ReadWrite 'Shared
+].
+    when g_chime_clip.isValid ().
+        aud/GroutAudio.unloadClip g_chime_clip
+        g_chime_clip <- aud/ClipId.invalid
+    when g_qoa_clip.isValid ().
+        aud/GroutAudio.unloadClip g_qoa_clip
+        g_qoa_clip <- aud/ClipId.invalid
+    when g_ogg_clip.isValid ().
+        aud/GroutAudio.unloadClip g_ogg_clip
+        g_ogg_clip <- aud/ClipId.invalid
+    g_orbit_voice <- aud/VoiceId.invalid
+    aud/GroutAudio.stopAll 0.005

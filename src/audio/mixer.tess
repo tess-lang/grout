@@ -1,0 +1,681 @@
+;;; Freestanding deterministic stereo `F32` audio mixer and DSP engine for `/grout/audio`.
+;;;
+;;; Runs zero-allocation per-block mixing across 64 polyphonic voices and 16 hierarchical
+;;; buses (`Master`, `SFX`, `Music`, `UI`, plus 12 user buses), supporting:
+;;; - Upfront decoded `F32` PCM clips and zero-allocation streaming QOA clips
+;;; - Fractional resampling with real-time pitch control and seamless looping
+;;; - Click-free linear gain ramping (5 ms default de-zipper + arbitrary fade-in/fade-out)
+;;; - 3D listener/emitter distance attenuation (`none`/`inverse`/`linear`/`exponential`) and equal-power panning
+;;; - Per-bus 1-pole low-pass filtering and a soft-knee Master output safety limiter.
+
+at = ~/audio/types
+qoa = ~/audio/codec_qoa
+ring = ~/audio/ring
+
+private subblock_frames : USize = 128
+private default_ramp_sec : F32 = 0.005
+
+private ClipSlot = struct {
+    .active: Bool = false
+    .desc: ring/AudioClipDesc = ring/AudioClipDesc{}
+    .qoa_hdr: qoa/QoaHeader = qoa/QoaHeader{}
+}
+
+private VoiceState = struct {
+    .active: Bool = false
+    .paused: Bool = false
+    .stopping: Bool = false
+    .voice_id: at/VoiceId = at/VoiceId.invalid
+    .clip_id: at/ClipId = at/ClipId.invalid
+    .bus: at/BusId = at/BusId.sfx
+    .priority: U8 = 128
+    .phase: F64 = 0.0
+    .pitch: F32 = 1.0
+    .looping: Bool = false
+    .gain: F32 = 0.0
+    .target_gain: F32 = 1.0
+    .gain_step: F32 = 0.0
+    .pan: F32 = 0.0
+    .cur_pan_l: F32 = 1.0
+    .cur_pan_r: F32 = 1.0
+    .pan_initialized: Bool = false
+    .spatial: Bool = false
+    .pos: /math/Vec3 = [0.0, 0.0, 0.0]
+    .ref_distance: F32 = 1.0
+    .max_distance: F32 = 64.0
+    .rolloff: F32 = 1.0
+    .attenuation: at/AttenuationModel = .inverse
+    .qoa_stream: qoa/QoaStream = qoa/QoaStream{}
+}
+
+private BusState = struct {
+    .parent: at/BusId = at/BusId.master
+    .gain: F32 = 1.0
+    .target_gain: F32 = 1.0
+    .gain_step: F32 = 0.0
+    .muted: Bool = false
+    .mute_gain: F32 = 1.0
+    .mute_target: F32 = 1.0
+    .mute_step: F32 = 0.0
+    .lowpass_hz: F32 = 0.0
+    .lp_alpha: F32 = 1.0
+    .lp_l: F32 = 0.0
+    .lp_r: F32 = 0.0
+}
+
+private computeRampStep = fun current: F32, target: F32, ramp_sec: F32, sample_rate: U32 -> F32.
+    eff_sec = if ramp_sec > 0.0. ramp_sec else default_ramp_sec
+    samples = /math/max 1.0 (eff_sec * /refl/convert F32 sample_rate)
+    (target - current) / samples
+
+private computeLowpassAlpha = fun cutoff_hz: F32, sample_rate: U32 -> F32.
+    sr = /refl/convert F32 sample_rate
+    when cutoff_hz <= 0.0 or cutoff_hz >= sr * 0.49. return 1.0
+    dt = 1.0 / sr
+    rc = 1.0 / (/refl/convert F32 /math/tau * cutoff_hz)
+    /math/clamp (dt / (rc + dt)) 0.0001 1.0
+
+private softLimit = fun x: F32 -> F32.
+    ax = /math/abs x
+    when ax <= 0.95. return x
+    excess = (ax - 0.95) / 0.05
+    limited = 0.95 + 0.05 * /math/tanh excess
+    if x < 0.0. -limited else limited
+
+private vec3Sub = fun a: /math/Vec3, b: /math/Vec3 -> /math/Vec3.
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+
+private vec3Dot = fun a: /math/Vec3, b: /math/Vec3 -> F32.
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+private vec3Cross = fun a: /math/Vec3, b: /math/Vec3 -> /math/Vec3.
+    [
+        a[1] * b[2] - a[2] * b[1]
+        a[2] * b[0] - a[0] * b[2]
+        a[0] * b[1] - a[1] * b[0]
+    ]
+
+private vec3NormalizeOr = fun v: /math/Vec3, fallback: /math/Vec3 -> /math/Vec3.
+    len_sq = vec3Dot v v
+    when len_sq <= 1.0e-12. return fallback
+    inv = 1.0 / /math/sqrt len_sq
+    [v[0] * inv, v[1] * inv, v[2] * inv]
+
+private computeAttenuation = fun
+    dist: F32
+    ref_d: F32
+    max_d: F32
+    rolloff: F32
+    model: at/AttenuationModel
+-> F32.
+    rd = /math/max 0.0001 ref_d
+    md = /math/max (rd + 0.0001) max_d
+    d = /math/clamp dist rd md
+    ro = /math/max 0.0 rolloff
+    match model.
+        .none => 1.0
+        .inverse => do
+            denom = rd + ro * (d - rd)
+            if denom > 0.0. /math/clamp (rd / denom) 0.0 1.0 else 0.0
+        .linear => do
+            /math/clamp (1.0 - ro * (d - rd) / (md - rd)) 0.0 1.0
+        .exponential => do
+            /math/clamp (/math/pow (d / rd) (-ro)) 0.0 1.0
+
+private samplePcmClip = fun
+    Rc: Region
+    desc: ptr $Rd ring/AudioClipDesc
+    frame_idx: U32
+-> array 2 F32 with [/mem/Read Rd, /mem/Read Rc].
+    when frame_idx >= desc.frame_count or desc.data_addr == 0. return [0.0, 0.0]
+    total_samples = USize desc.frame_count * USize desc.channels
+    samples = /unsafe/eraseAction do
+        buf = /refl/bitCast (ptr Rc buffer F32) desc.data_addr
+        buf[0 ..< total_samples]
+    if desc.channels == 1.
+        v = samples[USize frame_idx]
+        [v, v]
+    else
+        base = USize frame_idx * 2
+        [samples[base], samples[base + 1]]
+
+private sampleClipFrame = fun
+    Rc: Region
+    slot: ptr $Rs ClipSlot
+    voice: ptr $Rv VoiceState
+    frame_idx: U32
+-> array 2 F32 with [/mem/Read Rs, /mem/ReadWrite Rv, /mem/Read Rc].
+    match slot.desc.format.
+        .pcm_f32 => samplePcmClip Rc @slot.desc frame_idx
+        .qoa_stream => do
+            when slot.desc.data_addr == 0. return [0.0, 0.0]
+            bytes = /unsafe/eraseAction do
+                bp = /refl/bitCast (ptr Rc buffer U8) slot.desc.data_addr
+                bp[0 ..< USize slot.desc.byte_len]
+            voice.qoa_stream.sampleAt bytes frame_idx
+
+;;; Freestanding deterministic stereo `F32` audio mixer (zero allocations during rendering),
+;;; parameterized by the region `Rc` backing registered clip buffers.
+public AudioMixer = fun Rc: Region -> Type.
+    newtype struct {
+        ;;; Output sample rate in Hz.
+        .sample_rate: U32 = 48000
+        ;;; Registered clip descriptors indexed by `ClipId.slot ()`.
+        .clips: array 256 ClipSlot = [ClipSlot{}] ** 256
+        ;;; Active voice pool (`max_voices` = 64).
+        .voices: array 64 VoiceState = [VoiceState{}] ** 64
+        ;;; Hierarchical mixing bus table (`max_buses` = 16).
+        .buses: array 16 BusState = [BusState{}] ** 16
+        ;;; Current 3D listener pose.
+        .listener: at/Listener3D = at/Listener3D{}
+        ;;; Cumulative stereo frames rendered since initialization.
+        .frames_rendered: U64 = 0
+        ;;; Peak left amplitude of the most recent render block.
+        .peak_l: F32 = 0.0
+        ;;; Peak right amplitude of the most recent render block.
+        .peak_r: F32 = 0.0
+        ;;; Highest retirement sequence observed while draining commands.
+        .seen_retire_seq: U64 = 0
+        ;;; Reusable per-bus interleaved stereo sub-block scratch (`16 buses * 128 frames * 2 channels`).
+        .bus_buf: array 4096 F32 = [F32 0.0] ** 4096
+    } with
+        ;;; Initialize a mixer in place at `self` without putting `AudioMixer` on the stack.
+        initAt = fun self: ptr $R Self, sample_rate: U32 -> () with [/mem/Write R].
+            sr = if sample_rate > 0. sample_rate else U32 48000
+            self.sample_rate <- sr
+            self.listener <- at/Listener3D{}
+            self.frames_rendered <- 0
+            self.peak_l <- 0.0
+            self.peak_r <- 0.0
+            self.seen_retire_seq <- 0
+            ci = local USize 0
+            while ci < at/max_clips.
+                self.clips[ci] <- ClipSlot{}
+                ci <- ci + 1
+            vi = local USize 0
+            while vi < at/max_voices.
+                self.voices[vi] <- VoiceState{}
+                vi <- vi + 1
+            bi = local USize 0
+            while bi < at/max_buses.
+                self.buses[bi] <- BusState{
+                    .parent = at/BusId.master
+                    .gain = 1.0
+                    .target_gain = 1.0
+                    .lp_alpha = 1.0
+                }
+                bi <- bi + 1
+
+        ;;; Create a fresh deterministic mixer configured for `sample_rate` Hz.
+        init = fun sample_rate: U32 -> Self.
+            sr = if sample_rate > 0. sample_rate else U32 48000
+            m = local Self{ .sample_rate = sr }
+            i = local USize 0
+            while i < at/max_buses.
+                m.buses[i] <- BusState{ .parent = at/BusId.master, .gain = 1.0, .target_gain = 1.0, .lp_alpha = 1.0 }
+                i <- i + 1
+            m
+
+        ;;; Return `true` when `voice_id` currently matches an active voice slot.
+        isVoiceActive = fun self: ptr $R Self, voice_id: at/VoiceId -> Bool with [/mem/Read R].
+            unless voice_id.isValid (). return false
+            i = local USize 0
+            while i < at/max_voices.
+                v = @self.voices[i]
+                when v.active, v.voice_id == voice_id.
+                    return true
+                i <- i + 1
+            false
+
+        ;;; Return the number of currently active voices.
+        activeVoiceCount = fun self: ptr $R Self -> U32 with [/mem/Read R].
+            cnt = local U32 0
+            i = local USize 0
+            while i < at/max_voices.
+                v = @self.voices[i]
+                when v.active. cnt <- cnt + 1
+                i <- i + 1
+            cnt
+
+        ;;; Return the number of currently registered clip slots.
+        loadedClipCount = fun self: ptr $R Self -> U32 with [/mem/Read R].
+            cnt = local U32 0
+            i = local USize 0
+            while i < at/max_clips.
+                c = @self.clips[i]
+                when c.active. cnt <- cnt + 1
+                i <- i + 1
+            cnt
+
+        ;;; Find a free voice slot or steal the lowest-priority / quietest active slot.
+        allocVoiceSlot = fun self: ptr $R Self, priority: U8 -> opt USize with [/mem/Read R].
+            i = local USize 0
+            while i < at/max_voices.
+                v = @self.voices[i]
+                unless v.active. return i
+                i <- i + 1
+
+            ;; Pool full: steal lowest priority (tie-break by lowest current gain, preferring stopping voices).
+            best_idx = local (opt USize) null
+            best_prio = local priority
+            best_gain = local F32 1.0e30
+            j = local USize 0
+            while j < at/max_voices.
+                v = @self.voices[j]
+                eff_prio = if v.stopping. U8 0 else v.priority
+                when eff_prio < best_prio or (eff_prio == best_prio and v.gain < best_gain).
+                    best_idx <- j
+                    best_prio <- eff_prio
+                    best_gain <- v.gain
+                j <- j + 1
+            best_idx
+
+        ;;; Apply a single decoded command from `AudioCmdRing`.
+        applyCmd = fun self: ptr $R Self, cmd: ring/AudioCmd -> () with [/mem/ReadWrite R].
+            match cmd.
+                .none => ()
+                .register_clip desc => do
+                    when desc.clip_id.isValid ().
+                        idx = desc.clip_id.slot ()
+                        when idx < at/max_clips.
+                            hdr = qoa/QoaHeader{
+                                .total_samples = desc.frame_count
+                                .channels = desc.channels
+                                .sample_rate = desc.sample_rate
+                                .full_frame_bytes = 8 + desc.channels * 16 + desc.channels * /instr/castWrap U32 qoa/qoa_slices_per_frame * 8
+                            }
+                            c = @self.clips[idx]
+                            c.* <- ClipSlot{
+                                .active = true
+                                .desc = desc
+                                .qoa_hdr = hdr
+                            }
+                .unregister_clip info => do
+                    when info.retire_seq > self.seen_retire_seq.
+                        self.seen_retire_seq <- info.retire_seq
+                    when info.clip_id.isValid ().
+                        idx = info.clip_id.slot ()
+                        when idx < at/max_clips.
+                            c = @self.clips[idx]
+                            when c.active, c.desc.clip_id == info.clip_id.
+                                ;; Immediately deactivate any voice referencing the retired clip before freeing.
+                                vi = local USize 0
+                                while vi < at/max_voices.
+                                    v = @self.voices[vi]
+                                    when v.active, v.clip_id == info.clip_id.
+                                        v.active <- false
+                                    vi <- vi + 1
+                                c.* <- ClipSlot{}
+                .play_voice pcmd => do
+                    when pcmd.clip_id.isValid ().
+                        cidx = pcmd.clip_id.slot ()
+                        when cidx < at/max_clips.
+                            c = @self.clips[cidx]
+                            when c.active, c.desc.clip_id == pcmd.clip_id.
+                                when self.allocVoiceSlot pcmd.params.priority is val vidx.
+                                    tgt = /math/max 0.0 pcmd.params.gain
+                                    step = computeRampStep 0.0 tgt pcmd.params.fade_in_sec self.sample_rate
+                                    qs = if c.desc.format == .qoa_stream.
+                                        qoa/QoaStream.init c.qoa_hdr
+                                    else
+                                        qoa/QoaStream{}
+                                    v = @self.voices[vidx]
+                                    v.* <- VoiceState{
+                                        .active = true
+                                        .paused = false
+                                        .stopping = false
+                                        .voice_id = pcmd.voice_id
+                                        .clip_id = pcmd.clip_id
+                                        .bus = pcmd.params.bus
+                                        .priority = pcmd.params.priority
+                                        .phase = 0.0
+                                        .pitch = /math/clamp pcmd.params.pitch 0.0625 16.0
+                                        .looping = pcmd.params.looping
+                                        .gain = 0.0
+                                        .target_gain = tgt
+                                        .gain_step = step
+                                        .pan = /math/clamp pcmd.params.pan -1.0 1.0
+                                        .spatial = pcmd.params.spatial
+                                        .pos = pcmd.params.pos
+                                        .ref_distance = pcmd.params.ref_distance
+                                        .max_distance = pcmd.params.max_distance
+                                        .rolloff = pcmd.params.rolloff
+                                        .attenuation = pcmd.params.attenuation
+                                        .qoa_stream = qs
+                                    }
+                .stop_voice info => do
+                    i = local USize 0
+                    while i < at/max_voices.
+                        v = @self.voices[i]
+                        when v.active, v.voice_id == info.voice_id.
+                            v.stopping <- true
+                            v.target_gain <- 0.0
+                            v.gain_step <- computeRampStep v.gain 0.0 info.fade_out_sec self.sample_rate
+                            break
+                        i <- i + 1
+                .set_voice_paused info => do
+                    i = local USize 0
+                    while i < at/max_voices.
+                        v = @self.voices[i]
+                        when v.active, v.voice_id == info.voice_id.
+                            v.paused <- info.paused
+                            break
+                        i <- i + 1
+                .set_voice_gain info => do
+                    i = local USize 0
+                    while i < at/max_voices.
+                        v = @self.voices[i]
+                        when v.active, v.voice_id == info.voice_id.
+                            tgt = /math/max 0.0 info.gain
+                            v.target_gain <- tgt
+                            v.gain_step <- computeRampStep v.gain tgt info.ramp_sec self.sample_rate
+                            break
+                        i <- i + 1
+                .set_voice_pitch info => do
+                    i = local USize 0
+                    while i < at/max_voices.
+                        v = @self.voices[i]
+                        when v.active, v.voice_id == info.voice_id.
+                            v.pitch <- /math/clamp info.pitch 0.0625 16.0
+                            break
+                        i <- i + 1
+                .set_voice_pan info => do
+                    i = local USize 0
+                    while i < at/max_voices.
+                        v = @self.voices[i]
+                        when v.active, v.voice_id == info.voice_id.
+                            v.pan <- /math/clamp info.pan -1.0 1.0
+                            break
+                        i <- i + 1
+                .set_voice_pos info => do
+                    i = local USize 0
+                    while i < at/max_voices.
+                        v = @self.voices[i]
+                        when v.active, v.voice_id == info.voice_id.
+                            v.pos <- info.pos
+                            break
+                        i <- i + 1
+                .set_bus_gain info => do
+                    bi = info.bus.index ()
+                    b = @self.buses[bi]
+                    tgt = /math/max 0.0 info.gain
+                    b.target_gain <- tgt
+                    b.gain_step <- computeRampStep b.gain tgt info.ramp_sec self.sample_rate
+                .set_bus_mute info => do
+                    bi = info.bus.index ()
+                    b = @self.buses[bi]
+                    b.muted <- info.muted
+                    mt = if info.muted. F32 0.0 else F32 1.0
+                    b.mute_target <- mt
+                    b.mute_step <- computeRampStep b.mute_gain mt default_ramp_sec self.sample_rate
+                .set_bus_lowpass info => do
+                    bi = info.bus.index ()
+                    b = @self.buses[bi]
+                    b.lowpass_hz <- info.cutoff_hz
+                    b.lp_alpha <- computeLowpassAlpha info.cutoff_hz self.sample_rate
+                .set_bus_parent info => do
+                    bi = info.bus.index ()
+                    pi = info.parent.index ()
+                    ;; Enforce strict DAG ordering (`parent < child`) so buses always fold cleanly into Master (`0`).
+                    when bi > 0, pi < bi.
+                        b = @self.buses[bi]
+                        b.parent <- info.parent
+                .set_listener l => do
+                    self.listener <- l
+                .stop_all fade_sec => do
+                    i = local USize 0
+                    while i < at/max_voices.
+                        v = @self.voices[i]
+                        when v.active.
+                            v.stopping <- true
+                            v.target_gain <- 0.0
+                            v.gain_step <- computeRampStep v.gain 0.0 fade_sec self.sample_rate
+                        i <- i + 1
+
+        ;; Render one sub-block (`<= subblock_frames` stereo frames) into `out` using `self.bus_buf`.
+        renderSubblock = fun
+            self: ptr $R Self
+            out: ptr $Ro slice F32
+            frames: USize
+            blk_peak_l: ptr $Rpl F32
+            blk_peak_r: ptr $Rpr F32
+        -> () with [
+            /mem/ReadWrite R
+            /mem/Write Ro
+            /mem/ReadWrite Rpl
+            /mem/ReadWrite Rpr
+            /mem/Read Rc
+        ].
+            bb = self.bus_buf[..]
+            ;; Clear only the active frame prefix of each bus slice inside `self.bus_buf`.
+            zb = local USize 0
+            while zb < at/max_buses.
+                base = zb * 256
+                zf = local USize 0
+                while zf < frames * 2.
+                    bb[base + zf] <- 0.0
+                    zf <- zf + 1
+                zb <- zb + 1
+
+            ;; Precompute listener orthonormal right axis for 3D equal-power stereo panning.
+            fwd = vec3NormalizeOr self.listener.forward [0.0, 0.0, -1.0]
+            up = vec3NormalizeOr self.listener.up [0.0, 1.0, 0.0]
+            right = vec3NormalizeOr (vec3Cross fwd up) [1.0, 0.0, 0.0]
+            inv_sr = 1.0 / /refl/convert F64 self.sample_rate
+            ;; 12 ms 1-pole de-zipper coefficient smooths 60 Hz 3D position updates and rapid pan swings.
+            pan_alpha = 1.0 / (0.012 * /refl/convert F32 self.sample_rate + 1.0)
+
+            ;; Mix every active, non-paused voice into its target bus buffer.
+            vi = local USize 0
+            while vi < at/max_voices.
+                v = @self.voices[vi]
+                when v.active, not v.paused.
+                    cidx = v.clip_id.slot ()
+                    if cidx >= at/max_clips.
+                        v.active <- false
+                    else
+                        cslot = @self.clips[cidx]
+                        if not cslot.active or cslot.desc.clip_id != v.clip_id or cslot.desc.frame_count == 0.
+                            v.active <- false
+                        else
+                            fc = cslot.desc.frame_count
+                            fc_f = /refl/convert F64 fc
+                            phase_inc = /refl/convert F64 cslot.desc.sample_rate * /refl/convert F64 v.pitch * inv_sr
+                            bi = v.bus.index ()
+
+                            ;; Compute target stereo pan & 3D distance attenuation gains for this sub-block.
+                            tgt_pan_l = local F32 1.0
+                            tgt_pan_r = local F32 1.0
+                            if v.spatial.
+                                delta = vec3Sub v.pos self.listener.pos
+                                dist = /math/sqrt (vec3Dot delta delta)
+                                att = computeAttenuation dist v.ref_distance v.max_distance v.rolloff v.attenuation
+                                dir = vec3NormalizeOr delta [0.0, 0.0, -1.0]
+                                az = /math/clamp (vec3Dot dir right) -1.0 1.0
+                                theta = (az + 1.0) * /refl/convert F32 /math/frac_pi_4
+                                tgt_pan_l <- /math/cos theta * att
+                                tgt_pan_r <- /math/sin theta * att
+                            else when v.pan != 0.0.
+                                theta = (v.pan + 1.0) * /refl/convert F32 /math/frac_pi_4
+                                tgt_pan_l <- /math/cos theta * /refl/convert F32 /math/sqrt2
+                                tgt_pan_r <- /math/sin theta * /refl/convert F32 /math/sqrt2
+
+                            unless v.pan_initialized.
+                                v.cur_pan_l <- tgt_pan_l
+                                v.cur_pan_r <- tgt_pan_r
+                                v.pan_initialized <- true
+
+                            fi = local USize 0
+                            while fi < frames.
+                                ;; Advance smoothed linear voice gain and 3D pan/attenuation gains.
+                                when v.gain_step != 0.0.
+                                    next_g = v.gain + v.gain_step
+                                    done = (v.gain_step > 0.0 and next_g >= v.target_gain)
+                                        or (v.gain_step < 0.0 and next_g <= v.target_gain)
+                                    if done.
+                                        v.gain <- v.target_gain
+                                        v.gain_step <- 0.0
+                                    else
+                                        v.gain <- next_g
+
+                                v.cur_pan_l <- v.cur_pan_l + pan_alpha * (tgt_pan_l - v.cur_pan_l)
+                                v.cur_pan_r <- v.cur_pan_r + pan_alpha * (tgt_pan_r - v.cur_pan_r)
+
+                                when v.stopping, v.gain <= 1.0e-5.
+                                    v.active <- false
+                                    break
+
+                                when v.phase >= fc_f.
+                                    if v.looping.
+                                        while v.phase >= fc_f.
+                                            v.phase <- v.phase - fc_f
+                                    else
+                                        v.active <- false
+                                        break
+
+                                idx0 = /refl/convert U32 (/math/floor v.phase)
+                                frac = /refl/convert F32 (v.phase - /refl/convert F64 idx0)
+                                idx1 = if idx0 + 1 < fc.
+                                    idx0 + 1
+                                else if v.looping.
+                                    U32 0
+                                else
+                                    idx0
+
+                                s0 = sampleClipFrame Rc cslot v idx0
+                                s1 = if idx1 == idx0 or frac <= 1.0e-7. s0 else sampleClipFrame Rc cslot v idx1
+                                sl = s0[0] + (s1[0] - s0[0]) * frac
+                                sr_s = s0[1] + (s1[1] - s0[1]) * frac
+
+                                g = v.gain
+                                b_off = bi * 256 + fi * 2
+                                bb[b_off] <- bb[b_off] + sl * g * v.cur_pan_l
+                                bb[b_off + 1] <- bb[b_off + 1] + sr_s * g * v.cur_pan_r
+
+                                v.phase <- v.phase + phase_inc
+                                fi <- fi + 1
+                vi <- vi + 1
+
+            ;; Fold buses in reverse index order (`15` down to `0`) so children always sum into parents before Master.
+            b_rev = local at/max_buses
+            while b_rev > 0.
+                b_rev <- b_rev - 1
+                b = @self.buses[b_rev]
+                use_lp = b.lp_alpha < 0.9999
+                alpha = b.lp_alpha
+                pidx = b.parent.index ()
+                fi = local USize 0
+                while fi < frames.
+                    when b.gain_step != 0.0.
+                        ng = b.gain + b.gain_step
+                        done = (b.gain_step > 0.0 and ng >= b.target_gain)
+                            or (b.gain_step < 0.0 and ng <= b.target_gain)
+                        if done.
+                            b.gain <- b.target_gain
+                            b.gain_step <- 0.0
+                        else
+                            b.gain <- ng
+
+                    when b.mute_step != 0.0.
+                        nm = b.mute_gain + b.mute_step
+                        done_m = (b.mute_step > 0.0 and nm >= b.mute_target)
+                            or (b.mute_step < 0.0 and nm <= b.mute_target)
+                        if done_m.
+                            b.mute_gain <- b.mute_target
+                            b.mute_step <- 0.0
+                        else
+                            b.mute_gain <- nm
+
+                    b_off = b_rev * 256 + fi * 2
+                    xl = local bb[b_off]
+                    xr = local bb[b_off + 1]
+                    if use_lp.
+                        b.lp_l <- b.lp_l + alpha * (xl - b.lp_l)
+                        b.lp_r <- b.lp_r + alpha * (xr - b.lp_r)
+                        xl <- b.lp_l
+                        xr <- b.lp_r
+                    else
+                        ;; Keep filter state tracking dry signal so enabling low-pass is click-free.
+                        b.lp_l <- xl
+                        b.lp_r <- xr
+
+                    eff_g = b.gain * b.mute_gain
+                    xl <- xl * eff_g
+                    xr <- xr * eff_g
+
+                    if b_rev == 0.
+                        fl = softLimit xl
+                        fr = softLimit xr
+                        out[fi * 2] <- fl
+                        out[fi * 2 + 1] <- fr
+                        al = /math/abs fl
+                        ar = /math/abs fr
+                        when al > blk_peak_l.*. blk_peak_l.* <- al
+                        when ar > blk_peak_r.*. blk_peak_r.* <- ar
+                    else
+                        p_off = pidx * 256 + fi * 2
+                        bb[p_off] <- bb[p_off] + xl
+                        bb[p_off + 1] <- bb[p_off + 1] + xr
+                    fi <- fi + 1
+
+        ;;; Drain `cmd_ring` and render `frame_count` interleaved stereo `F32` frames into `out` (freestanding).
+        renderFrames = fun
+            self: ptr $R Self
+            cmd_ring: ptr $Rr ring/AudioCmdRing
+            out: ptr $Ro slice F32
+            frame_count: U32
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite Rr, /mem/Write Ro, /mem/Read Rc].
+            while cmd_ring.pop () is val cmd.
+                self.applyCmd cmd
+
+            blk_pl = local F32 0.0
+            blk_pr = local F32 0.0
+            max_frames = USize frame_count
+            avail_frames = out.len / 2
+            total = if max_frames < avail_frames. max_frames else avail_frames
+
+            done = local USize 0
+            while done < total.
+                rem = total - done
+                chunk = if rem < subblock_frames. rem else subblock_frames
+                self.renderSubblock out[(done * 2) ..< ((done + chunk) * 2)] chunk @blk_pl @blk_pr
+                done <- done + chunk
+
+            self.peak_l <- blk_pl
+            self.peak_r <- blk_pr
+            self.frames_rendered <- self.frames_rendered + U64 total
+            cmd_ring.publishCompletedSeq self.seen_retire_seq
+
+        ;;; Drain `cmd_ring` with hardware atomics and render `frame_count` stereo frames (native OS audio thread).
+        renderFramesAtomic = fun
+            self: ptr $R Self
+            cmd_ring: ptr $Rr ring/AudioCmdRing
+            out: ptr $Ro slice F32
+            frame_count: U32
+        -> () with [
+            /mem/ReadWrite R
+            /mem/ReadWrite Rr
+            /mem/Write Ro
+            /mem/Read Rc
+            /host/Interop
+        ].
+            while cmd_ring.popAtomic () is val cmd.
+                self.applyCmd cmd
+
+            blk_pl = local F32 0.0
+            blk_pr = local F32 0.0
+            max_frames = USize frame_count
+            avail_frames = out.len / 2
+            total = if max_frames < avail_frames. max_frames else avail_frames
+
+            done = local USize 0
+            while done < total.
+                rem = total - done
+                chunk = if rem < subblock_frames. rem else subblock_frames
+                self.renderSubblock out[(done * 2) ..< ((done + chunk) * 2)] chunk @blk_pl @blk_pr
+                done <- done + chunk
+
+            self.peak_l <- blk_pl
+            self.peak_r <- blk_pr
+            self.frames_rendered <- self.frames_rendered + U64 total
+            cmd_ring.publishCompletedSeqAtomic self.seen_retire_seq

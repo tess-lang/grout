@@ -259,6 +259,130 @@ private testGlfw = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
     cr.setCwd (ctx.rootDir ())
     ctx.runChecked @cr "vendored GLFW 3.4 smoke test failed"
 
+private buildMiniaudio = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    lib_file = local ctx.outPath "lib/libgrout_audio.a"
+    defer lib_file.deinit ()
+    dylib_file = local ctx.outPath "lib/libgrout_audio.dylib"
+    defer dylib_file.deinit ()
+    src_c = local ctx.path "deps/miniaudio/grout_miniaudio.c"
+    defer src_c.deinit ()
+    src_h = local ctx.path "deps/miniaudio/grout_miniaudio.h"
+    defer src_h.deinit ()
+    ma_h = local ctx.path "deps/miniaudio/miniaudio.h"
+    defer ma_h.deinit ()
+    build_src = local ctx.path "build.tess"
+    defer build_src.deinit ()
+
+    host_os = /host/os ()
+    ins = local [src_c.slice (), src_h.slice (), ma_h.slice (), build_src.slice ()]
+    dylib_ok = host_os != .macos or /fs/exists R (dylib_file.slice ())
+    when
+        /fs/exists R (lib_file.slice ())
+        dylib_ok
+        not ctx.isStaleOne (lib_file.slice ()) ins[0 ..< 4]
+    .
+        return
+
+    ctx.log "Building vendored device-only miniaudio static library -> grout/tess-out/lib/libgrout_audio.a"
+    lib_dir = local ctx.outPath "lib"
+    defer lib_dir.deinit ()
+    obj_dir = local ctx.outPath "tmp/audio-obj"
+    defer obj_dir.deinit ()
+    /fs/mkdir R (lib_dir.slice ())
+    /fs/removeTree R (obj_dir.slice ()) catch false
+    /fs/mkdir R (obj_dir.slice ())
+
+    obj_p = local ctx.outPath "tmp/audio-obj/grout_miniaudio.o"
+    defer obj_p.deinit ()
+    ma_inc = local ctx.path "deps/miniaudio"
+    defer ma_inc.deinit ()
+
+    cc = local (/process/Command R).init (ctx.resolveCc ())
+    defer cc.deinit ()
+    cc.arg "-O2"
+    cc.arg "-I"
+    cc.arg (ma_inc.slice ())
+    cc.arg "-c"
+    cc.arg (src_c.slice ())
+    cc.arg "-o"
+    cc.arg (obj_p.slice ())
+    ctx.runChecked @cc "failed to compile vendored grout_miniaudio.c"
+
+    car = local (/process/Command R).init (ctx.resolveAr ())
+    defer car.deinit ()
+    car.arg "rcs"
+    car.arg (lib_file.slice ())
+    car.arg (obj_p.slice ())
+    ctx.runChecked @car "failed to archive vendored libgrout_audio.a"
+
+    when host_os == .macos.
+        cdyl = local (/process/Command R).init (ctx.resolveCc ())
+        defer cdyl.deinit ()
+        cdyl.arg "-dynamiclib"
+        cdyl.arg "-install_name"
+        cdyl.arg (dylib_file.slice ())
+        cdyl.arg (obj_p.slice ())
+        cdyl.arg "-framework"
+        cdyl.arg "CoreAudio"
+        cdyl.arg "-framework"
+        cdyl.arg "AudioToolbox"
+        cdyl.arg "-framework"
+        cdyl.arg "CoreFoundation"
+        cdyl.arg "-o"
+        cdyl.arg (dylib_file.slice ())
+        ctx.runChecked @cdyl "failed to link vendored macOS libgrout_audio.dylib"
+
+private testAudio = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Running native vendored miniaudio smoke integration test"
+    man_p = local ctx.path "package.tess"
+    defer man_p.deinit ()
+    drv_src = local ctx.path "test/fixtures/audio_smoke_driver.tess"
+    defer drv_src.deinit ()
+    lib_dir = local ctx.outPath "lib"
+    defer lib_dir.deinit ()
+    bin_dir = local ctx.outPath "bin"
+    defer bin_dir.deinit ()
+    /fs/mkdir R (bin_dir.slice ())
+
+    host_os = /host/os ()
+    drv_bin = local ctx.outPath (if host_os == .windows. "bin/audio_smoke_driver.exe" else "bin/audio_smoke_driver")
+    defer drv_bin.deinit ()
+
+    cb = local ctx.tessCmd ()
+    defer cb.deinit ()
+    cb.arg "build"
+    cb.arg "--no-build-script"
+    cb.arg "--target=native"
+    cb.arg "--manifest"
+    cb.arg (man_p.slice ())
+    ctx.addStdlibFlag @cb
+    cb.arg "-L"
+    cb.arg (lib_dir.slice ())
+    cb.arg "-l"
+    cb.arg "grout_audio"
+    if host_os == .linux.
+        cb.arg "-l"
+        cb.arg "dl"
+        cb.arg "-l"
+        cb.arg "pthread"
+        cb.arg "-l"
+        cb.arg "m"
+    else when host_os == .windows.
+        cb.arg "-l"
+        cb.arg "ole32"
+        cb.arg "-l"
+        cb.arg "kernel32"
+    cb.arg "-o"
+    cb.arg (drv_bin.slice ())
+    cb.arg (drv_src.slice ())
+    cb.setCwd (ctx.rootDir ())
+    ctx.runChecked @cb "failed to compile audio_smoke_driver against vendored libgrout_audio.a"
+
+    cr = local (/process/Command R).init (drv_bin.slice ())
+    defer cr.deinit ()
+    cr.setCwd (ctx.rootDir ())
+    ctx.runChecked @cr "vendored miniaudio smoke test failed"
+
 private copyIfStale = fun
     ctx: ptr $R (/build/BuildCtx R)
     src: str $Rs
@@ -435,6 +559,94 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
     defer d_idx.deinit ()
     copyIfStale ctx (s_idx.slice ()) (d_idx.slice ())
 
+    s_aw = local ctx.path "examples/web-host/audio_worklet.mjs"
+    defer s_aw.deinit ()
+    d_aw = local ctx.outPath "web-host/audio_worklet.mjs"
+    defer d_aw.deinit ()
+    copyIfStale ctx (s_aw.slice ()) (d_aw.slice ())
+
+    ;; Compile freestanding Wasm32 audio mixer (`web_mixer_entry.tess` -> `grout_audio_mixer.wasm`).
+    amix_src = local ctx.path "src/audio/web_mixer_entry.tess"
+    defer amix_src.deinit ()
+    amix_mx = local ctx.path "src/audio/mixer.tess"
+    defer amix_mx.deinit ()
+    amix_eng = local ctx.path "src/audio/engine.tess"
+    defer amix_eng.deinit ()
+    amix_wav = local ctx.path "src/audio/codec_wav.tess"
+    defer amix_wav.deinit ()
+    amix_qoa = local ctx.path "src/audio/codec_qoa.tess"
+    defer amix_qoa.deinit ()
+    amix_ogg = local ctx.path "src/audio/codec_ogg.tess"
+    defer amix_ogg.deinit ()
+    amix_out = local ctx.outPath "web-host/grout_audio_mixer.wasm"
+    defer amix_out.deinit ()
+    amix_ins = local [
+        amix_src.slice ()
+        amix_mx.slice ()
+        amix_eng.slice ()
+        amix_wav.slice ()
+        amix_qoa.slice ()
+        amix_ogg.slice ()
+        ctx.compiler ()
+    ]
+    when ctx.isStaleOne (amix_out.slice ()) amix_ins[0 ..< 7].
+        cmd_mx = local ctx.tessCmd ()
+        defer cmd_mx.deinit ()
+        cmd_mx.arg "build"
+        cmd_mx.arg "--no-build-script"
+        cmd_mx.arg "--atomic"
+        cmd_mx.arg "--target=wasm32"
+        cmd_mx.arg "--mode"
+        if ctx.option "mode" is val m.
+            cmd_mx.arg m
+        else
+            cmd_mx.arg "release-safe"
+        cmd_mx.arg "--manifest"
+        cmd_mx.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd_mx
+        cmd_mx.arg "-o"
+        cmd_mx.arg (amix_out.slice ())
+        cmd_mx.arg (amix_src.slice ())
+        cmd_mx.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd_mx "failed to compile src/audio/web_mixer_entry.tess to wasm32"
+
+    ;; Compile portable audio demo mod (`audio_demo_mod.tess` -> `audio_demo_mod.wasm`).
+    amod_src = local ctx.path "examples/web-host/audio_demo_mod.tess"
+    defer amod_src.deinit ()
+    acon_src = local ctx.path "src/audio/contract.tess"
+    defer acon_src.deinit ()
+    amod_out = local ctx.outPath "web-host/audio_demo_mod.wasm"
+    defer amod_out.deinit ()
+    amod_abi = local ctx.outPath "web-host/audio_demo_mod.tess-abi.json"
+    defer amod_abi.deinit ()
+    amod_ins = local [amod_src.slice (), acon_src.slice (), ctx.compiler ()]
+    when not /fs/exists R (amod_abi.slice ()) or ctx.isStaleOne (amod_out.slice ()) amod_ins[0 ..< 3].
+        efa = local (OwnedStr R).empty
+        defer efa.deinit ()
+        efa.appendSlice "--emit-abi="
+        efa.appendSlice (amod_abi.slice ())
+
+        cmd_am = local ctx.tessCmd ()
+        defer cmd_am.deinit ()
+        cmd_am.arg "build"
+        cmd_am.arg "--no-build-script"
+        cmd_am.arg "--atomic"
+        cmd_am.arg "--target=wasm32"
+        cmd_am.arg "--mode"
+        if ctx.option "mode" is val m.
+            cmd_am.arg m
+        else
+            cmd_am.arg "release-safe"
+        cmd_am.arg "--manifest"
+        cmd_am.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd_am
+        cmd_am.arg (efa.slice ())
+        cmd_am.arg "-o"
+        cmd_am.arg (amod_out.slice ())
+        cmd_am.arg (amod_src.slice ())
+        cmd_am.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd_am "failed to compile examples/web-host/audio_demo_mod.tess to wasm32"
+
     ;; Stage Slate's bundled Noto Sans font for optional runtime font-swap verification.
     bundled_font_src = local ctx.path "../slate/assets/fonts/IBMPlexSans-Regular.ttf"
     defer bundled_font_src.deinit ()
@@ -593,6 +805,7 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.arg "test"
     cmd.arg "examples/web-host/demo_mod.tess"
     cmd.arg "examples/web-host/ui_demo_mod.tess"
+    cmd.arg "examples/web-host/audio_demo_mod.tess"
     cmd.arg "examples/web-host/palette.asset.tess"
     cmd.arg "build.tess"
     cmd.arg "package.tess"
@@ -622,6 +835,10 @@ public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEf
     s_test_glfw = b.addNamedTask "test-glfw" "Compile and run native vendored GLFW 3.4 smoke test" testGlfw
     b.dependOn s_test_glfw s_glfw
 
+    s_audio = b.addNamedTask "audio" "Build vendored device-only miniaudio library (grout/tess-out/lib/libgrout_audio.a)" buildMiniaudio
+    s_test_audio = b.addNamedTask "test-audio" "Compile and run native vendored miniaudio smoke test" testAudio
+    b.dependOn s_test_audio s_audio
+
     s_web = b.addNamedTask "web-host" "Compile demo_mod.wasm and stage WebGPU host assets" buildWebHost
     s_test_web = b.addNamedTask "test-web-host" "Run WebGPU host smoke tests (tess.abi, tess.shaders -> WGSL, EnvBuilder/Hooks)" testWebHost
     b.dependOn s_test_web s_web
@@ -633,11 +850,12 @@ public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEf
     s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across grout sources and tests" runFmtCheck
     s_lint = b.addNamedTask "lint" "Verify zero tess lint warnings across grout/" runLint
 
-    s_test = b.step "test" "Run all grout tests (native, wasm32, .so reload, vendored GLFW, WebGPU host smoke, fmt, lint)"
+    s_test = b.step "test" "Run all grout tests (native, wasm32, .so reload, vendored GLFW, miniaudio, WebGPU host smoke, fmt, lint)"
     b.dependOn s_test s_native
     b.dependOn s_test s_wasm
     b.dependOn s_test s_so
     b.dependOn s_test s_test_glfw
+    b.dependOn s_test s_test_audio
     b.dependOn s_test s_test_web
     b.dependOn s_test s_fmt
     b.dependOn s_test s_lint

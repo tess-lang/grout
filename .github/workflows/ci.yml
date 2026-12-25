@@ -114,6 +114,7 @@ jobs:
           tess build test-wasm
           tess build test-native-so
           tess build test-glfw
+          tess build test-audio
 
       - name: WebGPU & WebGL2 web-host smoke tests (Linux x86_64)
         if: matrix.target == 'linux-x86_64'

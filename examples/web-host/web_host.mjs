@@ -2,7 +2,7 @@
 //
 // Wires `tess-runtime.mjs` (`EnvBuilder`, `HookRegistry`, `readAbiManifest`, `readShadersSection`)
 // and `NagaBridge` (`naga.wasm` SPIR-V 1.6 -> WGSL) to the `"grout.ecs"`, `"grout.gfx"`,
-// `"grout.window"`, and `"grout.input"` boundary effects.
+// `"grout.window"`, `"grout.input"`, and `"grout.audio"` boundary effects.
 
 import {
   readAbiManifest,
@@ -1839,14 +1839,268 @@ export class WebGl2GfxHost {
 }
 
 /**
+ * Portable browser (`AudioWorklet`) and headless/Node.js audio host implementing `"grout.audio"`.
+ *
+ * Runs the exact same freestanding pure-Tess `grout_audio_mixer.wasm` compiled from
+ * `grout/src/audio/web_mixer_entry.tess`, keeping desktop and web mixing bit-for-bit identical.
+ */
+export class WebAudioHost {
+  constructor({ sampleRate = 48000, wasmBytes = null, workletUrl = "./audio_worklet.mjs", headless = false } = {}) {
+    this.sampleRate = sampleRate >>> 0;
+    this.wasmBytes = wasmBytes;
+    this.workletUrl = workletUrl;
+    this.headless = headless;
+    this.exports = null;
+    this.memory = null;
+    this.renderPtr = 0;
+    this.audioCtx = null;
+    this.workletNode = null;
+    this.workletReady = false;
+    this._gestureAttached = false;
+    this._onGesture = null;
+
+    if (wasmBytes) {
+      this._initLocalWasm(wasmBytes, this.sampleRate);
+    }
+  }
+
+  _initLocalWasm(wasmBytes, sr) {
+    const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
+    const mod = new WebAssembly.Module(bytes);
+    const inst = new WebAssembly.Instance(mod, {});
+    this.exports = inst.exports;
+    this.memory = inst.exports.memory;
+    this.exports.grout_audio_init(sr >>> 0);
+    this.renderPtr = this.exports.grout_audio_render_buf_ptr() >>> 0;
+    this.sampleRate = this.exports.grout_audio_sample_rate() >>> 0;
+  }
+
+  async attachBrowserAudio() {
+    if (this.headless || typeof AudioContext === "undefined" || !this.wasmBytes) return false;
+    if (this.audioCtx) return true;
+    try {
+      const ctx = new AudioContext();
+      this.audioCtx = ctx;
+      this.sampleRate = ctx.sampleRate >>> 0;
+      if (this.exports) {
+        this.exports.grout_audio_init(this.sampleRate);
+        this.renderPtr = this.exports.grout_audio_render_buf_ptr() >>> 0;
+      }
+      await ctx.audioWorklet.addModule(this.workletUrl);
+      const copy = new Uint8Array(this.wasmBytes).buffer;
+      const node = new AudioWorkletNode(ctx, "grout-audio-worklet", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        processorOptions: { wasmBytes: copy },
+      });
+      node.connect(ctx.destination);
+      node.port.onmessage = (ev) => {
+        if (ev.data?.type === "ready") this.workletReady = true;
+      };
+      this.workletNode = node;
+      this._attachUnlockGesture();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  _attachUnlockGesture() {
+    if (this._gestureAttached || typeof window === "undefined") return;
+    this._gestureAttached = true;
+    this._onGesture = () => {
+      if (this.audioCtx && this.audioCtx.state === "suspended") {
+        this.audioCtx.resume().catch(() => {});
+      }
+    };
+    window.addEventListener("pointerdown", this._onGesture, { passive: true });
+    window.addEventListener("keydown", this._onGesture, { passive: true });
+  }
+
+  _postWorklet(msg, transfer = []) {
+    if (this.workletNode) {
+      this.workletNode.port.postMessage(msg, transfer);
+    }
+  }
+
+  _stageLocal(u8) {
+    if (!this.exports || !this.memory || u8.byteLength === 0) return 0;
+    const ptr = this.exports.grout_audio_alloc(u8.byteLength >>> 0) >>> 0;
+    if (ptr === 0) return 0;
+    new Uint8Array(this.memory.buffer, ptr, u8.byteLength).set(u8);
+    return u8.byteLength >>> 0;
+  }
+
+  /** Render `frameCount` interleaved stereo F32 frames synchronously (headless/Node testing). */
+  renderFrames(frameCount) {
+    const out = new Float32Array(frameCount * 2);
+    if (!this.exports || !this.memory) return out;
+    let done = 0;
+    while (done < frameCount) {
+      const chunk = Math.min(2048, frameCount - done);
+      const got = this.exports.grout_audio_render(chunk >>> 0) >>> 0;
+      const view = new Float32Array(this.memory.buffer, this.renderPtr, got * 2);
+      out.set(view, done * 2);
+      done += got;
+      if (got === 0) break;
+    }
+    return out;
+  }
+
+  capabilityHandlers(onBuffer) {
+    const toU8 = (val) => {
+      if (val instanceof Uint8Array) {
+        captureSliceBuffer(val, onBuffer);
+        return val;
+      }
+      if (val instanceof ArrayBuffer) return new Uint8Array(val);
+      if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      return new Uint8Array(0);
+    };
+
+    return {
+      loadWavBytes: (bytesArg) => {
+        const bytes = toU8(bytesArg);
+        if (bytes.byteLength === 0) return 0;
+        const cid = this.exports ? (this._stageLocal(bytes) > 0 ? this.exports.grout_audio_load_wav(bytes.byteLength >>> 0) >>> 0 : 0) : 0;
+        if (this.workletNode) {
+          const copy = bytes.slice().buffer;
+          this._postWorklet({ type: "loadWav", bytes: copy }, [copy]);
+        }
+        return cid;
+      },
+      loadQoaBytes: (bytesArg) => {
+        const bytes = toU8(bytesArg);
+        if (bytes.byteLength === 0) return 0;
+        const cid = this.exports ? (this._stageLocal(bytes) > 0 ? this.exports.grout_audio_load_qoa(bytes.byteLength >>> 0) >>> 0 : 0) : 0;
+        if (this.workletNode) {
+          const copy = bytes.slice().buffer;
+          this._postWorklet({ type: "loadQoa", bytes: copy }, [copy]);
+        }
+        return cid;
+      },
+      loadOggBytes: (bytesArg) => {
+        const bytes = toU8(bytesArg);
+        if (bytes.byteLength === 0) return 0;
+        const cid = this.exports ? (this._stageLocal(bytes) > 0 ? this.exports.grout_audio_load_ogg(bytes.byteLength >>> 0) >>> 0 : 0) : 0;
+        if (this.workletNode) {
+          const copy = bytes.slice().buffer;
+          this._postWorklet({ type: "loadOgg", bytes: copy }, [copy]);
+        }
+        return cid;
+      },
+      loadPcmF32: (samplesArg, sr, ch) => {
+        const bytes = toU8(samplesArg);
+        if (bytes.byteLength === 0) return 0;
+        const elemLen = (bytes.byteLength / 4) >>> 0;
+        const cid = this.exports
+          ? (this._stageLocal(bytes) > 0 ? this.exports.grout_audio_load_pcm_f32(elemLen, sr >>> 0, ch >>> 0) >>> 0 : 0)
+          : 0;
+        if (this.workletNode) {
+          const copy = bytes.slice().buffer;
+          this._postWorklet({ type: "loadPcmF32", bytes: copy, sampleCount: elemLen, sampleRate: sr >>> 0, channels: ch >>> 0 }, [copy]);
+        }
+        return cid;
+      },
+      unloadClip: (cid) => {
+        if (this.exports) this.exports.grout_audio_unload_clip(cid >>> 0);
+        this._postWorklet({ type: "unloadClip", clipId: cid >>> 0 });
+      },
+      play: (cid, bus, gain, pitch, pan, looping) => {
+        const vid = this.exports ? this.exports.grout_audio_play(cid >>> 0, bus >>> 0, gain, pitch, pan, looping ? 1 : 0) >>> 0 : 0;
+        this._postWorklet({ type: "play", clipId: cid >>> 0, bus: bus >>> 0, gain, pitch, pan, looping: !!looping });
+        return vid;
+      },
+      play3D: (cid, bus, gain, pitch, looping, x, y, z, refDist, maxDist) => {
+        const vid = this.exports
+          ? this.exports.grout_audio_play_3d(cid >>> 0, bus >>> 0, gain, pitch, looping ? 1 : 0, x, y, z, refDist, maxDist) >>> 0
+          : 0;
+        this._postWorklet({ type: "play3D", clipId: cid >>> 0, bus: bus >>> 0, gain, pitch, looping: !!looping, x, y, z, refDist, maxDist });
+        return vid;
+      },
+      stop: (vid, fadeOutSec) => {
+        if (this.exports) this.exports.grout_audio_stop(vid >>> 0, fadeOutSec);
+        this._postWorklet({ type: "stop", voiceId: vid >>> 0, fadeOutSec });
+      },
+      setVoicePaused: (vid, paused) => {
+        if (this.exports) this.exports.grout_audio_set_voice_paused(vid >>> 0, paused ? 1 : 0);
+        this._postWorklet({ type: "setVoicePaused", voiceId: vid >>> 0, paused: !!paused });
+      },
+      setVoiceGain: (vid, gain, rampSec) => {
+        if (this.exports) this.exports.grout_audio_set_voice_gain(vid >>> 0, gain, rampSec);
+        this._postWorklet({ type: "setVoiceGain", voiceId: vid >>> 0, gain, rampSec });
+      },
+      setVoicePitch: (vid, pitch) => {
+        if (this.exports) this.exports.grout_audio_set_voice_pitch(vid >>> 0, pitch);
+        this._postWorklet({ type: "setVoicePitch", voiceId: vid >>> 0, pitch });
+      },
+      setVoicePan: (vid, pan) => {
+        if (this.exports) this.exports.grout_audio_set_voice_pan(vid >>> 0, pan);
+        this._postWorklet({ type: "setVoicePan", voiceId: vid >>> 0, pan });
+      },
+      setVoicePosition: (vid, x, y, z) => {
+        if (this.exports) this.exports.grout_audio_set_voice_pos(vid >>> 0, x, y, z);
+        this._postWorklet({ type: "setVoicePos", voiceId: vid >>> 0, x, y, z });
+      },
+      isVoicePlaying: (vid) => {
+        return this.exports ? this.exports.grout_audio_is_voice_playing(vid >>> 0) >>> 0 : 0;
+      },
+      setBusGain: (bus, gain, rampSec) => {
+        if (this.exports) this.exports.grout_audio_set_bus_gain(bus >>> 0, gain, rampSec);
+        this._postWorklet({ type: "setBusGain", bus: bus >>> 0, gain, rampSec });
+      },
+      setBusMuted: (bus, muted) => {
+        if (this.exports) this.exports.grout_audio_set_bus_muted(bus >>> 0, muted ? 1 : 0);
+        this._postWorklet({ type: "setBusMuted", bus: bus >>> 0, muted: !!muted });
+      },
+      setBusLowpass: (bus, cutoffHz) => {
+        if (this.exports) this.exports.grout_audio_set_bus_lowpass(bus >>> 0, cutoffHz);
+        this._postWorklet({ type: "setBusLowpass", bus: bus >>> 0, cutoffHz });
+      },
+      setListener3D: (px, py, pz, fx, fy, fz, ux, uy, uz) => {
+        if (this.exports) this.exports.grout_audio_set_listener(px, py, pz, fx, fy, fz, ux, uy, uz);
+        this._postWorklet({ type: "setListener3D", px, py, pz, fx, fy, fz, ux, uy, uz });
+      },
+      stopAll: (fadeOutSec) => {
+        if (this.exports) this.exports.grout_audio_stop_all(fadeOutSec);
+        this._postWorklet({ type: "stopAll", fadeOutSec });
+      },
+      sampleRate: () => this.sampleRate >>> 0,
+    };
+  }
+
+  detach() {
+    if (this._gestureAttached && typeof window !== "undefined" && this._onGesture) {
+      window.removeEventListener("pointerdown", this._onGesture);
+      window.removeEventListener("keydown", this._onGesture);
+      this._gestureAttached = false;
+    }
+    if (this.workletNode) {
+      try {
+        this.workletNode.disconnect();
+      } catch (_) {}
+      this.workletNode = null;
+    }
+    if (this.audioCtx) {
+      try {
+        this.audioCtx.close();
+      } catch (_) {}
+      this.audioCtx = null;
+    }
+  }
+}
+
+/**
  * Complete Layer 2 WebGPU / WebGL2 + `EnvBuilder` + `HookRegistry` host for loading `demo_mod.wasm` and `ui_demo_mod.wasm`.
  */
 export class TessWebHost {
-  constructor({ naga, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
+  constructor({ naga, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540, audioWasmBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false } = {}) {
     this.naga = naga;
     this.backend = backend;
     this.ecs = new JsEcsWorld(1);
     this.window = new BrowserWindowHost({ width, height, canvas });
+    this.audio = new WebAudioHost({ wasmBytes: audioWasmBytes, workletUrl: audioWorkletUrl, headless: headlessAudio });
     this.gfx =
       backend === "webgl2"
         ? new WebGl2GfxHost({ naga, gl, windowHost: this.window })
@@ -1867,9 +2121,22 @@ export class TessWebHost {
     this.glslByShader = new Map();
   }
 
-  static async create({ nagaUrlOrBytes = "./naga.wasm", backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
+  static async create({ nagaUrlOrBytes = "./naga.wasm", audioMixerUrlOrBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
     const naga = await NagaBridge.load(nagaUrlOrBytes);
-    return new TessWebHost({ naga, backend, device, context, gl, surfaceFormat, canvas, width, height });
+    let audioWasmBytes = null;
+    if (audioMixerUrlOrBytes instanceof Uint8Array || audioMixerUrlOrBytes instanceof ArrayBuffer) {
+      audioWasmBytes = audioMixerUrlOrBytes instanceof Uint8Array ? audioMixerUrlOrBytes : new Uint8Array(audioMixerUrlOrBytes);
+    } else if (typeof audioMixerUrlOrBytes === "string") {
+      try {
+        const resp = await fetch(audioMixerUrlOrBytes);
+        if (resp.ok) audioWasmBytes = new Uint8Array(await resp.arrayBuffer());
+      } catch (_) {}
+    }
+    const host = new TessWebHost({ naga, backend, device, context, gl, surfaceFormat, canvas, width, height, audioWasmBytes, audioWorkletUrl, headlessAudio });
+    if (audioWasmBytes && !headlessAudio) {
+      await host.audio.attachBrowserAudio();
+    }
+    return host;
   }
 
   buildEnv({ denyCaps = [], mockCaps = [] } = {}) {
@@ -1886,6 +2153,7 @@ export class TessWebHost {
       ["grout.gfx", this.gfx.capabilityHandlers(getBuffer, onBuffer)],
       ["grout.window", this.window.windowHandlers(onBuffer)],
       ["grout.input", this.window.inputHandlers()],
+      ["grout.audio", this.audio.capabilityHandlers(onBuffer)],
     ];
     for (const [name, handlers] of caps) {
       if (denySet.has(name)) {
@@ -1979,6 +2247,7 @@ export class TessWebHost {
     if (this.guest && typeof this.guest.exports.on_unload === "function") {
       this.guest.exports.on_unload();
     }
+    this.audio.detach();
     this.window.detach();
   }
 }

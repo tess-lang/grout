@@ -1,0 +1,1642 @@
+;;; Freestanding pure-Tess Ogg Vorbis I (`.ogg`) decoder.
+;;;
+;;; Implements RFC 3533 Ogg page framing and the Xiph.Org Vorbis I specification:
+;;; identification/comment/setup header parsing, canonical Huffman codebooks with VQ lookup
+;;; types 1 and 2, Floor 0 (Bark/LSP) and Floor 1 (piecewise-linear dB), Residue 0/1/2,
+;;; Mapping 0 with stereo/multi-channel coupling, O(N log N) FFT-based IMDCT, Vorbis
+;;; slope-matched windowing, overlap-add synthesis, and end-of-stream granule trimming.
+
+at = ~/audio/types
+
+private max_blocksize : USize = 8192
+private max_vorbis_channels : USize = 8
+
+private floor1_inv_db : array 256 F32 = [
+    1.0649863e-07, 1.1341951e-07, 1.2079015e-07, 1.2863978e-07
+    1.3699951e-07, 1.4590251e-07, 1.5538408e-07, 1.6548181e-07
+    1.7623575e-07, 1.8768855e-07, 1.9988561e-07, 2.1287530e-07
+    2.2670913e-07, 2.4144197e-07, 2.5713223e-07, 2.7384213e-07
+    2.9163793e-07, 3.1059021e-07, 3.3077411e-07, 3.5226968e-07
+    3.7516214e-07, 3.9954229e-07, 4.2550680e-07, 4.5315863e-07
+    4.8260743e-07, 5.1396998e-07, 5.4737065e-07, 5.8294187e-07
+    6.2082472e-07, 6.6116941e-07, 7.0413592e-07, 7.4989464e-07
+    7.9862701e-07, 8.5052630e-07, 9.0579828e-07, 9.6466216e-07
+    1.0273513e-06, 1.0941144e-06, 1.1652161e-06, 1.2409384e-06
+    1.3215816e-06, 1.4074654e-06, 1.4989305e-06, 1.5963394e-06
+    1.7000785e-06, 1.8105592e-06, 1.9282195e-06, 2.0535261e-06
+    2.1869758e-06, 2.3290978e-06, 2.4804557e-06, 2.6416497e-06
+    2.8133190e-06, 2.9961443e-06, 3.1908506e-06, 3.3982101e-06
+    3.6190449e-06, 3.8542308e-06, 4.1047004e-06, 4.3714470e-06
+    4.6555282e-06, 4.9580707e-06, 5.2802740e-06, 5.6234160e-06
+    5.9888572e-06, 6.3780469e-06, 6.7925283e-06, 7.2339451e-06
+    7.7040476e-06, 8.2047000e-06, 8.7378876e-06, 9.3057248e-06
+    9.9104632e-06, 1.0554501e-05, 1.1240392e-05, 1.1970856e-05
+    1.2748789e-05, 1.3577278e-05, 1.4459606e-05, 1.5399272e-05
+    1.6400004e-05, 1.7465768e-05, 1.8600792e-05, 1.9809576e-05
+    2.1096914e-05, 2.2467911e-05, 2.3928002e-05, 2.5482978e-05
+    2.7139006e-05, 2.8902651e-05, 3.0780908e-05, 3.2781225e-05
+    3.4911534e-05, 3.7180282e-05, 3.9596466e-05, 4.2169667e-05
+    4.4910090e-05, 4.7828601e-05, 5.0936773e-05, 5.4246931e-05
+    5.7772202e-05, 6.1526565e-05, 6.5524908e-05, 6.9783085e-05
+    7.4317983e-05, 7.9147585e-05, 8.4291040e-05, 8.9768747e-05
+    9.5602426e-05, 1.0181521e-04, 1.0843174e-04, 1.1547824e-04
+    1.2298267e-04, 1.3097477e-04, 1.3948625e-04, 1.4855085e-04
+    1.5820453e-04, 1.6848555e-04, 1.7943469e-04, 1.9109536e-04
+    2.0351382e-04, 2.1673929e-04, 2.3082423e-04, 2.4582449e-04
+    2.6179955e-04, 2.7881276e-04, 2.9693158e-04, 3.1622787e-04
+    3.3677814e-04, 3.5866388e-04, 3.8197188e-04, 4.0679456e-04
+    4.3323036e-04, 4.6138411e-04, 4.9136745e-04, 5.2329927e-04
+    5.5730621e-04, 5.9352311e-04, 6.3209358e-04, 6.7317058e-04
+    7.1691700e-04, 7.6350630e-04, 8.1312324e-04, 8.6596457e-04
+    9.2223983e-04, 9.8217216e-04, 1.0459992e-03, 1.1139742e-03
+    1.1863665e-03, 1.2634633e-03, 1.3455702e-03, 1.4330129e-03
+    1.5261382e-03, 1.6253153e-03, 1.7309374e-03, 1.8434235e-03
+    1.9632195e-03, 2.0908006e-03, 2.2266726e-03, 2.3713743e-03
+    2.5254795e-03, 2.6895994e-03, 2.8643847e-03, 3.0505286e-03
+    3.2487691e-03, 3.4598925e-03, 3.6847358e-03, 3.9241906e-03
+    4.1792066e-03, 4.4507950e-03, 4.7400328e-03, 5.0480668e-03
+    5.3761186e-03, 5.7254891e-03, 6.0975636e-03, 6.4938176e-03
+    6.9158225e-03, 7.3652516e-03, 7.8438871e-03, 8.3536271e-03
+    8.8964928e-03, 9.4746370e-03, 1.0090352e-02, 1.0746080e-02
+    1.1444421e-02, 1.2188144e-02, 1.2980198e-02, 1.3823725e-02
+    1.4722068e-02, 1.5678791e-02, 1.6697687e-02, 1.7782797e-02
+    1.8938423e-02, 2.0169149e-02, 2.1479854e-02, 2.2875735e-02
+    2.4362330e-02, 2.5945531e-02, 2.7631618e-02, 2.9427276e-02
+    3.1339626e-02, 3.3376252e-02, 3.5545228e-02, 3.7855157e-02
+    4.0315199e-02, 4.2935108e-02, 4.5725273e-02, 4.8696758e-02
+    5.1861348e-02, 5.5231591e-02, 5.8820850e-02, 6.2643361e-02
+    6.6714279e-02, 7.1049749e-02, 7.5666962e-02, 8.0584227e-02
+    8.5821044e-02, 9.1398179e-02, 9.7337747e-02, 1.0366330e-01
+    1.1039993e-01, 1.1757434e-01, 1.2521498e-01, 1.3335215e-01
+    1.4201813e-01, 1.5124727e-01, 1.6107617e-01, 1.7154380e-01
+    1.8269168e-01, 1.9456402e-01, 2.0720788e-01, 2.2067342e-01
+    2.3501402e-01, 2.5028656e-01, 2.6655159e-01, 2.8387361e-01
+    3.0232132e-01, 3.2196786e-01, 3.4289114e-01, 3.6517414e-01
+    3.8890521e-01, 4.1417847e-01, 4.4109412e-01, 4.6975890e-01
+    5.0028648e-01, 5.3279791e-01, 5.6742212e-01, 6.0429640e-01
+    6.4356699e-01, 6.8538959e-01, 7.2993007e-01, 7.7736504e-01
+    8.2788260e-01, 8.8168307e-01, 9.3897980e-01, 1.0000000e+00
+]
+
+private ilog = fun v: I32 -> U32.
+    if v <= 0. 0
+    else 32 - /bits/clz (/instr/castWrap U32 v)
+
+private float32Unpack = fun x: U32 -> F32.
+    mant = /instr/castWrap I32 (x band 0x1FFFFF)
+    signed_m = if x band 0x80000000 != 0. -mant else mant
+    exp_bits = /instr/castWrap I32 ((x band 0x7FE00000) bshr 21)
+    /refl/convert F32 (/refl/convert F64 signed_m * /math/exp2 (/refl/convert F64 (exp_bits - 788)))
+
+private lookup1Values = fun entries: U32, dim: U32 -> U32.
+    when dim == 0 or entries == 0. return 0
+    ;; Greatest integer r such that r^dim <= entries.
+    est = /math/floor (/math/pow (/refl/convert F64 entries) (1.0 / /refl/convert F64 dim))
+    r = local /refl/convert U32 est
+    loop_guard = local U32 0
+    while loop_guard < 16.
+        p1 = local U64 1
+        p2 = local U64 1
+        i = local U32 0
+        while i < dim.
+            p1 <- p1 * U64 r
+            p2 <- p2 * U64 (r + 1)
+            when p1 > U64 entries. break
+            i <- i + 1
+        if p1 > U64 entries.
+            when r == 0. return 0
+            r <- r - 1
+        else if p2 <= U64 entries.
+            r <- r + 1
+        else
+            return r
+        loop_guard <- loop_guard + 1
+    r
+
+;; LSB-first bitstream reader over a single assembled Vorbis packet.
+private BitReader = fun Rb: Region -> Type.
+    newtype struct {
+        .bytes: str Rb
+        .byte_pos: USize = 0
+        .bit_buf: U64 = 0
+        .bit_count: U32 = 0
+        .eof: Bool = false
+    } with
+        init = fun bytes: str Rb -> Self.
+            Self{ .bytes = bytes }
+
+        refill = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Read Rb].
+            while self.bit_count <= 56, self.byte_pos < self.bytes.len.
+                b = U64 self.bytes[self.byte_pos]
+                self.bit_buf <- self.bit_buf bor (b bshl U64 self.bit_count)
+                self.bit_count <- self.bit_count + 8
+                self.byte_pos <- self.byte_pos + 1
+
+        readBits = fun self: ptr $Rs Self, n: U32 -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rb
+        ].
+            when n == 0. return 0
+            when self.bit_count < n.
+                self.refill ()
+            when self.bit_count < n.
+                self.eof <- true
+                avail = self.bit_buf
+                self.bit_buf <- 0
+                self.bit_count <- 0
+                return /instr/castWrap U32 avail
+            mask = if n >= 32. U64 0xFFFF_FFFF else (U64 1 bshl U64 n) - 1
+            out = /instr/castWrap U32 (self.bit_buf band mask)
+            self.bit_buf <- self.bit_buf bshr U64 n
+            self.bit_count <- self.bit_count - n
+            out
+
+        readBit = fun self: ptr $Rs Self -> U32 with [/mem/ReadWrite Rs, /mem/Read Rb].
+            when self.bit_count == 0.
+                self.refill ()
+                when self.bit_count == 0.
+                    self.eof <- true
+                    return 0
+            out = /instr/castWrap U32 (self.bit_buf band 1)
+            self.bit_buf <- self.bit_buf bshr 1
+            self.bit_count <- self.bit_count - 1
+            out
+
+        skipBytes = fun self: ptr $Rs Self, n: U32 -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rb
+        ].
+            i = local U32 0
+            while i < n.
+                _ = self.readBits 8
+                i <- i + 1
+
+;; Binary trie node for canonical Vorbis Huffman decoding (`left`/`right` == -1 means unset).
+private HuffNode = struct {
+    .left: I32 = -1
+    .right: I32 = -1
+    .symbol: I32 = -1
+}
+
+private Codebook = fun R: Region -> Type.
+    newtype struct {
+        .dimensions: U32 = 0
+        .entries: U32 = 0
+        .lookup_type: U8 = 0
+        .min_val: F32 = 0.0
+        .delta_val: F32 = 0.0
+        .seq_p: Bool = false
+        .lookup_values: U32 = 0
+        .nodes: /mem/ArrayList R HuffNode = (/mem/ArrayList R HuffNode).empty
+        .multiplicands: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.nodes.deinit ()
+            self.multiplicands.deinit ()
+
+        decodeScalar = fun
+            self: ptr $Rs Self
+            br: ptr $Rbr (BitReader $Rb)
+        -> I32 with [/mem/Read Rs, /mem/Read R, /mem/ReadWrite Rbr, /mem/Read Rb].
+            when self.nodes.len () == 0. return -1
+            ns = self.nodes.slice ()
+            idx = local I32 0
+            while idx >= 0.
+                nd = ns[/instr/castWrap USize idx]
+                when nd.symbol >= 0. return nd.symbol
+                b = br.readBit ()
+                when br.eof. return -1
+                idx <- if b == 0. nd.left else nd.right
+            -1
+
+        decodeVq = fun
+            self: ptr $Rs Self
+            br: ptr $Rbr (BitReader $Rb)
+            out: ptr $Ro slice F32
+        -> Bool with [
+            /mem/Read Rs
+            /mem/Read R
+            /mem/ReadWrite Rbr
+            /mem/Read Rb
+            /mem/Write Ro
+        ].
+            sym = self.decodeScalar br
+            when sym < 0. return false
+            entry = /instr/castWrap U32 sym
+            dim = USize self.dimensions
+            mults = self.multiplicands.slice ()
+            last = local F32 0.0
+            if self.lookup_type == 1.
+                when self.lookup_values == 0. return false
+                idx_div = local U32 1
+                j = local USize 0
+                while j < dim, j < out.len.
+                    off = USize ((entry / idx_div) % self.lookup_values)
+                    v = /refl/convert F32 mults[off] * self.delta_val + self.min_val + last
+                    out[j] <- v
+                    when self.seq_p. last <- v
+                    idx_div <- idx_div * self.lookup_values
+                    j <- j + 1
+                true
+            else if self.lookup_type == 2.
+                base = USize entry * dim
+                j = local USize 0
+                while j < dim, j < out.len.
+                    v = /refl/convert F32 mults[base + j] * self.delta_val + self.min_val + last
+                    out[j] <- v
+                    when self.seq_p. last <- v
+                    j <- j + 1
+                true
+            else
+                false
+
+private buildHuffmanTrie = fun
+    R: Region
+    lengths: ptr $Rl slice U8
+    nodes: ptr $Rn (/mem/ArrayList R HuffNode)
+-> () with [/mem/Read Rl, /mem/ReadWrite Rn, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    nodes.append HuffNode{}
+    marker = local [U32 0] ** 33
+
+    ;; Count used entries to handle the single-used-entry codebook edge case cleanly.
+    used_count = local USize 0
+    i0 = local USize 0
+    while i0 < lengths.len.
+        when lengths[i0] > 0. used_count <- used_count + 1
+        i0 <- i0 + 1
+
+    i = local USize 0
+    while i < lengths.len.
+        len = USize lengths[i]
+        when len > 0.
+            when len > 32.
+                /ctrl/fail 'InvalidVorbis "Huffman codeword length exceeds 32 bits"
+            entry = marker[len]
+            when len < 32, used_count > 1, entry bshr /instr/castWrap U32 len != 0.
+                /ctrl/fail 'InvalidVorbis "overspecified Huffman tree"
+
+            ;; Insert codeword MSB-first so LSB-first stream reads descend left/right directly.
+            cur = local I32 0
+            bit_idx = local USize len
+            while bit_idx > 0.
+                bit_idx <- bit_idx - 1
+                b = (entry bshr /instr/castWrap U32 bit_idx) band 1
+                next_idx = if b == 0.
+                    (nodes.getPtr (/instr/castWrap USize cur) catch unreachable).left
+                else
+                    (nodes.getPtr (/instr/castWrap USize cur) catch unreachable).right
+                if next_idx < 0.
+                    new_idx = /instr/castWrap I32 (nodes.len ())
+                    nodes.append HuffNode{}
+                    cur_p = nodes.getPtr (/instr/castWrap USize cur) catch unreachable
+                    if b == 0. cur_p.left <- new_idx else cur_p.right <- new_idx
+                    cur <- new_idx
+                else
+                    cur <- next_idx
+            (nodes.getPtr (/instr/castWrap USize cur) catch unreachable).symbol <- /instr/castWrap I32 i
+
+            ;; Advance canonical marker table (Vorbis I spec section 3.2.1).
+            j = local USize len
+            while j >= 1.
+                when marker[j] band 1 != 0.
+                    if j == 1.
+                        marker[1] <- marker[1] + 1
+                    else
+                        marker[j] <- marker[j - 1] bshl 1
+                    break
+                marker[j] <- marker[j] + 1
+                j <- j - 1
+
+            k = local USize (len + 1)
+            prev_entry = local entry
+            while k <= 32.
+                if marker[k] bshr 1 == prev_entry.
+                    prev_entry <- marker[k]
+                    marker[k] <- marker[k - 1] bshl 1
+                else
+                    break
+                k <- k + 1
+        i <- i + 1
+
+private Floor0 = struct {
+    .order: U32 = 0
+    .rate: U32 = 0
+    .bark_map_size: U32 = 0
+    .amp_bits: U32 = 0
+    .amp_offset: U32 = 0
+    .num_books: U32 = 0
+    .books: array 16 U8 = [U8 0] ** 16
+}
+
+private Floor1Class = struct {
+    .dimensions: U8 = 0
+    .subclasses: U8 = 0
+    .masterbook: U8 = 0
+    .subclass_books: array 8 I16 = [I16 -1] ** 8
+}
+
+private Floor1 = struct {
+    .partitions: U8 = 0
+    .partition_classes: array 32 U8 = [U8 0] ** 32
+    .classes: array 16 Floor1Class = [Floor1Class{}] ** 16
+    .multiplier: U8 = 1
+    .rangebits: U8 = 0
+    .values: U16 = 0
+    .x_list: array 66 U16 = [U16 0] ** 66
+    .sorted_order: array 66 U8 = [U8 0] ** 66
+    .low_neighbor: array 66 U8 = [U8 0] ** 66
+    .high_neighbor: array 66 U8 = [U8 0] ** 66
+}
+
+private FloorConfig = union [/attr/tagged] {
+    .floor0: Floor0
+    .floor1: Floor1
+}
+
+private ResidueConfig = struct {
+    .rtype: U16 = 0
+    .begin: U32 = 0
+    .end: U32 = 0
+    .partition_size: U32 = 0
+    .classifications: U8 = 0
+    .classbook: U8 = 0
+    .cascade: array 64 U8 = [U8 0] ** 64
+    .books: array 64 array 8 I16 = [[I16 -1] ** 8] ** 64
+}
+
+private CouplingStep = struct {
+    .magnitude: U8 = 0
+    .angle: U8 = 0
+}
+
+private MappingConfig = struct {
+    .submaps: U8 = 1
+    .coupling_steps: U16 = 0
+    .couplings: array 256 CouplingStep = [CouplingStep{}] ** 256
+    .mux: array 8 U8 = [U8 0] ** 8
+    .submap_floor: array 16 U8 = [U8 0] ** 16
+    .submap_residue: array 16 U8 = [U8 0] ** 16
+}
+
+private ModeConfig = struct {
+    .blockflag: Bool = false
+    .mapping: U8 = 0
+}
+
+private VorbisHeader = fun R: Region -> Type.
+    newtype struct {
+        .channels: U32 = 0
+        .sample_rate: U32 = 0
+        .bs0: USize = 0
+        .bs1: USize = 0
+        .codebooks: /mem/ArrayList R (Codebook R) = (/mem/ArrayList R (Codebook R)).empty
+        .floors: /mem/ArrayList R FloorConfig = (/mem/ArrayList R FloorConfig).empty
+        .residues: /mem/ArrayList R ResidueConfig = (/mem/ArrayList R ResidueConfig).empty
+        .mappings: /mem/ArrayList R MappingConfig = (/mem/ArrayList R MappingConfig).empty
+        .modes: /mem/ArrayList R ModeConfig = (/mem/ArrayList R ModeConfig).empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            i = local USize 0
+            while i < self.codebooks.len ().
+                cb = self.codebooks.getPtr i catch unreachable
+                cb.deinit ()
+                i <- i + 1
+            self.codebooks.deinit ()
+            self.floors.deinit ()
+            self.residues.deinit ()
+            self.mappings.deinit ()
+            self.modes.deinit ()
+
+private parseCodebook = fun
+    R: Region
+    br: ptr $Rbr (BitReader $Rb)
+-> Codebook R with [/mem/ReadWrite Rbr, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    sync = br.readBits 24
+    when sync != 0x564342.
+        /ctrl/fail 'InvalidVorbis "invalid Vorbis codebook sync pattern"
+    dims = br.readBits 16
+    entries = br.readBits 24
+    when entries > 65536.
+        /ctrl/fail 'InvalidVorbis "Vorbis codebook entries exceeds safety limit"
+
+    lengths = local (/mem/ArrayList R U8).empty
+    defer lengths.deinit ()
+    lengths.ensureCapacity (USize entries)
+
+    ordered = br.readBit () != 0
+    if ordered.
+        cur_len = local br.readBits 5 + 1
+        cur_entry = local U32 0
+        while cur_entry < entries.
+            nbits = ilog (/instr/castWrap I32 (entries - cur_entry))
+            num = br.readBits nbits
+            when cur_entry + num > entries or cur_len > 32.
+                /ctrl/fail 'InvalidVorbis "ordered codebook length overflow"
+            k = local U32 0
+            while k < num.
+                lengths.append (/instr/castWrap U8 cur_len)
+                k <- k + 1
+            cur_entry <- cur_entry + num
+            cur_len <- cur_len + 1
+    else
+        sparse = br.readBit () != 0
+        i = local U32 0
+        while i < entries.
+            if sparse.
+                flag = br.readBit () != 0
+                if flag.
+                    lengths.append (/instr/castWrap U8 (br.readBits 5 + 1))
+                else
+                    lengths.append 0
+            else
+                lengths.append (/instr/castWrap U8 (br.readBits 5 + 1))
+            i <- i + 1
+
+    cb = local (Codebook R){
+        .dimensions = dims
+        .entries = entries
+    }
+    unwind defer cb.deinit ()
+    buildHuffmanTrie R (lengths.slice ()) @cb.nodes
+
+    lt = br.readBits 4
+    when lt > 2.
+        /ctrl/fail 'InvalidVorbis "unsupported Vorbis codebook lookup type"
+    cb.lookup_type <- /instr/castWrap U8 lt
+    when lt == 1 or lt == 2.
+        cb.min_val <- float32Unpack (br.readBits 32)
+        cb.delta_val <- float32Unpack (br.readBits 32)
+        value_bits = br.readBits 4 + 1
+        cb.seq_p <- br.readBit () != 0
+        lv = if lt == 1. lookup1Values entries dims else entries * dims
+        cb.lookup_values <- lv
+        cb.multiplicands.ensureCapacity (USize lv)
+        mi = local U32 0
+        while mi < lv.
+            cb.multiplicands.append (br.readBits value_bits)
+            mi <- mi + 1
+    when br.eof.
+        /ctrl/fail 'InvalidVorbis "unexpected EOF while parsing Vorbis codebook"
+    cb
+
+private parseFloor1 = fun br: ptr $Rbr (BitReader $Rb) -> Floor1 with [
+    /mem/ReadWrite Rbr
+    /mem/Read Rb
+    /ctrl/Err
+].
+    f = local Floor1{}
+    f.partitions <- /instr/castWrap U8 (br.readBits 5)
+    max_cls = local I32 -1
+    i = local USize 0
+    while i < USize f.partitions.
+        c = /instr/castWrap U8 (br.readBits 4)
+        f.partition_classes[i] <- c
+        when I32 c > max_cls. max_cls <- I32 c
+        i <- i + 1
+
+    ci = local I32 0
+    while ci <= max_cls.
+        c_idx = /instr/castWrap USize ci
+        f.classes[c_idx].dimensions <- /instr/castWrap U8 (br.readBits 3 + 1)
+        sub = /instr/castWrap U8 (br.readBits 2)
+        f.classes[c_idx].subclasses <- sub
+        when sub > 0.
+            f.classes[c_idx].masterbook <- /instr/castWrap U8 (br.readBits 8)
+        sc_count = USize (U32 1 bshl U32 sub)
+        si = local USize 0
+        while si < sc_count.
+            f.classes[c_idx].subclass_books[si] <- /instr/castWrap I16 (br.readBits 8) - 1
+            si <- si + 1
+        ci <- ci + 1
+
+    f.multiplier <- /instr/castWrap U8 (br.readBits 2 + 1)
+    f.rangebits <- /instr/castWrap U8 (br.readBits 4)
+    f.x_list[0] <- 0
+    f.x_list[1] <- /instr/castWrap U16 (U32 1 bshl U32 f.rangebits)
+    vals = local USize 2
+    pi = local USize 0
+    while pi < USize f.partitions.
+        cls = USize f.partition_classes[pi]
+        dim = USize f.classes[cls].dimensions
+        di = local USize 0
+        while di < dim.
+            when vals >= 66.
+                /ctrl/fail 'InvalidVorbis "Floor1 x_list exceeds 65 points"
+            f.x_list[vals] <- /instr/castWrap U16 (br.readBits (U32 f.rangebits))
+            vals <- vals + 1
+            di <- di + 1
+        pi <- pi + 1
+    f.values <- /instr/castWrap U16 vals
+
+    ;; Precompute sorted x order and low/high neighbors for each point `2..vals-1`.
+    si2 = local USize 0
+    while si2 < vals.
+        f.sorted_order[si2] <- /instr/castWrap U8 si2
+        si2 <- si2 + 1
+    ;; Simple insertion sort on <= 65 elements.
+    a = local USize 1
+    while a < vals.
+        key = f.sorted_order[a]
+        kx = f.x_list[USize key]
+        b = local a
+        while b > 0, f.x_list[USize f.sorted_order[b - 1]] > kx.
+            f.sorted_order[b] <- f.sorted_order[b - 1]
+            b <- b - 1
+        f.sorted_order[b] <- key
+        a <- a + 1
+
+    ni = local USize 2
+    while ni < vals.
+        xv = f.x_list[ni]
+        lo_best = local U16 0
+        lo_idx = local U8 0
+        hi_best = local U16 65535
+        hi_idx = local U8 1
+        j = local USize 0
+        while j < ni.
+            xj = f.x_list[j]
+            when xj < xv, xj >= lo_best.
+                lo_best <- xj
+                lo_idx <- /instr/castWrap U8 j
+            when xj > xv, xj <= hi_best.
+                hi_best <- xj
+                hi_idx <- /instr/castWrap U8 j
+            j <- j + 1
+        f.low_neighbor[ni] <- lo_idx
+        f.high_neighbor[ni] <- hi_idx
+        ni <- ni + 1
+    f
+
+private parseSetupHeader = fun
+    R: Region
+    hdr: ptr $Rh (VorbisHeader R)
+    pkt: str $Rp
+-> () with [/mem/ReadWrite Rh, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when pkt.len < 7 or pkt[0] != 5 or not /mem/eql pkt[1 ..< 7] "vorbis".
+        /ctrl/fail 'InvalidVorbis "invalid Vorbis setup header magic"
+    br = local (BitReader Rp).init pkt[7 ..< pkt.len]
+
+    cb_count = USize (br.readBits 8 + 1)
+    i = local USize 0
+    while i < cb_count.
+        hdr.codebooks.append (parseCodebook R @br)
+        i <- i + 1
+
+    ;; Time-domain transforms (must all be 0 in Vorbis I).
+    time_count = USize (br.readBits 6 + 1)
+    ti = local USize 0
+    while ti < time_count.
+        when br.readBits 16 != 0.
+            /ctrl/fail 'InvalidVorbis "non-zero Vorbis time domain transform"
+        ti <- ti + 1
+
+    ;; Floors.
+    floor_count = USize (br.readBits 6 + 1)
+    fi = local USize 0
+    while fi < floor_count.
+        ft = br.readBits 16
+        if ft == 0.
+            f0 = local Floor0{
+                .order = br.readBits 8
+                .rate = br.readBits 16
+                .bark_map_size = br.readBits 16
+                .amp_bits = br.readBits 6
+                .amp_offset = br.readBits 8
+                .num_books = br.readBits 4 + 1
+            }
+            bi = local USize 0
+            while bi < USize f0.num_books.
+                f0.books[bi] <- /instr/castWrap U8 (br.readBits 8)
+                bi <- bi + 1
+            hdr.floors.append (.floor0 f0)
+        else if ft == 1.
+            hdr.floors.append (.floor1 (parseFloor1 @br))
+        else
+            /ctrl/fail 'InvalidVorbis "unsupported Vorbis floor type"
+        fi <- fi + 1
+
+    ;; Residues.
+    res_count = USize (br.readBits 6 + 1)
+    ri = local USize 0
+    while ri < res_count.
+        rt = br.readBits 16
+        when rt > 2.
+            /ctrl/fail 'InvalidVorbis "unsupported Vorbis residue type"
+        r = local ResidueConfig{
+            .rtype = /instr/castWrap U16 rt
+            .begin = br.readBits 24
+            .end = br.readBits 24
+            .partition_size = br.readBits 24 + 1
+            .classifications = /instr/castWrap U8 (br.readBits 6 + 1)
+            .classbook = /instr/castWrap U8 (br.readBits 8)
+        }
+        ci = local USize 0
+        while ci < USize r.classifications.
+            low = br.readBits 3
+            high = if br.readBit () != 0. br.readBits 5 else U32 0
+            r.cascade[ci] <- /instr/castWrap U8 ((high bshl 3) bor low)
+            ci <- ci + 1
+        ci2 = local USize 0
+        while ci2 < USize r.classifications.
+            pass = local USize 0
+            while pass < 8.
+                when U32 r.cascade[ci2] band (U32 1 bshl /instr/castWrap U32 pass) != 0.
+                    r.books[ci2][pass] <- /instr/castWrap I16 (br.readBits 8)
+                pass <- pass + 1
+            ci2 <- ci2 + 1
+        hdr.residues.append r
+        ri <- ri + 1
+
+    ;; Mappings.
+    map_count = USize (br.readBits 6 + 1)
+    mi = local USize 0
+    while mi < map_count.
+        when br.readBits 16 != 0.
+            /ctrl/fail 'InvalidVorbis "unsupported Vorbis mapping type"
+        m = local MappingConfig{}
+        m.submaps <- if br.readBit () != 0. /instr/castWrap U8 (br.readBits 4 + 1) else 1
+        when br.readBit () != 0.
+            steps = USize (br.readBits 8 + 1)
+            m.coupling_steps <- /instr/castWrap U16 steps
+            ch_bits = ilog (/instr/castWrap I32 (hdr.channels - 1))
+            si = local USize 0
+            while si < steps.
+                mag = /instr/castWrap U8 (br.readBits ch_bits)
+                ang = /instr/castWrap U8 (br.readBits ch_bits)
+                when U32 mag >= hdr.channels or U32 ang >= hdr.channels or mag == ang.
+                    /ctrl/fail 'InvalidVorbis "invalid Vorbis channel coupling step"
+                m.couplings[si] <- CouplingStep{ .magnitude = mag, .angle = ang }
+                si <- si + 1
+        when br.readBits 2 != 0.
+            /ctrl/fail 'InvalidVorbis "non-zero Vorbis mapping reserved field"
+        when m.submaps > 1.
+            c = local USize 0
+            while c < USize hdr.channels.
+                mux = /instr/castWrap U8 (br.readBits 4)
+                when mux >= m.submaps.
+                    /ctrl/fail 'InvalidVorbis "Vorbis channel mux out of range"
+                m.mux[c] <- mux
+                c <- c + 1
+        sm = local USize 0
+        while sm < USize m.submaps.
+            _ = br.readBits 8
+            m.submap_floor[sm] <- /instr/castWrap U8 (br.readBits 8)
+            m.submap_residue[sm] <- /instr/castWrap U8 (br.readBits 8)
+            sm <- sm + 1
+        hdr.mappings.append m
+        mi <- mi + 1
+
+    ;; Modes.
+    mode_count = USize (br.readBits 6 + 1)
+    mdi = local USize 0
+    while mdi < mode_count.
+        bf = br.readBit () != 0
+        wt = br.readBits 16
+        tt = br.readBits 16
+        mp = /instr/castWrap U8 (br.readBits 8)
+        when wt != 0 or tt != 0 or USize mp >= hdr.mappings.len ().
+            /ctrl/fail 'InvalidVorbis "invalid Vorbis mode entry"
+        hdr.modes.append ModeConfig{ .blockflag = bf, .mapping = mp }
+        mdi <- mdi + 1
+
+    when br.readBit () != 1 or br.eof.
+        /ctrl/fail 'InvalidVorbis "missing Vorbis setup framing bit"
+
+private renderPoint = fun x0: I32, y0: I32, x1: I32, y1: I32, x: I32 -> I32.
+    dy = y1 - y0
+    adx = x1 - x0
+    ady = if dy < 0. -dy else dy
+    err = ady * (x - x0)
+    off = if adx != 0. err / adx else 0
+    if dy < 0. y0 - off else y0 + off
+
+private renderLine = fun
+    x0: I32
+    y0: I32
+    x1: I32
+    y1: I32
+    v: ptr $Rv slice F32
+-> () with [/mem/Write Rv].
+    dy = y1 - y0
+    adx = x1 - x0
+    ady = if dy < 0. -dy else dy
+    when adx <= 0. return
+    base = dy / adx
+    sy = if dy < 0. base - 1 else base + 1
+    abs_base = if base < 0. -base else base
+    ady_rem = ady - abs_base * adx
+    err = local I32 0
+    y = local y0
+    x = local x0
+    when x >= 0, /instr/castWrap USize x < v.len.
+        v[/instr/castWrap USize x] <- floor1_inv_db[/instr/castWrap USize (/math/clamp y 0 255)]
+    x <- x + 1
+    while x < x1, /instr/castWrap USize x < v.len.
+        err <- err + ady_rem
+        if err >= adx.
+            err <- err - adx
+            y <- y + sy
+        else
+            y <- y + base
+        when x >= 0.
+            v[/instr/castWrap USize x] <- floor1_inv_db[/instr/castWrap USize (/math/clamp y 0 255)]
+        x <- x + 1
+
+private decodeFloor1 = fun
+    f: ptr $Rf Floor1
+    codebooks: ptr $Rc slice (Codebook $R)
+    br: ptr $Rbr (BitReader $Rb)
+    out_y: ptr $Ry slice I32
+-> Bool with [
+    /mem/Read Rf
+    /mem/Read Rc
+    /mem/Read R
+    /mem/ReadWrite Rbr
+    /mem/Read Rb
+    /mem/Write Ry
+].
+    when br.readBit () == 0 or br.eof. return false
+    ranges : array 4 I32 = [256, 128, 86, 64]
+    range = ranges[USize (f.multiplier - 1)]
+    bits = ilog (range - 1)
+    out_y[0] <- /instr/castWrap I32 (br.readBits bits)
+    out_y[1] <- /instr/castWrap I32 (br.readBits bits)
+
+    offset = local USize 2
+    pi = local USize 0
+    while pi < USize f.partitions.
+        cls = f.classes[USize f.partition_classes[pi]]
+        cdim = USize cls.dimensions
+        cbits = U32 cls.subclasses
+        csub = (U32 1 bshl cbits) - 1
+        cval = local U32 0
+        when cbits > 0.
+            mb = USize cls.masterbook
+            when mb >= codebooks.len. return false
+            s = codebooks[mb].decodeScalar br
+            when s < 0. return false
+            cval <- /instr/castWrap U32 s
+        j = local USize 0
+        while j < cdim.
+            book = cls.subclass_books[USize (cval band csub)]
+            cval <- cval bshr cbits
+            if book >= 0.
+                bi = /instr/castWrap USize book
+                when bi >= codebooks.len. return false
+                yv = codebooks[bi].decodeScalar br
+                when yv < 0. return false
+                out_y[offset] <- yv
+            else
+                out_y[offset] <- 0
+            offset <- offset + 1
+            j <- j + 1
+        pi <- pi + 1
+    not br.eof
+
+private synthesizeFloor1 = fun
+    f: ptr $Rf Floor1
+    raw_y: ptr $Ry slice I32
+    out_curve: ptr $Ro slice F32
+-> () with [/mem/Read Rf, /mem/Read Ry, /mem/Write Ro].
+    ranges : array 4 I32 = [256, 128, 86, 64]
+    range = ranges[USize (f.multiplier - 1)]
+    vals = USize f.values
+    step2_flag = local [false] ** 66
+    final_y = local [I32 0] ** 66
+    step2_flag[0] <- true
+    step2_flag[1] <- true
+    final_y[0] <- raw_y[0]
+    final_y[1] <- raw_y[1]
+
+    i = local USize 2
+    while i < vals.
+        lo_i = USize f.low_neighbor[i]
+        hi_i = USize f.high_neighbor[i]
+        pred = renderPoint
+            (I32 f.x_list[lo_i])
+            final_y[lo_i]
+            (I32 f.x_list[hi_i])
+            final_y[hi_i]
+            (I32 f.x_list[i])
+        yv = raw_y[i]
+        highroom = range - pred
+        lowroom = pred
+        room = (if highroom < lowroom. highroom else lowroom) * 2
+        if yv != 0.
+            step2_flag[lo_i] <- true
+            step2_flag[hi_i] <- true
+            step2_flag[i] <- true
+            if yv >= room.
+                if highroom > lowroom.
+                    final_y[i] <- yv - lowroom + pred
+                else
+                    final_y[i] <- pred - yv + highroom - 1
+            else if yv band 1 != 0.
+                final_y[i] <- pred - ((yv + 1) bshr 1)
+            else
+                final_y[i] <- pred + (yv bshr 1)
+        else
+            step2_flag[i] <- false
+            final_y[i] <- pred
+        i <- i + 1
+
+    hx = local I32 0
+    hy = local final_y[0] * I32 f.multiplier
+    lx = local I32 0
+    ly = local hy
+    k = local USize 1
+    while k < vals.
+        idx = USize f.sorted_order[k]
+        when step2_flag[idx].
+            hy <- final_y[idx] * I32 f.multiplier
+            hx <- I32 f.x_list[idx]
+            renderLine lx ly hx hy out_curve
+            lx <- hx
+            ly <- hy
+        k <- k + 1
+    when hx < /instr/castWrap I32 out_curve.len.
+        last_v = floor1_inv_db[/instr/castWrap USize (/math/clamp hy 0 255)]
+        fill = local /instr/castWrap USize hx
+        while fill < out_curve.len.
+            out_curve[fill] <- last_v
+            fill <- fill + 1
+
+private bark = fun f: F64 -> F64.
+    13.1 * /math/atan (0.00074 * f) + 2.24 * /math/atan (0.0000000185 * f * f) + 0.0001 * f
+
+private decodeAndSynthesizeFloor0 = fun
+    f: ptr $Rf Floor0
+    codebooks: ptr $Rc slice (Codebook $R)
+    br: ptr $Rbr (BitReader $Rb)
+    out_curve: ptr $Ro slice F32
+-> Bool with [
+    /mem/Read Rf
+    /mem/Read Rc
+    /mem/Read R
+    /mem/ReadWrite Rbr
+    /mem/Read Rb
+    /mem/Write Ro
+].
+    amp = br.readBits f.amp_bits
+    when amp == 0 or br.eof. return false
+    book_idx = br.readBits (ilog (/instr/castWrap I32 f.num_books))
+    when book_idx >= f.num_books. return false
+    cb_id = USize f.books[USize book_idx]
+    when cb_id >= codebooks.len. return false
+
+    order = USize f.order
+    when order == 0 or order > 256. return false
+    coeffs = local [F32 0.0] ** 256
+    tmp = local [F32 0.0] ** 64
+    last = local F32 0.0
+    pos = local USize 0
+    while pos < order.
+        dim = USize codebooks[cb_id].dimensions
+        when dim == 0 or dim > 64. return false
+        unless codebooks[cb_id].decodeVq br tmp[0 ..< dim]. return false
+        j = local USize 0
+        while j < dim, pos < order.
+            coeffs[pos] <- tmp[j] + last
+            pos <- pos + 1
+            j <- j + 1
+        last <- coeffs[pos - 1]
+
+    n = out_curve.len
+    b_max = bark (0.5 * /refl/convert F64 f.rate)
+    b_scale = /refl/convert F64 f.bark_map_size / b_max
+    amp_scale = /refl/convert F64 amp * /refl/convert F64 f.amp_offset
+        / (/refl/convert F64 ((U32 1 bshl f.amp_bits) - 1))
+    amp_off = /refl/convert F64 f.amp_offset
+
+    i = local USize 0
+    while i < n.
+        freq = 0.5 * /refl/convert F64 f.rate * /refl/convert F64 i / /refl/convert F64 n
+        bm = /math/floor (bark freq * b_scale)
+        mi = if bm < /refl/convert F64 (f.bark_map_size - 1). bm else /refl/convert F64 (f.bark_map_size - 1)
+        omega = /math/pi * mi / /refl/convert F64 f.bark_map_size
+        cos_w = /math/cos omega
+        p = local F64 1.0
+        q = local F64 1.0
+        if order band 1 == 1.
+            k = local USize 0
+            while k + 1 < order.
+                p <- p * 4.0 * (/math/cos (/refl/convert F64 coeffs[k + 1]) - cos_w) * (/math/cos (/refl/convert F64 coeffs[k + 1]) - cos_w)
+                k <- k + 2
+            k2 = local USize 0
+            while k2 < order.
+                q <- q * 4.0 * (/math/cos (/refl/convert F64 coeffs[k2]) - cos_w) * (/math/cos (/refl/convert F64 coeffs[k2]) - cos_w)
+                k2 <- k2 + 2
+            p <- p * (1.0 - cos_w * cos_w)
+            q <- q * 0.25
+        else
+            k = local USize 0
+            while k + 1 < order.
+                p <- p * 4.0 * (/math/cos (/refl/convert F64 coeffs[k + 1]) - cos_w) * (/math/cos (/refl/convert F64 coeffs[k + 1]) - cos_w)
+                q <- q * 4.0 * (/math/cos (/refl/convert F64 coeffs[k]) - cos_w) * (/math/cos (/refl/convert F64 coeffs[k]) - cos_w)
+                k <- k + 2
+            p <- p * (1.0 - cos_w) * 0.5
+            q <- q * (1.0 + cos_w) * 0.5
+        denom = /math/sqrt (p + q)
+        fv = if denom > 0.0.
+            /math/exp (0.11512925 * (amp_scale / denom - amp_off))
+        else
+            0.0
+        out_curve[i] <- /refl/convert F32 fv
+        i <- i + 1
+    true
+
+private decodeResidue = fun
+    R: Region
+    res: ptr $Rr ResidueConfig
+    codebooks: ptr $Rc slice (Codebook R)
+    br: ptr $Rbr (BitReader $Rb)
+    ch_bufs: ptr $Rch slice F32
+    ch_count: USize
+    n2: USize
+    do_not_decode: ptr $Rdn slice Bool
+-> () with [
+    /mem/Read Rr
+    /mem/Read Rc
+    /mem/ReadWrite R
+    /mem/ReadWrite Rbr
+    /mem/Read Rb
+    /mem/ReadWrite Rch
+    /mem/Read Rdn
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when ch_count == 0 or res.partition_size == 0. return
+    ;; For residue 2, check if every channel in this submap is skipped.
+    when res.rtype == 2.
+        any_active = local false
+        ci = local USize 0
+        while ci < ch_count.
+            unless do_not_decode[ci]. any_active <- true
+            ci <- ci + 1
+        unless any_active. return
+
+    limit = if res.rtype == 2. ch_count * n2 else n2
+    r_begin = if USize res.begin < limit. USize res.begin else limit
+    r_end = if USize res.end < limit. USize res.end else limit
+    when r_end <= r_begin. return
+
+    psize = USize res.partition_size
+    n_to_read = r_end - r_begin
+    parts_to_read = n_to_read / psize
+    when parts_to_read == 0. return
+
+    cb_idx = USize res.classbook
+    when cb_idx >= codebooks.len. return
+    classwords_per_cw = USize codebooks[cb_idx].dimensions
+    when classwords_per_cw == 0. return
+    classifications = USize res.classifications
+
+    ;; Allocate classification table (`eff_ch * parts_to_read`).
+    eff_ch = if res.rtype == 2. USize 1 else ch_count
+    cls_tab = local (/mem/ArrayList R U8).empty
+    defer cls_tab.deinit ()
+    cls_tab.resizeFill (eff_ch * parts_to_read) 0
+    cls_sl = cls_tab.slice ()
+
+    ;; For residue 2, decode into one temporary interleaved buffer then scatter back.
+    r2_tmp = local (/mem/ArrayList R F32).empty
+    defer r2_tmp.deinit ()
+    when res.rtype == 2.
+        r2_tmp.resizeFill (ch_count * n2) 0.0
+
+    vq_scratch = local [F32 0.0] ** 64
+
+    pass = local USize 0
+    while pass < 8.
+        pcount = local USize 0
+        while pcount < parts_to_read.
+            when pass == 0.
+                j = local USize 0
+                while j < eff_ch.
+                    skip = res.rtype != 2 and do_not_decode[j]
+                    unless skip.
+                        temp_i = codebooks[cb_idx].decodeScalar br
+                        when temp_i < 0. return
+                        temp = local /instr/castWrap U32 temp_i
+                        k = local classwords_per_cw
+                        while k > 0.
+                            k <- k - 1
+                            when pcount + k < parts_to_read.
+                                cls_sl[j * parts_to_read + pcount + k] <- /instr/castWrap U8 (temp % /instr/castWrap U32 classifications)
+                            temp <- temp / /instr/castWrap U32 classifications
+                    j <- j + 1
+
+            cw = local USize 0
+            while cw < classwords_per_cw, pcount < parts_to_read.
+                j = local USize 0
+                while j < eff_ch.
+                    skip = res.rtype != 2 and do_not_decode[j]
+                    unless skip.
+                        vqclass = USize cls_sl[j * parts_to_read + pcount]
+                        vqbook = res.books[vqclass][pass]
+                        when vqbook >= 0, /instr/castWrap USize vqbook < codebooks.len.
+                            book_i = /instr/castWrap USize vqbook
+                            dim = USize codebooks[book_i].dimensions
+                            when dim > 0, dim <= 64.
+                                off = r_begin + pcount * psize
+                                if res.rtype == 0.
+                                    step = psize / dim
+                                    si = local USize 0
+                                    while si < step.
+                                        unless codebooks[book_i].decodeVq br vq_scratch[0 ..< dim]. return
+                                        di = local USize 0
+                                        while di < dim.
+                                            idx = off + si + di * step
+                                            when idx < n2.
+                                                ch_bufs[j * n2 + idx] <- ch_bufs[j * n2 + idx] + vq_scratch[di]
+                                            di <- di + 1
+                                        si <- si + 1
+                                else if res.rtype == 1.
+                                    si = local USize 0
+                                    while si < psize.
+                                        unless codebooks[book_i].decodeVq br vq_scratch[0 ..< dim]. return
+                                        di = local USize 0
+                                        while di < dim, si < psize.
+                                            idx = off + si
+                                            when idx < n2.
+                                                ch_bufs[j * n2 + idx] <- ch_bufs[j * n2 + idx] + vq_scratch[di]
+                                            si <- si + 1
+                                            di <- di + 1
+                                else
+                                    r2_sl = r2_tmp.slice ()
+                                    si = local USize 0
+                                    while si < psize.
+                                        unless codebooks[book_i].decodeVq br vq_scratch[0 ..< dim]. return
+                                        di = local USize 0
+                                        while di < dim, si < psize.
+                                            idx = off + si
+                                            when idx < r2_sl.len.
+                                                r2_sl[idx] <- r2_sl[idx] + vq_scratch[di]
+                                            si <- si + 1
+                                            di <- di + 1
+                    j <- j + 1
+                cw <- cw + 1
+                pcount <- pcount + 1
+        pass <- pass + 1
+
+    when res.rtype == 2.
+        r2_sl = r2_tmp.slice ()
+        k = local USize 0
+        while k < n2.
+            c = local USize 0
+            while c < ch_count.
+                ch_bufs[c * n2 + k] <- r2_sl[k * ch_count + c]
+                c <- c + 1
+            k <- k + 1
+
+;; In-place radix-2 Cooley-Tukey complex FFT (forward: sign = -1.0, inverse: sign = +1.0).
+private fftComplex = fun
+    re: ptr $Rr slice F64
+    im: ptr $Ri slice F64
+    n: USize
+    sign: F64
+-> () with [/mem/ReadWrite Rr, /mem/ReadWrite Ri].
+    ;; Bit-reversal permutation.
+    j = local USize 0
+    i = local USize 1
+    while i < n.
+        bit = local n bshr 1
+        while j band bit != 0.
+            j <- j bxor bit
+            bit <- bit bshr 1
+        j <- j bxor bit
+        when i < j.
+            tr = re[i]
+            ti = im[i]
+            re[i] <- re[j]
+            im[i] <- im[j]
+            re[j] <- tr
+            im[j] <- ti
+        i <- i + 1
+
+    ;; Butterfly stages.
+    len = local USize 2
+    while len <= n.
+        half = len bshr 1
+        ang = sign * /math/tau / /refl/convert F64 len
+        wlen_r = /math/cos ang
+        wlen_i = /math/sin ang
+        base = local USize 0
+        while base < n.
+            wr = local F64 1.0
+            wi = local F64 0.0
+            k = local USize 0
+            while k < half.
+                u_r = re[base + k]
+                u_i = im[base + k]
+                v_r = re[base + k + half] * wr - im[base + k + half] * wi
+                v_i = re[base + k + half] * wi + im[base + k + half] * wr
+                re[base + k] <- u_r + v_r
+                im[base + k] <- u_i + v_i
+                re[base + k + half] <- u_r - v_r
+                im[base + k + half] <- u_i - v_i
+                nwr = wr * wlen_r - wi * wlen_i
+                nwi = wr * wlen_i + wi * wlen_r
+                wr <- nwr
+                wi <- nwi
+                k <- k + 1
+            base <- base + len
+        len <- len bshl 1
+
+;; Fast O(N log N) Vorbis IMDCT via N/4-point complex FFT.
+;; Computes y[n] = sum_{k=0}^{N/2-1} X[k] * cos(pi/N * (n + 0.5 + N/4) * (2k + 1)).
+private imdctVorbis = fun
+    spec: ptr $Rs slice F32
+    out: ptr $Ro slice F32
+    fft_re: ptr $Rfr slice F64
+    fft_im: ptr $Rfi slice F64
+    n: USize
+-> () with [
+    /mem/Read Rs
+    /mem/Write Ro
+    /mem/ReadWrite Rfr
+    /mem/ReadWrite Rfi
+].
+    n2 = n bshr 1
+    n4 = n bshr 2
+    n8 = n bshr 3
+    fn = /refl/convert F64 n
+
+    ;; Pre-twiddle into N/4 complex points.
+    k = local USize 0
+    while k < n4.
+        a = /refl/convert F64 spec[2 * k]
+        b = /refl/convert F64 spec[n2 - 1 - 2 * k]
+        ang = /math/tau * (/refl/convert F64 k + 0.125) / fn
+        c = /math/cos ang
+        s = /math/sin ang
+        ;; (a + i*b) * (c + i*s) with inverse rotation sign matching Vorbis convention.
+        fft_re[k] <- a * c + b * s
+        fft_im[k] <- b * c - a * s
+        k <- k + 1
+
+    fftComplex fft_re fft_im n4 -1.0
+
+    ;; Post-twiddle in place on fft_re/fft_im.
+    k2 = local USize 0
+    while k2 < n4.
+        ang = /math/tau * (/refl/convert F64 k2 + 0.125) / fn
+        c = /math/cos ang
+        s = /math/sin ang
+        xr = fft_re[k2]
+        xi = fft_im[k2]
+        fft_re[k2] <- xr * c + xi * s
+        fft_im[k2] <- xi * c - xr * s
+        k2 <- k2 + 1
+
+    ;; Exact symmetry unfolding for Vorbis IMDCT (verified max_err < 1e-10 vs spec cosine sum).
+    j = local USize 0
+    while j < n4.
+        r = /refl/convert F32 fft_re[j]
+        imv = /refl/convert F32 fft_im[j]
+        if 2 * j < n4.
+            out[3 * n4 + 2 * j] <- -r
+            out[3 * n4 - 1 - 2 * j] <- -r
+            out[n4 + 2 * j] <- imv
+            out[n4 - 1 - 2 * j] <- -imv
+        else
+            q = 2 * j - n4
+            out[q] <- r
+            out[n2 - 1 - q] <- -r
+            out[n2 + q] <- imv
+            out[n - 1 - q] <- imv
+        j <- j + 1
+    _ = n8
+
+private vorbisWindow = fun i: USize, half_len: USize -> F32.
+    s = /math/sin (/math/pi * (/refl/convert F64 i + 0.5) / /refl/convert F64 (2 * half_len))
+    /refl/convert F32 (/math/sin (/math/frac_pi_2 * s * s))
+
+;; Assemble logical Ogg packets from the first Vorbis bitstream in `bytes`, returning packets
+;; plus the final granule position for end-of-stream sample trimming.
+private OggPackets = fun R: Region -> Type.
+    newtype struct {
+        .packets: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .final_granule: I64 = -1
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            i = local USize 0
+            while i < self.packets.len ().
+                p = self.packets.getPtr i catch unreachable
+                p.deinit ()
+                i <- i + 1
+            self.packets.deinit ()
+
+private extractOggVorbisPackets = fun R: Region, bytes: str $Rb -> OggPackets R with [
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    res = local (OggPackets R){}
+    unwind defer res.deinit ()
+
+    have_serial = local false
+    target_serial = local U32 0
+    cur_pkt = local (/mem/ArrayList R U8).empty
+    defer cur_pkt.deinit ()
+    in_pkt = local false
+
+    pos = local USize 0
+    while pos + 27 <= bytes.len.
+        unless /mem/eql bytes[pos ..< (pos + 4)] "OggS".
+            ;; Resync forward one byte if trailing garbage exists after EOS.
+            when have_serial and res.packets.len () >= 3. break
+            pos <- pos + 1
+            continue
+
+        version = bytes[pos + 4]
+        when version != 0.
+            /ctrl/fail 'InvalidOgg "unsupported Ogg page version"
+        hdr_type = bytes[pos + 5]
+        granule = /instr/castWrap I64 (/bits/readLeU64 bytes (pos + 6))
+        serial = /bits/readLeU32 bytes (pos + 14)
+        num_segs = USize bytes[pos + 26]
+        seg_table_off = pos + 27
+        body_off = seg_table_off + num_segs
+        when body_off > bytes.len.
+            /ctrl/fail 'InvalidOgg "truncated Ogg page segment table"
+
+        ;; Calculate total page body length.
+        body_len = local USize 0
+        si = local USize 0
+        while si < num_segs.
+            body_len <- body_len + USize bytes[seg_table_off + si]
+            si <- si + 1
+        when body_off + body_len > bytes.len.
+            /ctrl/fail 'InvalidOgg "truncated Ogg page body"
+
+        ;; Lock onto the first Vorbis logical stream (BOS page starting with 0x01 "vorbis").
+        unless have_serial.
+            when
+                hdr_type band 0x02 != 0
+                body_len >= 7
+                bytes[body_off] == 1
+                /mem/eql bytes[(body_off + 1) ..< (body_off + 7)] "vorbis"
+            .
+                have_serial <- true
+                target_serial <- serial
+
+        when have_serial, serial == target_serial.
+            when granule >= 0.
+                res.final_granule <- granule
+            ;; If a page is not marked continuation, drop any incomplete stale packet.
+            when hdr_type band 0x01 == 0, in_pkt.
+                cur_pkt.clear ()
+                in_pkt <- false
+
+            off = local body_off
+            si2 = local USize 0
+            while si2 < num_segs.
+                seg_len = USize bytes[seg_table_off + si2]
+                when seg_len > 0.
+                    cur_pkt.appendSlice bytes[off ..< (off + seg_len)]
+                    in_pkt <- true
+                off <- off + seg_len
+                when seg_len < 255.
+                    ;; Packet terminates here.
+                    finished = local (/mem/ArrayList R U8).empty
+                    unwind defer finished.deinit ()
+                    finished.appendSlice (cur_pkt.slice ())
+                    res.packets.append finished
+                    cur_pkt.clear ()
+                    in_pkt <- false
+                si2 <- si2 + 1
+
+            when hdr_type band 0x04 != 0.
+                break
+
+        pos <- body_off + body_len
+
+    when not have_serial or res.packets.len () < 3.
+        /ctrl/fail 'InvalidOgg "no valid Ogg Vorbis logical bitstream found"
+    res
+
+;;; Decode an Ogg Vorbis I (`.ogg`) byte slice into normalized interleaved `F32` PCM (`1` or `2` channels).
+public decodeOgg = fun R: Region, bytes: str $Rb -> at/DecodedPcm R with [
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ogg = local extractOggVorbisPackets R bytes
+    defer ogg.deinit ()
+
+    ;; Parse Header 1: Identification packet.
+    p0 = (ogg.packets.getPtr 0 catch unreachable).slice ()
+    when p0.len < 30 or p0[0] != 1 or not /mem/eql p0[1 ..< 7] "vorbis".
+        /ctrl/fail 'InvalidVorbis "invalid Vorbis identification header"
+    ver = /bits/readLeU32 p0 7
+    when ver != 0.
+        /ctrl/fail 'InvalidVorbis "unsupported Vorbis version"
+    src_ch = U32 p0[11]
+    sample_rate = /bits/readLeU32 p0 12
+    bs_byte = p0[28]
+    bs0 = USize (U32 1 bshl U32 (bs_byte band 0x0F))
+    bs1 = USize (U32 1 bshl U32 ((bs_byte bshr 4) band 0x0F))
+    when src_ch == 0 or USize src_ch > max_vorbis_channels or sample_rate == 0.
+        /ctrl/fail 'InvalidVorbis "invalid Vorbis channel count or sample rate"
+    when bs0 < 64 or bs1 < bs0 or bs1 > max_blocksize or p0[29] band 1 == 0.
+        /ctrl/fail 'InvalidVorbis "invalid Vorbis blocksize or framing bit"
+
+    ;; Validate Header 2: Comment packet.
+    p1 = (ogg.packets.getPtr 1 catch unreachable).slice ()
+    when p1.len < 7 or p1[0] != 3 or not /mem/eql p1[1 ..< 7] "vorbis".
+        /ctrl/fail 'InvalidVorbis "invalid Vorbis comment header"
+
+    hdr = local (VorbisHeader R){
+        .channels = src_ch
+        .sample_rate = sample_rate
+        .bs0 = bs0
+        .bs1 = bs1
+    }
+    defer hdr.deinit ()
+
+    ;; Parse Header 3: Setup packet.
+    p2 = (ogg.packets.getPtr 2 catch unreachable).slice ()
+    parseSetupHeader R @hdr p2
+
+    ch = USize src_ch
+    out_ch = if ch == 1. USize 1 else USize 2
+    out = local (/mem/ArrayList R F32).empty
+    unwind defer out.deinit ()
+
+    ;; Reusable per-packet scratch buffers (allocated once for the whole stream).
+    spec_buf = local (/mem/ArrayList R F32).empty
+    defer spec_buf.deinit ()
+    spec_buf.resizeFill (ch * (bs1 bshr 1)) 0.0
+
+    floor_buf = local (/mem/ArrayList R F32).empty
+    defer floor_buf.deinit ()
+    floor_buf.resizeFill (ch * (bs1 bshr 1)) 0.0
+
+    time_buf = local (/mem/ArrayList R F32).empty
+    defer time_buf.deinit ()
+    time_buf.resizeFill (ch * bs1) 0.0
+
+    prev_buf = local (/mem/ArrayList R F32).empty
+    defer prev_buf.deinit ()
+    prev_buf.resizeFill (ch * bs1) 0.0
+
+    sub_buf = local (/mem/ArrayList R F32).empty
+    defer sub_buf.deinit ()
+    sub_buf.resizeFill (ch * (bs1 bshr 1)) 0.0
+
+    fft_re = local (/mem/ArrayList R F64).empty
+    defer fft_re.deinit ()
+    fft_re.resizeFill (bs1 bshr 2) 0.0
+
+    fft_im = local (/mem/ArrayList R F64).empty
+    defer fft_im.deinit ()
+    fft_im.resizeFill (bs1 bshr 2) 0.0
+
+    mode_bits = ilog (/instr/castWrap I32 (hdr.modes.len () - 1))
+    has_prev = local false
+    prev_n = local USize 0
+    total_frames = local USize 0
+
+    floor1_y = local [[I32 0] ** 66] ** 8
+    no_residue = local [false] ** 8
+    sub_skip = local [false] ** 8
+    sub_ch_map = local [USize 0] ** 8
+
+    pkt_idx = local USize 3
+    while pkt_idx < ogg.packets.len ().
+        pkt = (ogg.packets.getPtr pkt_idx catch unreachable).slice ()
+        pkt_idx <- pkt_idx + 1
+        when pkt.len == 0. continue
+
+        br = local (BitReader R).init pkt
+        ;; Audio packet flag must be 0.
+        when br.readBit () != 0. continue
+        mode_num = USize (br.readBits mode_bits)
+        when mode_num >= hdr.modes.len (). continue
+        modes_sl = hdr.modes.slice ()
+        mode = modes_sl[mode_num]
+        n = if mode.blockflag. bs1 else bs0
+        n2 = n bshr 1
+        prev_w_flag = if mode.blockflag. br.readBit () != 0 else false
+        next_w_flag = if mode.blockflag. br.readBit () != 0 else false
+        when br.eof. continue
+
+        mappings_sl = hdr.mappings.slice ()
+        mapping = mappings_sl[USize mode.mapping]
+        cbs = hdr.codebooks.slice ()
+        floors = hdr.floors.slice ()
+        residues = hdr.residues.slice ()
+        spec_sl = spec_buf.slice ()
+        floor_sl = floor_buf.slice ()
+        time_sl = time_buf.slice ()
+        prev_sl = prev_buf.slice ()
+        sub_sl = sub_buf.slice ()
+
+        ;; Clear spectrum and floor buffers for this block.
+        zi = local USize 0
+        while zi < ch * n2.
+            spec_sl[zi] <- 0.0
+            floor_sl[zi] <- 0.0
+            zi <- zi + 1
+
+        ;; Decode floors per channel.
+        c = local USize 0
+        while c < ch.
+            sm = USize mapping.mux[c]
+            fl_idx = USize mapping.submap_floor[sm]
+            if fl_idx < floors.len.
+                match floors[fl_idx].
+                    .floor0 f0 => do
+                        f0_loc = local f0
+                        ok = decodeAndSynthesizeFloor0 @f0_loc cbs @br floor_sl[(c * n2) ..< ((c + 1) * n2)]
+                        no_residue[c] <- not ok
+                    .floor1 f1 => do
+                        f1_loc = local f1
+                        ok = decodeFloor1 @f1_loc cbs @br floor1_y[c][..]
+                        no_residue[c] <- not ok
+            else
+                no_residue[c] <- true
+            c <- c + 1
+
+        ;; Propagate nonzero floor status across coupled channel pairs.
+        ci = local USize 0
+        while ci < USize mapping.coupling_steps.
+            mag = USize mapping.couplings[ci].magnitude
+            ang = USize mapping.couplings[ci].angle
+            when not no_residue[mag] or not no_residue[ang].
+                no_residue[mag] <- false
+                no_residue[ang] <- false
+            ci <- ci + 1
+
+        ;; Decode residue per submap.
+        sm_i = local USize 0
+        while sm_i < USize mapping.submaps.
+            ch_in_sm = local USize 0
+            c2 = local USize 0
+            while c2 < ch.
+                when USize mapping.mux[c2] == sm_i.
+                    sub_skip[ch_in_sm] <- no_residue[c2]
+                    sub_ch_map[ch_in_sm] <- c2
+                    ch_in_sm <- ch_in_sm + 1
+                c2 <- c2 + 1
+            when ch_in_sm > 0.
+                sz = ch_in_sm * n2
+                z2 = local USize 0
+                while z2 < sz.
+                    sub_sl[z2] <- 0.0
+                    z2 <- z2 + 1
+                r_idx = USize mapping.submap_residue[sm_i]
+                when r_idx < residues.len.
+                    r_loc = local residues[r_idx]
+                    decodeResidue R @r_loc cbs @br sub_sl[0 ..< sz] ch_in_sm n2 sub_skip[0 ..< ch_in_sm]
+                    sc = local USize 0
+                    while sc < ch_in_sm.
+                        dst_c = sub_ch_map[sc]
+                        k = local USize 0
+                        while k < n2.
+                            spec_sl[dst_c * n2 + k] <- sub_sl[sc * n2 + k]
+                            k <- k + 1
+                        sc <- sc + 1
+            sm_i <- sm_i + 1
+
+        ;; Inverse channel coupling in reverse order.
+        ci_rev = local USize mapping.coupling_steps
+        while ci_rev > 0.
+            ci_rev <- ci_rev - 1
+            mag = USize mapping.couplings[ci_rev].magnitude
+            ang = USize mapping.couplings[ci_rev].angle
+            k = local USize 0
+            while k < n2.
+                m = spec_sl[mag * n2 + k]
+                a = spec_sl[ang * n2 + k]
+                if m > 0.0.
+                    if a > 0.0.
+                        spec_sl[ang * n2 + k] <- m - a
+                    else
+                        spec_sl[ang * n2 + k] <- m
+                        spec_sl[mag * n2 + k] <- m + a
+                else
+                    if a > 0.0.
+                        spec_sl[ang * n2 + k] <- m + a
+                    else
+                        spec_sl[ang * n2 + k] <- m
+                        spec_sl[mag * n2 + k] <- m - a
+                k <- k + 1
+
+        ;; Synthesize Floor 1 curves, dot-product with residue, apply IMDCT and window.
+        left_w = if mode.blockflag and prev_w_flag. bs1 bshr 1 else bs0 bshr 1
+        right_w = if mode.blockflag and next_w_flag. bs1 bshr 1 else bs0 bshr 1
+        left_start = (n bshr 2) - (left_w bshr 1)
+        left_end = left_start + left_w
+        right_start = (3 * n bshr 2) - (right_w bshr 1)
+        right_end = right_start + right_w
+
+        c3 = local USize 0
+        while c3 < ch.
+            if no_residue[c3].
+                zi3 = local USize 0
+                while zi3 < n.
+                    time_sl[c3 * n + zi3] <- 0.0
+                    zi3 <- zi3 + 1
+            else
+                sm3 = USize mapping.mux[c3]
+                fl_idx3 = USize mapping.submap_floor[sm3]
+                when fl_idx3 < floors.len.
+                    match floors[fl_idx3].
+                        .floor1 f1 => do
+                            f1_loc = local f1
+                            synthesizeFloor1 @f1_loc floor1_y[c3][..] floor_sl[(c3 * n2) ..< ((c3 + 1) * n2)]
+                        .floor0 _ => ()
+                k = local USize 0
+                while k < n2.
+                    spec_sl[c3 * n2 + k] <- spec_sl[c3 * n2 + k] * floor_sl[c3 * n2 + k]
+                    k <- k + 1
+
+                imdctVorbis
+                    spec_sl[(c3 * n2) ..< ((c3 + 1) * n2)]
+                    time_sl[(c3 * n) ..< ((c3 + 1) * n)]
+                    (fft_re.slice ())
+                    (fft_im.slice ())
+                    n
+
+                ;; Apply Vorbis left/right window envelope in-place.
+                tbase = c3 * n
+                wi = local USize 0
+                while wi < left_start.
+                    time_sl[tbase + wi] <- 0.0
+                    wi <- wi + 1
+                while wi < left_end.
+                    time_sl[tbase + wi] <- time_sl[tbase + wi] * vorbisWindow (wi - left_start) left_w
+                    wi <- wi + 1
+                wi <- right_start
+                while wi < right_end.
+                    time_sl[tbase + wi] <- time_sl[tbase + wi] * vorbisWindow (right_end - 1 - wi) right_w
+                    wi <- wi + 1
+                while wi < n.
+                    time_sl[tbase + wi] <- 0.0
+                    wi <- wi + 1
+            c3 <- c3 + 1
+
+        ;; Overlap-add previous block's right half with current block's left half (aligned at window centers).
+        when has_prev.
+            emit_n = (prev_n + n) bshr 2
+            prev_half = prev_n bshr 1
+            cur_half = n bshr 1
+            prev_q = prev_n bshr 2
+            cur_q = n bshr 2
+
+            fi = local USize 0
+            while fi < emit_n.
+                p_valid = fi < prev_half
+                c_signed = /instr/castWrap I64 fi + /instr/castWrap I64 cur_q - /instr/castWrap I64 prev_q
+                c_valid = c_signed >= 0 and /instr/castWrap USize c_signed < cur_half
+                if out_ch == 1.
+                    s = local F32 0.0
+                    when p_valid. s <- s + prev_sl[prev_half + fi]
+                    when c_valid. s <- s + time_sl[/instr/castWrap USize c_signed]
+                    out.append s
+                else
+                    s0 = local F32 0.0
+                    s1 = local F32 0.0
+                    when p_valid.
+                        s0 <- s0 + prev_sl[prev_half + fi]
+                        s1 <- s1 + prev_sl[prev_n + prev_half + fi]
+                    when c_valid.
+                        ci_u = /instr/castWrap USize c_signed
+                        s0 <- s0 + time_sl[ci_u]
+                        s1 <- s1 + time_sl[n + ci_u]
+                    out.append s0
+                    out.append s1
+                fi <- fi + 1
+            total_frames <- total_frames + emit_n
+
+        ;; Save current block as previous for the next overlap-add.
+        cp = local USize 0
+        while cp < ch * n.
+            prev_sl[cp] <- time_sl[cp]
+            cp <- cp + 1
+        prev_n <- n
+        has_prev <- true
+
+    ;; Trim trailing samples beyond the stream's final Ogg granule position.
+    when ogg.final_granule > 0, /instr/castWrap USize ogg.final_granule < total_frames.
+        total_frames <- /instr/castWrap USize ogg.final_granule
+        out.truncate (total_frames * out_ch)
+
+    (at/DecodedPcm R){
+        .samples = out
+        .sample_rate = sample_rate
+        .channels = /instr/castWrap U32 out_ch
+        .frame_count = /instr/castWrap U32 total_frames
+    }

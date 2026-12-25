@@ -32,6 +32,8 @@ const stdDir = path.join(repoRoot, "base");
 const webOutDir = path.join(groutDir, "tess-out/web-host");
 const demoWasmPath = path.join(webOutDir, "demo_mod.wasm");
 const uiDemoWasmPath = path.join(webOutDir, "ui_demo_mod.wasm");
+const audioMixerWasmPath = path.join(webOutDir, "grout_audio_mixer.wasm");
+const audioDemoWasmPath = path.join(webOutDir, "audio_demo_mod.wasm");
 const nagaWasmPath = path.join(webOutDir, "naga.wasm");
 
 function resolveTessBin() {
@@ -389,4 +391,72 @@ test("WebGl2GfxHost fallback runs both demo_mod.wasm and ui_demo_mod.wasm end-to
   glHandlers.setScissorRect(0, 0, 0, 0);
   glHandlers.draw(6, 0, 0, 0);
   uiHost.unload();
+});
+
+test("audio_demo_mod.wasm drives grout_audio_mixer.wasm via grout.audio with WAV, streaming QOA, 3D panning, and policy denial", async () => {
+  const nagaBytes = fs.readFileSync(nagaWasmPath);
+  const mixerBytes = fs.readFileSync(audioMixerWasmPath);
+  const demoBytes = fs.readFileSync(audioDemoWasmPath);
+
+  const abi = readAbiManifest(demoBytes);
+  assert.ok(abi, "Expected embedded tess.abi manifest on audio_demo_mod.wasm");
+  assert.ok(
+    (abi.capabilities ?? []).some((c) => c.abi_name === "grout.audio"),
+    "Expected audio_demo_mod.wasm to declare grout.audio capability",
+  );
+
+  // Policy denial: denying grout.audio must reject instantiation.
+  const deniedHost = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    audioMixerUrlOrBytes: mixerBytes,
+    headlessAudio: true,
+  });
+  await assert.rejects(
+    () => deniedHost.loadMod(demoBytes, { ownerId: 401, envOptions: { denyCaps: ["grout.audio"] } }),
+    /grout\.audio|denied/i,
+  );
+
+  // Full host: load synthesized WAV + QOA clips, trigger hard-right 3D QOA and hard-left WAV chime.
+  const host = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    audioMixerUrlOrBytes: mixerBytes,
+    headlessAudio: true,
+  });
+  await host.loadMod(demoBytes, { ownerId: 402 });
+
+  const chimeClip = host.guest.exports.audio_chime_clip() >>> 0;
+  const qoaClip = host.guest.exports.audio_qoa_clip() >>> 0;
+  const oggClip = host.guest.exports.audio_ogg_clip() >>> 0;
+  assert.ok(chimeClip > 0, `Expected valid WAV ClipId > 0, got ${chimeClip}`);
+  assert.ok(qoaClip > 0, `Expected valid QOA ClipId > 0, got ${qoaClip}`);
+  assert.ok(oggClip > 0, `Expected valid Ogg Vorbis ClipId > 0, got ${oggClip}`);
+
+  // Play 3D streaming QOA to the hard right (+X).
+  const v3d = host.guest.exports.trigger_spatial_qoa(5.0, 0.0, 0.0) >>> 0;
+  assert.ok(v3d > 0, `Expected valid 3D VoiceId > 0, got ${v3d}`);
+  const pcmRight = host.audio.renderFrames(512);
+  let rmsL = 0;
+  let rmsR = 0;
+  for (let i = 0; i < 512; i++) {
+    rmsL += pcmRight[i * 2] * pcmRight[i * 2];
+    rmsR += pcmRight[i * 2 + 1] * pcmRight[i * 2 + 1];
+  }
+  rmsL = Math.sqrt(rmsL / 512);
+  rmsR = Math.sqrt(rmsR / 512);
+  assert.ok(rmsR > 0.02, `Expected audible right channel from 3D QOA voice, got ${rmsR}`);
+  assert.ok(rmsR > rmsL * 10, `Expected right channel >> left channel (${rmsR} vs ${rmsL})`);
+
+  // Play hard-left 2D WAV chime and verify left channel activates cleanly.
+  const vChime = host.guest.exports.trigger_chime(-1.0) >>> 0;
+  assert.ok(vChime > 0, `Expected valid 2D chime VoiceId > 0, got ${vChime}`);
+  const pcmLeft = host.audio.renderFrames(512);
+  let chimeL = 0;
+  for (let i = 0; i < 512; i++) {
+    chimeL += pcmLeft[i * 2] * pcmLeft[i * 2];
+  }
+  chimeL = Math.sqrt(chimeL / 512);
+  assert.ok(chimeL > 0.05, `Expected audible left channel from WAV chime, got ${chimeL}`);
+  assert.equal(host.guest.exports.audio_trigger_count() >>> 0, 2);
+
+  host.unload();
 });

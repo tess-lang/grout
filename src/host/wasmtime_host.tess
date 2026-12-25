@@ -17,6 +17,7 @@ Mod = ~/mod
 Reload = ~/reload
 Asset = ~/asset
 Win = ~/window
+Audio = ~/audio
 
 EntityId = Ecs/EntityId
 WorldId = Ecs/WorldId
@@ -80,6 +81,7 @@ public baseModPolicy = fun -> /ext/PolicySpec 'C with [
     p.allowMemory "grout" "ecs" .read_write null
     p.denyCap "grout.input" "mod lacks input capability"
     p.denyCap "grout.gfx" "mod lacks gfx capability"
+    p.denyCap "grout.audio" "mod lacks audio capability"
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting core ECS/events/time plus `"grout.input"` while denying GPU access.
@@ -99,6 +101,7 @@ public inputModPolicy = fun -> /ext/PolicySpec 'C with [
     p.allow_tess_hook <- true
     p.allowMemory "grout" "ecs" .read_write null
     p.denyCap "grout.gfx" "mod lacks gfx capability"
+    p.denyCap "grout.audio" "mod lacks audio capability"
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting all standard Layer 2 capabilities (ECS, events, time, input, window, gfx, mod).
@@ -116,6 +119,7 @@ public fullHostPolicy = fun -> /ext/PolicySpec 'C with [
     p.allowCap "grout.input"
     p.allowCap "grout.gfx"
     p.allowCap "grout.window"
+    p.allowCap "grout.audio"
     p.allowCap "grout.mod"
     p.allow_tess_hook <- true
     p.allowMemory "grout" "ecs" .read_write null
@@ -196,6 +200,8 @@ public WasmHostContext = newtype struct {
     .time: ptr 'C FrameTime
     ;;; Active portable keyboard/mouse input state.
     .input: ptr 'C InputState
+    ;;; Optional host-owned audio engine bridged onto `"grout.audio"` when permitted by policy.
+    .audio: opt ptr 'C (Audio/AudioEngine 'C) = null
     ;;; Optional Layer 3 hook to attach custom capabilities during `EnvBuilder` setup.
     .extra_env_fn: opt ExtraEnvConfigFn = null
     ;;; Opaque user pointer forwarded to `extra_env_fn`.
@@ -395,6 +401,10 @@ private argI32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> I32 with 
 private argU64 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> U64 with [/mem/Read 'C].
     a = args orelse unreachable
     WRT/asU64 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
+
+private argF32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> F32 with [/mem/Read 'C].
+    a = args orelse unreachable
+    WRT/asF32 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
 
 private setResAt = fun results: opt ptr 'C buffer WT/TessVal, idx: USize, v: WRT/WasmVal -> () with [/mem/Write 'C].
     when results is val r.
@@ -975,6 +985,193 @@ private cbInputCharAt : WT/TessHostCallback = fun env, caller, args, _na, res, _
     runCb env caller eb ec el fun hctx.
         setResAt res 0 (WRT/valU32 (hctx.input.charAt (argU32 args 0)))
 
+;; "grout.audio" host callbacks
+
+private cbAudioLoadWav : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        cid = match hctx.audio.
+            val ae => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                ae.loadWavBytesAtomic bytes catch Audio/ClipId.invalid
+            null => Audio/ClipId.invalid
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbAudioLoadQoa : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        cid = match hctx.audio.
+            val ae => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                ae.loadQoaBytesAtomic bytes catch Audio/ClipId.invalid
+            null => Audio/ClipId.invalid
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbAudioLoadOgg : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        cid = match hctx.audio.
+            val ae => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                ae.loadOggBytesAtomic bytes catch Audio/ClipId.invalid
+            null => Audio/ClipId.invalid
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbAudioLoadPcmF32 : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        cid = match hctx.audio.
+            val ae => do
+                ptr_off = argU32 args 0
+                elem_len = argU32 args 1
+                sr = argU32 args 2
+                ch = argU32 args 3
+                bytes = readCallerMem0 caller ptr_off (elem_len * 4)
+                n = USize elem_len
+                tmp = local (/mem/ArrayList 'C F32).empty
+                defer tmp.deinit ()
+                tmp.ensureCapacity n
+                i = local USize 0
+                while i < n.
+                    raw = /bits/readLeU32 bytes (i * 4)
+                    tmp.append (/refl/bitCast F32 raw)
+                    i <- i + 1
+                ae.loadPcmF32Atomic (tmp.slice ()) sr ch catch Audio/ClipId.invalid
+            null => Audio/ClipId.invalid
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbAudioUnloadClip : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            ae.unloadClipAtomic (Audio/ClipId (argU32 args 0)) catch ()
+
+private cbAudioPlay : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        vid = match hctx.audio.
+            val ae => ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) Audio/PlayParams{
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
+                .gain = argF32 args 2
+                .pitch = argF32 args 3
+                .pan = argF32 args 4
+                .looping = argU32 args 5 != 0
+            }
+            null => Audio/VoiceId.invalid
+        setResAt res 0 (WRT/valU32 (vid.raw ()))
+
+private cbAudioPlay3D : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        vid = match hctx.audio.
+            val ae => ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) Audio/PlayParams{
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
+                .gain = argF32 args 2
+                .pitch = argF32 args 3
+                .looping = argU32 args 4 != 0
+                .spatial = true
+                .pos = [argF32 args 5, argF32 args 6, argF32 args 7]
+                .ref_distance = argF32 args 8
+                .max_distance = argF32 args 9
+            }
+            null => Audio/VoiceId.invalid
+        setResAt res 0 (WRT/valU32 (vid.raw ()))
+
+private cbAudioStop : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.stop_voice {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .fade_out_sec = argF32 args 1
+            })
+
+private cbAudioSetVoicePaused : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_paused {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .paused = argU32 args 1 != 0
+            })
+
+private cbAudioSetVoiceGain : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_gain {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .gain = argF32 args 1
+                .ramp_sec = argF32 args 2
+            })
+
+private cbAudioSetVoicePitch : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_pitch {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .pitch = argF32 args 1
+            })
+
+private cbAudioSetVoicePan : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_pan {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .pan = argF32 args 1
+            })
+
+private cbAudioSetVoicePos : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_pos {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .pos = [argF32 args 1, argF32 args 2, argF32 args 3]
+            })
+
+private cbAudioIsVoicePlaying : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.audio.
+            val ae => (ae.mixerPtr ()).isVoiceActive (Audio/VoiceId (argU32 args 0))
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbAudioSetBusGain : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_bus_gain {
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 0))
+                .gain = argF32 args 1
+                .ramp_sec = argF32 args 2
+            })
+
+private cbAudioSetBusMuted : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_bus_mute {
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 0))
+                .muted = argU32 args 1 != 0
+            })
+
+private cbAudioSetBusLowpass : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_bus_lowpass {
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 0))
+                .cutoff_hz = argF32 args 1
+            })
+
+private cbAudioSetListener3D : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_listener Audio/Listener3D{
+                .pos = [argF32 args 0, argF32 args 1, argF32 args 2]
+                .forward = [argF32 args 3, argF32 args 4, argF32 args 5]
+                .up = [argF32 args 6, argF32 args 7, argF32 args 8]
+            })
+
+private cbAudioStopAll : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.stop_all (argF32 args 0))
+
+private cbAudioSampleRate : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        sr = match hctx.audio.
+            val ae => ae.sampleRate ()
+            null => U32 48000
+        setResAt res 0 (WRT/valU32 sr)
+
 private resolvePolicySpec = fun
     hctx: ptr 'C WasmHostContext
     mod_id: str $Rm
@@ -1124,6 +1321,40 @@ public configureGroutEnv = fun
         env.provideFunc "grout.input" "scrollY" ek r_f32[0 ..< 1] cbInputScrollY env_p
         env.provideFunc "grout.input" "charCount" ek p_i32[0 ..< 1] cbInputCharCount env_p
         env.provideFunc "grout.input" "charAt" p_i32[0 ..< 1] p_i32[0 ..< 1] cbInputCharAt env_p
+
+    ;; "grout.audio"
+    when isCapPermitted policy "grout.audio".
+        a_i32 = local [k_i32]
+        a_f32 = local [k_f32]
+        a_2i32 = local [k_i32, k_i32]
+        a_4i32 = local [k_i32, k_i32, k_i32, k_i32]
+        a_i32_f32 = local [k_i32, k_f32]
+        a_i32_2f32 = local [k_i32, k_f32, k_f32]
+        a_i32_3f32 = local [k_i32, k_f32, k_f32, k_f32]
+        a_play = local [k_i32, k_i32, k_f32, k_f32, k_f32, k_i32]
+        a_play3d = local [k_i32, k_i32, k_f32, k_f32, k_i32, k_f32, k_f32, k_f32, k_f32, k_f32]
+        a_9f32 = local [k_f32, k_f32, k_f32, k_f32, k_f32, k_f32, k_f32, k_f32, k_f32]
+
+        env.provideFunc "grout.audio" "loadWavBytes" a_2i32[..] a_i32[..] cbAudioLoadWav env_p
+        env.provideFunc "grout.audio" "loadQoaBytes" a_2i32[..] a_i32[..] cbAudioLoadQoa env_p
+        env.provideFunc "grout.audio" "loadOggBytes" a_2i32[..] a_i32[..] cbAudioLoadOgg env_p
+        env.provideFunc "grout.audio" "loadPcmF32" a_4i32[..] a_i32[..] cbAudioLoadPcmF32 env_p
+        env.provideFunc "grout.audio" "unloadClip" a_i32[..] ek cbAudioUnloadClip env_p
+        env.provideFunc "grout.audio" "play" a_play[..] a_i32[..] cbAudioPlay env_p
+        env.provideFunc "grout.audio" "play3D" a_play3d[..] a_i32[..] cbAudioPlay3D env_p
+        env.provideFunc "grout.audio" "stop" a_i32_f32[..] ek cbAudioStop env_p
+        env.provideFunc "grout.audio" "setVoicePaused" a_2i32[..] ek cbAudioSetVoicePaused env_p
+        env.provideFunc "grout.audio" "setVoiceGain" a_i32_2f32[..] ek cbAudioSetVoiceGain env_p
+        env.provideFunc "grout.audio" "setVoicePitch" a_i32_f32[..] ek cbAudioSetVoicePitch env_p
+        env.provideFunc "grout.audio" "setVoicePan" a_i32_f32[..] ek cbAudioSetVoicePan env_p
+        env.provideFunc "grout.audio" "setVoicePosition" a_i32_3f32[..] ek cbAudioSetVoicePos env_p
+        env.provideFunc "grout.audio" "isVoicePlaying" a_i32[..] a_i32[..] cbAudioIsVoicePlaying env_p
+        env.provideFunc "grout.audio" "setBusGain" a_i32_2f32[..] ek cbAudioSetBusGain env_p
+        env.provideFunc "grout.audio" "setBusMuted" a_2i32[..] ek cbAudioSetBusMuted env_p
+        env.provideFunc "grout.audio" "setBusLowpass" a_i32_f32[..] ek cbAudioSetBusLowpass env_p
+        env.provideFunc "grout.audio" "setListener3D" a_9f32[..] ek cbAudioSetListener3D env_p
+        env.provideFunc "grout.audio" "stopAll" a_f32[..] ek cbAudioStopAll env_p
+        env.provideFunc "grout.audio" "sampleRate" ek a_i32[..] cbAudioSampleRate env_p
 
     ;; Optional Layer 3 engine capabilities (e.g. Mosaic's `"mosaic.render"`).
     when hctx.extra_env_fn is val hook_fn.
