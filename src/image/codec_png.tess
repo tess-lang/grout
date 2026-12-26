@@ -1,0 +1,673 @@
+;;; Freestanding pure-Tess PNG (RFC 2083) decoder and encoder for `/grout/image`.
+;;;
+;;; Uses `/compress` for IEEE CRC-32 chunk verification, RFC 1950 zlib, and RFC 1951 DEFLATE.
+;;; Decodes all 5 PNG color types (`0`, `2`, `3`, `4`, `6`), bit depths `1`/`2`/`4`/`8`/`16`,
+;;; all 5 scanline filters, non-interlaced and Adam7 interlaced images, and `PLTE`/`tRNS`/`sRGB`/`gAMA`.
+;;; Encodes 8-bit and 16-bit grayscale, RGB, and RGBA images with adaptive per-row filter selection.
+
+it = ~/image/types
+
+private png_sig : array 8 U8 = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+private adam7_x_start : array 7 USize = [0, 4, 0, 2, 0, 1, 0]
+private adam7_y_start : array 7 USize = [0, 0, 4, 0, 2, 0, 1]
+private adam7_x_step : array 7 USize = [8, 8, 4, 4, 2, 2, 1]
+private adam7_y_step : array 7 USize = [8, 8, 8, 4, 4, 2, 2]
+
+;;; Fast magic-byte probe returning `true` when `bytes` begins with the 8-byte PNG signature.
+public probePng = fun bytes: str $R -> Bool with [/mem/Read R].
+    when bytes.len < 33. return false
+    i = local USize 0
+    while i < 8.
+        when bytes[i] != png_sig[i]. return false
+        i <- i + 1
+    true
+
+private paethPredictor = fun a: I32, b: I32, c: I32 -> U8.
+    p = a + b - c
+    pa = if p >= a. p - a else a - p
+    pb = if p >= b. p - b else b - p
+    pc = if p >= c. p - c else c - p
+    if pa <= pb and pa <= pc. /instr/castWrap U8 a
+    else if pb <= pc. /instr/castWrap U8 b
+    else /instr/castWrap U8 c
+
+private pngChannelCount = fun color_type: U8 -> USize.
+    if color_type == 0. 1
+    else if color_type == 2. 3
+    else if color_type == 3. 1
+    else if color_type == 4. 2
+    else if color_type == 6. 4
+    else 0
+
+private isValidPngDepth = fun color_type: U8, bit_depth: U8 -> Bool.
+    if color_type == 3.
+        bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8
+    else if color_type == 0.
+        bit_depth == 1 or bit_depth == 2 or bit_depth == 4 or bit_depth == 8 or bit_depth == 16
+    else if color_type == 2 or color_type == 4 or color_type == 6.
+        bit_depth == 8 or bit_depth == 16
+    else
+        false
+
+private decodedFormatForPng = fun color_type: U8, bit_depth: U8, has_trns: Bool -> it/PixelFormat.
+    if color_type == 0.
+        if has_trns.
+            if bit_depth == 16. .rgba16_unorm else .rgba8_unorm
+        else if bit_depth == 16.
+            .r16_unorm
+        else
+            .r8_unorm
+    else if color_type == 2.
+        if bit_depth == 16.
+            .rgba16_unorm
+        else if has_trns.
+            .rgba8_unorm
+        else
+            .rgb8_unorm
+    else if color_type == 3.
+        if has_trns. .rgba8_unorm else .rgb8_unorm
+    else if color_type == 4.
+        if bit_depth == 16. .rgba16_unorm else .rgba8_unorm
+    else
+        if bit_depth == 16. .rgba16_unorm else .rgba8_unorm
+
+;;; Parse PNG header metadata (`IHDR`, `tRNS`, `sRGB`, `gAMA`) without decompressing `IDAT`.
+public probePngInfo = fun bytes: str $R -> it/ImageInfo with [/mem/Read R, /ctrl/Err].
+    unless probePng bytes.
+        /ctrl/fail 'InvalidPng "missing 8-byte PNG signature"
+
+    width = local U32 0
+    height = local U32 0
+    bit_depth = local U8 0
+    color_type = local U8 0
+    have_ihdr = local false
+    has_trns = local false
+    cs = local it/ColorSpace .srgb
+
+    pos = local USize 8
+    while pos + 12 <= bytes.len.
+        chunk_len = USize (/bits/readBeU32 bytes pos)
+        ctype = /bits/readBeU32 bytes (pos + 4)
+        cstart = pos + 8
+        when cstart + chunk_len + 4 > bytes.len.
+            /ctrl/fail 'InvalidPng "truncated PNG chunk"
+        if ctype == 0x49484452.
+            when chunk_len != 13.
+                /ctrl/fail 'InvalidPng "PNG IHDR chunk must be 13 bytes"
+            width <- /bits/readBeU32 bytes cstart
+            height <- /bits/readBeU32 bytes (cstart + 4)
+            bit_depth <- bytes[cstart + 8]
+            color_type <- bytes[cstart + 9]
+            comp = bytes[cstart + 10]
+            filt = bytes[cstart + 11]
+            interlace = bytes[cstart + 12]
+            when width == 0 or height == 0 or width > it/max_image_dim or height > it/max_image_dim.
+                /ctrl/fail 'InvalidPng "invalid PNG dimensions"
+            when comp != 0 or filt != 0 or interlace > 1.
+                /ctrl/fail 'InvalidPng "unsupported PNG compression, filter, or interlace method"
+            unless isValidPngDepth color_type bit_depth.
+                /ctrl/fail 'InvalidPng "invalid PNG color type / bit depth combination"
+            have_ihdr <- true
+        else if ctype == 0x74524E53.
+            has_trns <- true
+        else if ctype == 0x73524742.
+            cs <- .srgb
+        else if ctype == 0x67414D41 and chunk_len == 4.
+            gama = /bits/readBeU32 bytes cstart
+            when gama >= 99500 and gama <= 100500.
+                cs <- .linear
+        else when ctype == 0x49444154 or ctype == 0x49454E44.
+            break
+        pos <- cstart + chunk_len + 4
+
+    unless have_ihdr.
+        /ctrl/fail 'InvalidPng "PNG missing IHDR chunk"
+    fmt = decodedFormatForPng color_type bit_depth has_trns
+    alpha_m: it/AlphaMode = if fmt == .rgba8_unorm or fmt == .rgba16_unorm. .straight else .opaque
+    it/ImageInfo{
+        .width = width
+        .height = height
+        .depth = 1
+        .mip_levels = 1
+        .array_layers = 1
+        .face_count = 1
+        .kind = .tex_2d
+        .format = fmt
+        .color_space = cs
+        .alpha_mode = alpha_m
+    }
+
+private unfilterPass = fun
+    raw: str $Rr
+    raw_off: USize
+    recon: str $Ro
+    ph: USize
+    row_bytes: USize
+    bpp: USize
+-> () with [/mem/Read Rr, /mem/ReadWrite Ro, /ctrl/Err].
+    y = local USize 0
+    while y < ph.
+        src_row = raw_off + y * (1 + row_bytes)
+        ftype = raw[src_row]
+        dst_row = y * row_bytes
+        x = local USize 0
+        while x < row_bytes.
+            v = I32 raw[src_row + 1 + x]
+            a = if x >= bpp. I32 recon[dst_row + x - bpp] else I32 0
+            b = if y > 0. I32 recon[dst_row - row_bytes + x] else I32 0
+            c = if x >= bpp and y > 0. I32 recon[dst_row - row_bytes + x - bpp] else I32 0
+            res: U8 = if ftype == 0. /instr/castWrap U8 v
+                else if ftype == 1. /instr/castWrap U8 ((v + a) band 0xFF)
+                else if ftype == 2. /instr/castWrap U8 ((v + b) band 0xFF)
+                else if ftype == 3. /instr/castWrap U8 ((v + ((a + b) bshr 1)) band 0xFF)
+                else if ftype == 4. /instr/castWrap U8 ((v + I32 (paethPredictor a b c)) band 0xFF)
+                else /ctrl/fail 'InvalidPng "unknown PNG scanline filter type"
+            recon[dst_row + x] <- res
+            x <- x + 1
+        y <- y + 1
+
+private unpackSubByte = fun row: str $R, x: USize, bit_depth: U8 -> U16 with [/mem/Read R].
+    ppb = USize 8 / USize bit_depth
+    byte_v = row[x / ppb]
+    shift = USize (8 - bit_depth) - (x % ppb) * USize bit_depth
+    mask = (U16 1 bshl U16 bit_depth) - 1
+    (U16 byte_v bshr /instr/castWrap U16 shift) band mask
+
+private writeDecodedPixel = fun
+    dst: str $Rd
+    dst_px_idx: USize
+    out_fmt: it/PixelFormat
+    r16: U16
+    g16: U16
+    b16: U16
+    a16: U16
+-> () with [/mem/Write Rd].
+    match out_fmt.
+        .r8_unorm => do
+            dst[dst_px_idx] <- /instr/castWrap U8 (r16 bshr 8)
+        .rgb8_unorm => do
+            o = dst_px_idx * 3
+            dst[o] <- /instr/castWrap U8 (r16 bshr 8)
+            dst[o + 1] <- /instr/castWrap U8 (g16 bshr 8)
+            dst[o + 2] <- /instr/castWrap U8 (b16 bshr 8)
+        .rgba8_unorm => do
+            o = dst_px_idx * 4
+            dst[o] <- /instr/castWrap U8 (r16 bshr 8)
+            dst[o + 1] <- /instr/castWrap U8 (g16 bshr 8)
+            dst[o + 2] <- /instr/castWrap U8 (b16 bshr 8)
+            dst[o + 3] <- /instr/castWrap U8 (a16 bshr 8)
+        .r16_unorm => do
+            /bits/writeLeU16 dst (dst_px_idx * 2) r16
+        .rgba16_unorm => do
+            o = dst_px_idx * 8
+            /bits/writeLeU16 dst o r16
+            /bits/writeLeU16 dst (o + 2) g16
+            /bits/writeLeU16 dst (o + 4) b16
+            /bits/writeLeU16 dst (o + 6) a16
+        _ => ()
+
+private expandU8ToU16 = fun v: U8 -> U16.
+    (U16 v bshl 8) bor U16 v
+
+private scatterPassPixels = fun
+    recon: str $Rr
+    row_bytes: USize
+    pw: USize
+    ph: USize
+    x_start: USize
+    y_start: USize
+    x_step: USize
+    y_step: USize
+    img_w: USize
+    color_type: U8
+    bit_depth: U8
+    palette: ptr $Rp array 768 U8
+    palette_entries: USize
+    trns_alpha: ptr $Rt array 256 U8
+    has_trns_key: Bool
+    trns_r: U16
+    trns_g: U16
+    trns_b: U16
+    out_fmt: it/PixelFormat
+    dst: str $Rd
+-> () with [/mem/Read Rr, /mem/Read Rp, /mem/Read Rt, /mem/Write Rd].
+    y = local USize 0
+    while y < ph.
+        srow = y * row_bytes
+        row_sl = recon[srow ..< srow + row_bytes]
+        dy = y_start + y * y_step
+        x = local USize 0
+        while x < pw.
+            dx = x_start + x * x_step
+            r16 = local U16 0
+            g16 = local U16 0
+            b16 = local U16 0
+            a16 = local U16 65535
+
+            if color_type == 6.
+                if bit_depth == 8.
+                    o = x * 4
+                    r16 <- expandU8ToU16 row_sl[o]
+                    g16 <- expandU8ToU16 row_sl[o + 1]
+                    b16 <- expandU8ToU16 row_sl[o + 2]
+                    a16 <- expandU8ToU16 row_sl[o + 3]
+                else
+                    o = x * 8
+                    r16 <- /bits/readBeU16 row_sl o
+                    g16 <- /bits/readBeU16 row_sl (o + 2)
+                    b16 <- /bits/readBeU16 row_sl (o + 4)
+                    a16 <- /bits/readBeU16 row_sl (o + 6)
+            else if color_type == 2.
+                if bit_depth == 8.
+                    o = x * 3
+                    rv = row_sl[o]
+                    gv = row_sl[o + 1]
+                    bv = row_sl[o + 2]
+                    r16 <- expandU8ToU16 rv
+                    g16 <- expandU8ToU16 gv
+                    b16 <- expandU8ToU16 bv
+                    when
+                        has_trns_key
+                        U16 rv == trns_r
+                        U16 gv == trns_g
+                        U16 bv == trns_b
+                    .
+                        a16 <- 0
+                else
+                    o = x * 6
+                    r16 <- /bits/readBeU16 row_sl o
+                    g16 <- /bits/readBeU16 row_sl (o + 2)
+                    b16 <- /bits/readBeU16 row_sl (o + 4)
+                    when has_trns_key and r16 == trns_r and g16 == trns_g and b16 == trns_b.
+                        a16 <- 0
+            else if color_type == 3.
+                idx = if bit_depth == 8. USize row_sl[x] else USize (unpackSubByte row_sl x bit_depth)
+                when idx < palette_entries.
+                    r16 <- expandU8ToU16 palette[idx * 3]
+                    g16 <- expandU8ToU16 palette[idx * 3 + 1]
+                    b16 <- expandU8ToU16 palette[idx * 3 + 2]
+                when idx < 256.
+                    a16 <- expandU8ToU16 trns_alpha[idx]
+            else if color_type == 4.
+                if bit_depth == 8.
+                    o = x * 2
+                    gv = expandU8ToU16 row_sl[o]
+                    r16 <- gv
+                    g16 <- gv
+                    b16 <- gv
+                    a16 <- expandU8ToU16 row_sl[o + 1]
+                else
+                    o = x * 4
+                    gv = /bits/readBeU16 row_sl o
+                    r16 <- gv
+                    g16 <- gv
+                    b16 <- gv
+                    a16 <- /bits/readBeU16 row_sl (o + 2)
+            else
+                ;; Grayscale (color_type == 0).
+                raw_v = if bit_depth == 8.
+                    U16 row_sl[x]
+                else if bit_depth == 16.
+                    /bits/readBeU16 row_sl (x * 2)
+                else
+                    unpackSubByte row_sl x bit_depth
+                gv16 = if bit_depth == 16.
+                    raw_v
+                else if bit_depth == 8.
+                    expandU8ToU16 (/instr/castWrap U8 raw_v)
+                else
+                    do
+                        max_v = (U32 1 bshl U32 bit_depth) - 1
+                        gv8 = /instr/castWrap U8 ((U32 raw_v * 255 + (max_v bshr 1)) / max_v)
+                        expandU8ToU16 gv8
+                r16 <- gv16
+                g16 <- gv16
+                b16 <- gv16
+                when has_trns_key and raw_v == trns_r.
+                    a16 <- 0
+
+            writeDecodedPixel dst (dy * img_w + dx) out_fmt r16 g16 b16 a16
+            x <- x + 1
+        y <- y + 1
+
+;;; Decode a PNG byte slice into a straight-alpha `Image R`.
+public decodePng = fun R: Region, bytes: str $Rb -> it/Image R with [
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless probePng bytes.
+        /ctrl/fail 'InvalidPng "missing 8-byte PNG signature"
+
+    width = local U32 0
+    height = local U32 0
+    bit_depth = local U8 0
+    color_type = local U8 0
+    interlace = local U8 0
+    have_ihdr = local false
+    have_iend = local false
+
+    palette = local [U8 0] ** 768
+    palette_entries = local USize 0
+    trns_alpha = local [U8 255] ** 256
+    has_trns = local false
+    has_trns_key = local false
+    trns_r = local U16 0
+    trns_g = local U16 0
+    trns_b = local U16 0
+    cs = local it/ColorSpace .srgb
+    saw_srgb = local false
+
+    idat = local (/mem/ArrayList R U8).empty
+    defer idat.deinit ()
+
+    pos = local USize 8
+    while pos + 12 <= bytes.len.
+        chunk_len = USize (/bits/readBeU32 bytes pos)
+        ctype = /bits/readBeU32 bytes (pos + 4)
+        cstart = pos + 8
+        when cstart + chunk_len + 4 > bytes.len.
+            /ctrl/fail 'InvalidPng "truncated PNG chunk"
+
+        ;; Verify IEEE 802.3 CRC-32 across chunk type + payload bytes.
+        expected_crc = /bits/readBeU32 bytes (cstart + chunk_len)
+        actual_crc = /compress/crc32 bytes[pos + 4 ..< cstart + chunk_len]
+        when actual_crc != expected_crc.
+            /ctrl/fail 'ChecksumMismatch "PNG chunk CRC-32 mismatch"
+
+        if ctype == 0x49484452.
+            when chunk_len != 13.
+                /ctrl/fail 'InvalidPng "PNG IHDR chunk must be 13 bytes"
+            width <- /bits/readBeU32 bytes cstart
+            height <- /bits/readBeU32 bytes (cstart + 4)
+            bit_depth <- bytes[cstart + 8]
+            color_type <- bytes[cstart + 9]
+            comp = bytes[cstart + 10]
+            filt = bytes[cstart + 11]
+            interlace <- bytes[cstart + 12]
+            when width == 0 or height == 0 or width > it/max_image_dim or height > it/max_image_dim.
+                /ctrl/fail 'InvalidPng "invalid PNG dimensions"
+            when comp != 0 or filt != 0 or interlace > 1.
+                /ctrl/fail 'InvalidPng "unsupported PNG compression, filter, or interlace method"
+            unless isValidPngDepth color_type bit_depth.
+                /ctrl/fail 'InvalidPng "invalid PNG color type / bit depth combination"
+            have_ihdr <- true
+        else if ctype == 0x504C5445.
+            when chunk_len % 3 != 0 or chunk_len > 768.
+                /ctrl/fail 'InvalidPng "invalid PNG PLTE chunk length"
+            palette_entries <- chunk_len / 3
+            k = local USize 0
+            while k < chunk_len.
+                palette[k] <- bytes[cstart + k]
+                k <- k + 1
+        else if ctype == 0x74524E53.
+            has_trns <- true
+            if color_type == 3.
+                n_a = /math/min chunk_len (USize 256)
+                k = local USize 0
+                while k < n_a.
+                    trns_alpha[k] <- bytes[cstart + k]
+                    k <- k + 1
+            else if color_type == 0 and chunk_len >= 2.
+                has_trns_key <- true
+                trns_r <- /bits/readBeU16 bytes cstart
+            else when color_type == 2 and chunk_len >= 6.
+                has_trns_key <- true
+                trns_r <- /bits/readBeU16 bytes cstart
+                trns_g <- /bits/readBeU16 bytes (cstart + 2)
+                trns_b <- /bits/readBeU16 bytes (cstart + 4)
+        else if ctype == 0x73524742.
+            saw_srgb <- true
+            cs <- .srgb
+        else if ctype == 0x67414D41 and chunk_len == 4 and not saw_srgb.
+            gama = /bits/readBeU32 bytes cstart
+            when gama >= 99500 and gama <= 100500.
+                cs <- .linear
+        else if ctype == 0x49444154.
+            idat.appendSlice bytes[cstart ..< cstart + chunk_len]
+        else when ctype == 0x49454E44.
+            have_iend <- true
+            break
+        pos <- cstart + chunk_len + 4
+
+    unless have_ihdr and have_iend and idat.len () > 0.
+        /ctrl/fail 'InvalidPng "PNG missing required IHDR, IDAT, or IEND chunk"
+    when color_type == 3 and palette_entries == 0.
+        /ctrl/fail 'InvalidPng "indexed PNG missing PLTE chunk"
+
+    channels = pngChannelCount color_type
+    bits_per_px = channels * USize bit_depth
+    bpp = /math/max (USize 1) (bits_per_px / 8)
+    out_fmt = decodedFormatForPng color_type bit_depth has_trns
+    alpha_m: it/AlphaMode = if out_fmt == .rgba8_unorm or out_fmt == .rgba16_unorm. .straight else .opaque
+
+    raw = local (/mem/ArrayList R U8).empty
+    defer raw.deinit ()
+    /compress/inflateZlibInto (idat.slice ()) @raw /compress/default_max_inflate_bytes true
+
+    img = local (it/Image R).init2D width height out_fmt cs alpha_m
+    unwind defer img.deinit ()
+    dst = img.pixels ()
+    wu = USize width
+    hu = USize height
+
+    if interlace == 0.
+        row_bytes = (wu * bits_per_px + 7) / 8
+        expected_raw = hu * (1 + row_bytes)
+        when raw.len () < expected_raw.
+            /ctrl/fail 'InvalidPng "decompressed PNG IDAT shorter than expected scanlines"
+        recon = local (/mem/ArrayList R U8).empty
+        defer recon.deinit ()
+        recon.resizeFill (hu * row_bytes) 0
+        unfilterPass (raw.slice ()) 0 (recon.slice ()) hu row_bytes bpp
+        scatterPassPixels (recon.slice ()) row_bytes wu hu 0 0 1 1 wu color_type bit_depth @palette palette_entries @trns_alpha has_trns_key trns_r trns_g trns_b out_fmt dst
+    else
+        ;; Adam7 7-pass interlaced PNG decoding.
+        raw_off = local USize 0
+        recon = local (/mem/ArrayList R U8).empty
+        defer recon.deinit ()
+        pass = local USize 0
+        while pass < 7.
+            xs = adam7_x_start[pass]
+            ys = adam7_y_start[pass]
+            xst = adam7_x_step[pass]
+            yst = adam7_y_step[pass]
+            when xs < wu and ys < hu.
+                pw = (wu - xs + xst - 1) / xst
+                ph = (hu - ys + yst - 1) / yst
+                row_bytes = (pw * bits_per_px + 7) / 8
+                pass_raw = ph * (1 + row_bytes)
+                when raw_off + pass_raw > raw.len ().
+                    /ctrl/fail 'InvalidPng "decompressed Adam7 PNG IDAT truncated"
+                recon.resizeFill (ph * row_bytes) 0
+                unfilterPass (raw.slice ()) raw_off (recon.slice ()) ph row_bytes bpp
+                scatterPassPixels (recon.slice ()) row_bytes pw ph xs ys xst yst wu color_type bit_depth @palette palette_entries @trns_alpha has_trns_key trns_r trns_g trns_b out_fmt dst
+                raw_off <- raw_off + pass_raw
+            pass <- pass + 1
+    img
+
+private appendPngChunk = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    tag: str 'Constant
+    payload: str $Rp
+-> () with [/mem/ReadWrite Ro, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    /bits/appendBeU32 out (/instr/castWrap U32 payload.len)
+    out.appendSlice tag
+    when payload.len > 0.
+        out.appendSlice payload
+    crc0 = /compress/crc32Update 0 tag
+    crc1 = /compress/crc32Update crc0 payload
+    /bits/appendBeU32 out crc1
+
+private filterRowScore = fun
+    cur: str $Rc
+    prev: opt str $Rp
+    bpp: USize
+    ftype: U8
+    dst: str $Rd
+-> USize with [/mem/Read Rc, /mem/Read Rp, /mem/Write Rd].
+    sad = local USize 0
+    x = local USize 0
+    while x < cur.len.
+        v = I32 cur[x]
+        a = if x >= bpp. I32 cur[x - bpp] else I32 0
+        b = match prev.
+            val pr => I32 pr[x]
+            null => I32 0
+        c = match prev.
+            val pr => if x >= bpp. I32 pr[x - bpp] else I32 0
+            null => I32 0
+        pred = if ftype == 0. I32 0
+            else if ftype == 1. a
+            else if ftype == 2. b
+            else if ftype == 3. (a + b) bshr 1
+            else I32 (paethPredictor a b c)
+        diff = /instr/castWrap U8 ((v - pred) band 0xFF)
+        dst[x] <- diff
+        ;; Sum of absolute signed differences heuristic (RFC 2083 recommendation).
+        s_abs = if diff <= 128. USize diff else USize (256 - USize diff)
+        sad <- sad + s_abs
+        x <- x + 1
+    sad
+
+;;; Encode mip level `0` of `img` into a PNG byte buffer with adaptive per-row filtering.
+public encodePng = fun
+    R: Region
+    img: ptr $Ri (it/Image $Rimg)
+    opts: it/EncodeOptions = it/EncodeOptions{}
+-> /mem/ArrayList R U8 with [
+    /mem/Read Ri
+    /mem/Read Rimg
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when img.isCompressed ().
+        /ctrl/fail 'UnsupportedFormat "PNG encoder does not support block-compressed formats"
+    when img.width == 0 or img.height == 0.
+        /ctrl/fail 'InvalidImage "cannot encode empty image as PNG"
+
+    ;; Choose native PNG color_type and bit_depth.
+    color_type: U8 = match img.format.
+        .r8_unorm | .r16_unorm => 0
+        .rgb8_unorm => 2
+        .rgba8_unorm | .bgra8_unorm | .rgba16_unorm => 6
+        .rg8_unorm => 6
+        _ => /ctrl/fail 'UnsupportedFormat "PNG encoder supports 8-bit and 16-bit integer formats (convert HDR formats first)"
+    bit_depth: U8 = if img.format == .r16_unorm or img.format == .rgba16_unorm. 16 else 8
+    bpp = pngChannelCount color_type * USize (bit_depth bshr 3)
+    wu = USize img.width
+    hu = USize img.height
+    row_bytes = wu * bpp
+    src_px = img.pixels ()
+
+    ;; Prepare normalized big-endian raw pixel rows.
+    raw_rows = local (/mem/ArrayList R U8).empty
+    defer raw_rows.deinit ()
+    raw_rows.resizeFill (hu * row_bytes) 0
+    rsl = raw_rows.slice ()
+
+    if img.format == .r8_unorm or img.format == .rgb8_unorm or img.format == .rgba8_unorm.
+        /mem/move rsl src_px
+    else if img.format == .bgra8_unorm.
+        i = local USize 0
+        total = wu * hu
+        while i < total.
+            o = i * 4
+            rsl[o] <- src_px[o + 2]
+            rsl[o + 1] <- src_px[o + 1]
+            rsl[o + 2] <- src_px[o]
+            rsl[o + 3] <- src_px[o + 3]
+            i <- i + 1
+    else if img.format == .rg8_unorm.
+        i = local USize 0
+        total = wu * hu
+        while i < total.
+            so = i * 2
+            doff = i * 4
+            rsl[doff] <- src_px[so]
+            rsl[doff + 1] <- src_px[so + 1]
+            rsl[doff + 2] <- 0
+            rsl[doff + 3] <- 255
+            i <- i + 1
+    else if img.format == .r16_unorm.
+        i = local USize 0
+        total = wu * hu
+        while i < total.
+            v = /bits/readLeU16 src_px (i * 2)
+            /bits/writeBeU16 rsl (i * 2) v
+            i <- i + 1
+    else
+        ;; `.rgba16_unorm`: swap native LE U16 channels to PNG big-endian.
+        i = local USize 0
+        total = wu * hu * 4
+        while i < total.
+            v = /bits/readLeU16 src_px (i * 2)
+            /bits/writeBeU16 rsl (i * 2) v
+            i <- i + 1
+
+    ;; Apply adaptive per-scanline filtering.
+    filtered = local (/mem/ArrayList R U8).empty
+    defer filtered.deinit ()
+    filtered.ensureCapacity (hu * (1 + row_bytes))
+
+    cand = local (/mem/ArrayList R U8).empty
+    defer cand.deinit ()
+    cand.resizeFill row_bytes 0
+    best_row = local (/mem/ArrayList R U8).empty
+    defer best_row.deinit ()
+    best_row.resizeFill row_bytes 0
+
+    y = local USize 0
+    while y < hu.
+        cur = rsl[y * row_bytes ..< (y + 1) * row_bytes]
+        prev: opt str R = if y > 0. rsl[(y - 1) * row_bytes ..< y * row_bytes] else null
+        if opts.png_compression == 0.
+            filtered.append 0
+            filtered.appendSlice cur
+        else
+            best_f = local U8 0
+            best_sad = local bnot USize 0
+            ft = local U8 0
+            while ft < 5.
+                sad = filterRowScore cur prev bpp ft (cand.slice ())
+                when sad < best_sad.
+                    best_sad <- sad
+                    best_f <- ft
+                    /mem/move (best_row.slice ()) (cand.slice ())
+                ft <- ft + 1
+            filtered.append best_f
+            filtered.appendSlice (best_row.slice ())
+        y <- y + 1
+
+    idat_bytes = local /compress/deflateZlib R (filtered.slice ()) opts.png_compression
+    defer idat_bytes.deinit ()
+
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity (64 + idat_bytes.len ())
+    out.appendSlice (@png_sig)[..]
+
+    ihdr = local [U8 0] ** 13
+    /bits/writeBeU32 (@ihdr)[..] 0 img.width
+    /bits/writeBeU32 (@ihdr)[..] 4 img.height
+    ihdr[8] <- bit_depth
+    ihdr[9] <- color_type
+    ihdr[10] <- 0
+    ihdr[11] <- 0
+    ihdr[12] <- 0
+    appendPngChunk @out "IHDR" (@ihdr)[..]
+
+    if img.color_space == .srgb.
+        srgb_body = local [U8 0]
+        appendPngChunk @out "sRGB" (@srgb_body)[..]
+    else
+        gama_body = local [U8 0] ** 4
+        /bits/writeBeU32 (@gama_body)[..] 0 100000
+        appendPngChunk @out "gAMA" (@gama_body)[..]
+
+    appendPngChunk @out "IDAT" (idat_bytes.slice ())
+    appendPngChunk @out "IEND" (/mem/emptySlice 'Constant U8)
+    out

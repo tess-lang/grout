@@ -1,0 +1,107 @@
+;;; Layer 2 freestanding image read/write, mipmap, and pluggable codec module (`/grout/image`).
+;;;
+;;; Provides:
+;;; - Unified multi-mip / multi-layer `Image R` container (`PixelFormat`, `ColorSpace`, `AlphaMode`, `ImageKind`, `MipLevel`, `ImageInfo`, `EncodeOptions`, `ImageId`)
+;;; - Pure-Tess freestanding read/write codecs for BMP (`decodeBmp`, `encodeBmp`), PNG (`decodePng`, `encodePng`), JPEG (`decodeJpeg`, `encodeJpeg`), and KTX2 (`decodeKtx2`, `encodeKtx2`) sharing `/compress` zlib/DEFLATE & CRC-32
+;;; - sRGB-aware, alpha-weighted CPU mipmap chain generation (`generateMipmaps`, `generateMipmapsMax`) and pixel format conversion (`convertFormat`)
+;;; - Pluggable user-defined codec architecture (`ImageCodec R`, `CodecRegistry R`) with magic-byte detection, extension dispatch, `AssetBytes`, and `/fs` helpers
+;;; - Host-side generational `ImageStore R`, compiler-lowered `GroutImage` (`"grout.image"`) boundary effect, and `/grout/gfx` mipmap upload helpers (`uploadImageToGfx`, `uploadHostImageToGfx`).
+
+;;; Version tag of the `/grout/image` module contract.
+public module_version : U32 = 1
+
+;;; Core pixel formats, mipmap descriptors, generational `ImageId`, and `Image R` submodule.
+public types = ~/image/types
+;;; Pure-Tess pixel conversion and sRGB/alpha-aware CPU mipmap generation submodule.
+public mipmap = ~/image/mipmap
+;;; Pure-Tess Windows BMP decoder and encoder submodule.
+public codec_bmp = ~/image/codec_bmp
+;;; Pure-Tess PNG (RFC 2083) decoder and encoder submodule.
+public codec_png = ~/image/codec_png
+;;; Pure-Tess JPEG (SOF0/SOF1/SOF2) decoder and baseline encoder submodule.
+public codec_jpeg = ~/image/codec_jpeg
+;;; Pure-Tess KTX2 (Khronos Texture 2.0) decoder and encoder submodule.
+public codec_ktx2 = ~/image/codec_ktx2
+;;; Pluggable `ImageCodec R` descriptor and `CodecRegistry R` submodule.
+public registry = ~/image/registry
+;;; Host-side generational `ImageStore R` submodule.
+public store = ~/image/store
+;;; Compiler-lowered `GroutImage` boundary effect and `/grout/gfx` upload helpers submodule.
+public contract = ~/image/contract
+
+public max_images = ~/image/types/max_images
+public max_image_dim = ~/image/types/max_image_dim
+public PixelFormat = ~/image/types/PixelFormat
+public ColorSpace = ~/image/types/ColorSpace
+public AlphaMode = ~/image/types/AlphaMode
+public ImageKind = ~/image/types/ImageKind
+public MipFilter = ~/image/types/MipFilter
+public JpegSubsampling = ~/image/types/JpegSubsampling
+public Ktx2Supercompression = ~/image/types/Ktx2Supercompression
+public EncodeOptions = ~/image/types/EncodeOptions
+public ImageInfo = ~/image/types/ImageInfo
+public MipLevel = ~/image/types/MipLevel
+public ImageId = ~/image/types/ImageId
+public VkFormatMapping = ~/image/types/VkFormatMapping
+public Image = ~/image/types/Image
+public pixelFormatIsCompressed = ~/image/types/pixelFormatIsCompressed
+public pixelFormatBlockWidth = ~/image/types/pixelFormatBlockWidth
+public pixelFormatBlockHeight = ~/image/types/pixelFormatBlockHeight
+public pixelFormatBytesPerBlock = ~/image/types/pixelFormatBytesPerBlock
+public pixelFormatChannels = ~/image/types/pixelFormatChannels
+public pixelFormatRowStride = ~/image/types/pixelFormatRowStride
+public pixelFormatSurfaceBytes = ~/image/types/pixelFormatSurfaceBytes
+public mipDimension = ~/image/types/mipDimension
+public maxMipLevels = ~/image/types/maxMipLevels
+public pixelFormatToVk = ~/image/types/pixelFormatToVk
+public pixelFormatFromVk = ~/image/types/pixelFormatFromVk
+
+public srgbToLinear = ~/image/mipmap/srgbToLinear
+public linearToSrgb = ~/image/mipmap/linearToSrgb
+public srgbU8ToLinear = ~/image/mipmap/srgbU8ToLinear
+public linearToSrgbU8 = ~/image/mipmap/linearToSrgbU8
+public f16ToF32 = ~/image/mipmap/f16ToF32
+public f32ToF16 = ~/image/mipmap/f32ToF16
+public convertFormat = ~/image/mipmap/convertFormat
+public generateMipmapsMax = ~/image/mipmap/generateMipmapsMax
+public generateMipmaps = ~/image/mipmap/generateMipmaps
+
+public probeBmp = ~/image/codec_bmp/probeBmp
+public probeBmpInfo = ~/image/codec_bmp/probeBmpInfo
+public decodeBmp = ~/image/codec_bmp/decodeBmp
+public encodeBmp = ~/image/codec_bmp/encodeBmp
+
+public probePng = ~/image/codec_png/probePng
+public probePngInfo = ~/image/codec_png/probePngInfo
+public decodePng = ~/image/codec_png/decodePng
+public encodePng = ~/image/codec_png/encodePng
+
+public probeJpeg = ~/image/codec_jpeg/probeJpeg
+public probeJpegInfo = ~/image/codec_jpeg/probeJpegInfo
+public decodeJpeg = ~/image/codec_jpeg/decodeJpeg
+public encodeJpeg = ~/image/codec_jpeg/encodeJpeg
+
+public probeKtx2 = ~/image/codec_ktx2/probeKtx2
+public probeKtx2Info = ~/image/codec_ktx2/probeKtx2Info
+public decodeKtx2 = ~/image/codec_ktx2/decodeKtx2
+public encodeKtx2 = ~/image/codec_ktx2/encodeKtx2
+
+public ProbeFn = ~/image/registry/ProbeFn
+public DecodeInfoFn = ~/image/registry/DecodeInfoFn
+public DecodeFn = ~/image/registry/DecodeFn
+public EncodeFn = ~/image/registry/EncodeFn
+public ImageCodec = ~/image/registry/ImageCodec
+public bmpCodec = ~/image/registry/bmpCodec
+public pngCodec = ~/image/registry/pngCodec
+public jpegCodec = ~/image/registry/jpegCodec
+public ktx2Codec = ~/image/registry/ktx2Codec
+public CodecRegistry = ~/image/registry/CodecRegistry
+
+public ImageStore = ~/image/store/ImageStore
+
+public GroutImage = ~/image/contract/GroutImage
+public pixelFormatToGfx = ~/image/contract/pixelFormatToGfx
+public loadAssetImage = ~/image/contract/loadAssetImage
+public uploadImageToGfx = ~/image/contract/uploadImageToGfx
+public uploadHostImageToGfx = ~/image/contract/uploadHostImageToGfx
+public runWithImageStore = ~/image/contract/runWithImageStore

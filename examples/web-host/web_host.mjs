@@ -2,7 +2,7 @@
 //
 // Wires `tess-runtime.mjs` (`EnvBuilder`, `HookRegistry`, `readAbiManifest`, `readShadersSection`)
 // and `NagaBridge` (`naga.wasm` SPIR-V 1.6 -> WGSL) to the `"grout.ecs"`, `"grout.gfx"`,
-// `"grout.window"`, `"grout.input"`, and `"grout.audio"` boundary effects.
+// `"grout.window"`, `"grout.input"`, `"grout.audio"`, and `"grout.image"` boundary effects.
 
 import {
   readAbiManifest,
@@ -39,6 +39,15 @@ const TEXTURE_FORMATS = [
   "depth32float",
   "depth24plus-stencil8",
   "surface_preferred",
+  "rg8unorm",
+  "bc1-rgba-unorm",
+  "bc1-rgba-unorm-srgb",
+  "bc3-rgba-unorm",
+  "bc3-rgba-unorm-srgb",
+  "bc4-r-unorm",
+  "bc5-rg-unorm",
+  "bc7-rgba-unorm",
+  "bc7-rgba-unorm-srgb",
 ];
 
 const TOPOLOGIES = ["triangle-list", "triangle-strip", "line-list", "point-list"];
@@ -888,13 +897,46 @@ export class WebGpuGfxHost {
           });
         }
         if (this.device && tex.gpuTexture && pixelsU8.byteLength > 0 && width > 0 && height > 0) {
-          const bpp = tex.format === "r8unorm" ? 1 : 4;
+          const bpp = tex.format === "r8unorm" ? 1 : tex.format === "rg8unorm" ? 2 : 4;
           const bpr = (bytesPerRow >>> 0) || (width >>> 0) * bpp;
           this.device.queue.writeTexture(
             { texture: tex.gpuTexture, origin: [x >>> 0, y >>> 0, 0] },
             pixelsU8,
             { bytesPerRow: bpr },
             [width >>> 0, height >>> 0, 1],
+          );
+        }
+      },
+
+      writeTextureMip: (handle, mipLevel, width, height, bytesPerRow, pixelsU8) => {
+        captureSliceBuffer(pixelsU8, onBuffer);
+        const tex = this.textures.get(handle >>> 0);
+        if (!tex || !tex.alive) return;
+        this.textureMipWrites = (this.textureMipWrites || 0) + 1;
+        if (!this.device) {
+          this.recordedCommands.push({
+            kind: "write_texture_mip",
+            handle: handle >>> 0,
+            mipLevel: mipLevel >>> 0,
+            width: width >>> 0,
+            height: height >>> 0,
+            bytesPerRow: bytesPerRow >>> 0,
+            byteLength: pixelsU8.byteLength,
+          });
+        }
+        if (this.device && tex.gpuTexture && pixelsU8.byteLength > 0 && width > 0 && height > 0) {
+          const isBc = tex.format.startsWith("bc");
+          const w = width >>> 0;
+          const h = height >>> 0;
+          const bpp = tex.format === "r8unorm" ? 1 : tex.format === "rg8unorm" ? 2 : tex.format === "rgba16float" ? 8 : tex.format === "rgba32float" ? 16 : 4;
+          const bpr = (bytesPerRow >>> 0) || (isBc ? Math.ceil(w / 4) * (tex.format.startsWith("bc1") || tex.format.startsWith("bc4") ? 8 : 16) : w * bpp);
+          const copyW = isBc ? Math.max(4, Math.ceil(w / 4) * 4) : w;
+          const copyH = isBc ? Math.max(4, Math.ceil(h / 4) * 4) : h;
+          this.device.queue.writeTexture(
+            { texture: tex.gpuTexture, mipLevel: mipLevel >>> 0 },
+            pixelsU8,
+            { bytesPerRow: bpr },
+            [copyW, copyH, 1],
           );
         }
       },
@@ -919,6 +961,7 @@ export class WebGpuGfxHost {
           ? this.device.createSampler({
               minFilter,
               magFilter,
+              mipmapFilter: minFilter,
               addressModeU: addressU,
               addressModeV: addressV,
             })
@@ -1548,6 +1591,48 @@ export class WebGl2GfxHost {
         }
       },
 
+      writeTextureMip: (handle, mipLevel, width, height, bytesPerRow, pixelsU8) => {
+        captureSliceBuffer(pixelsU8, onBuffer);
+        const tex = this.textures.get(handle >>> 0);
+        if (!tex || !tex.alive) return;
+        this.textureMipWrites = (this.textureMipWrites || 0) + 1;
+        if (!this.gl) {
+          this.recordedCommands.push({
+            kind: "write_texture_mip",
+            handle: handle >>> 0,
+            mipLevel: mipLevel >>> 0,
+            width: width >>> 0,
+            height: height >>> 0,
+            bytesPerRow: bytesPerRow >>> 0,
+            byteLength: pixelsU8.byteLength,
+          });
+        }
+        if (this.gl && tex.glTexture && pixelsU8.byteLength > 0 && width > 0 && height > 0) {
+          const gl = this.gl;
+          const isR8 = tex.format === "r8unorm";
+          const isRG8 = tex.format === "rg8unorm";
+          const bpp = isR8 ? 1 : isRG8 ? 2 : 4;
+          const glFmt = isR8 ? gl.RED : isRG8 ? gl.RG : gl.RGBA;
+          const rowPixels = bytesPerRow > 0 ? Math.floor((bytesPerRow >>> 0) / bpp) : 0;
+          gl.bindTexture(gl.TEXTURE_2D, tex.glTexture);
+          gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, rowPixels === (width >>> 0) ? 0 : rowPixels);
+          gl.texSubImage2D(
+            gl.TEXTURE_2D,
+            mipLevel >>> 0,
+            0,
+            0,
+            width >>> 0,
+            height >>> 0,
+            glFmt,
+            gl.UNSIGNED_BYTE,
+            pixelsU8,
+          );
+          gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+        }
+      },
+
       destroyTexture: (handle) => {
         const key = handle >>> 0;
         const tex = this.textures.get(key);
@@ -1573,7 +1658,11 @@ export class WebGl2GfxHost {
           const mapWrap = (m) =>
             m === "repeat" ? gl.REPEAT : m === "mirror-repeat" ? gl.MIRRORED_REPEAT : gl.CLAMP_TO_EDGE;
           glSampler = gl.createSampler();
-          gl.samplerParameteri(glSampler, gl.TEXTURE_MIN_FILTER, minFilter === "nearest" ? gl.NEAREST : gl.LINEAR);
+          gl.samplerParameteri(
+            glSampler,
+            gl.TEXTURE_MIN_FILTER,
+            minFilter === "nearest" ? gl.NEAREST_MIPMAP_NEAREST : gl.LINEAR_MIPMAP_LINEAR,
+          );
           gl.samplerParameteri(glSampler, gl.TEXTURE_MAG_FILTER, magFilter === "nearest" ? gl.NEAREST : gl.LINEAR);
           gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_S, mapWrap(addressU));
           gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_T, mapWrap(addressV));
@@ -1845,7 +1934,7 @@ export class WebGl2GfxHost {
  * `grout/src/audio/web_mixer_entry.tess`, keeping desktop and web mixing bit-for-bit identical.
  */
 export class WebAudioHost {
-  constructor({ sampleRate = 48000, wasmBytes = null, workletUrl = "./audio_worklet.mjs", headless = false } = {}) {
+  constructor({ sampleRate = 48000, wasmBytes = null, workletUrl = "./audio_worklet.mjs", headless = false, deferInit = false } = {}) {
     this.sampleRate = sampleRate >>> 0;
     this.wasmBytes = wasmBytes;
     this.workletUrl = workletUrl;
@@ -1859,7 +1948,7 @@ export class WebAudioHost {
     this._gestureAttached = false;
     this._onGesture = null;
 
-    if (wasmBytes) {
+    if (wasmBytes && !deferInit) {
       this._initLocalWasm(wasmBytes, this.sampleRate);
     }
   }
@@ -1868,6 +1957,17 @@ export class WebAudioHost {
     const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
     const mod = new WebAssembly.Module(bytes);
     const inst = new WebAssembly.Instance(mod, {});
+    this._bindWasmInstance(inst, sr);
+  }
+
+  async initAsync() {
+    if (!this.wasmBytes || this.exports) return;
+    const bytes = this.wasmBytes instanceof Uint8Array ? this.wasmBytes : new Uint8Array(this.wasmBytes);
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    this._bindWasmInstance(instance, this.sampleRate);
+  }
+
+  _bindWasmInstance(inst, sr) {
     this.exports = inst.exports;
     this.memory = inst.exports.memory;
     this.exports.grout_audio_init(sr >>> 0);
@@ -2092,15 +2192,138 @@ export class WebAudioHost {
 }
 
 /**
+ * Portable browser and headless/Node.js image codec host implementing `"grout.image"`.
+ *
+ * Runs the exact same freestanding pure-Tess `grout_image_host.wasm` compiled from
+ * `grout/src/image/web_codec_entry.tess` (BMP, PNG, JPEG, KTX2, and CPU mipmap generation).
+ */
+export class WebImageHost {
+  constructor({ wasmBytes = null, deferInit = false } = {}) {
+    this.wasmBytes = wasmBytes;
+    this.exports = null;
+    this.memory = null;
+    if (wasmBytes && !deferInit) {
+      const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
+      const mod = new WebAssembly.Module(bytes);
+      const inst = new WebAssembly.Instance(mod, {});
+      this._bindWasmInstance(inst);
+    }
+  }
+
+  async initAsync() {
+    if (!this.wasmBytes || this.exports) return;
+    const bytes = this.wasmBytes instanceof Uint8Array ? this.wasmBytes : new Uint8Array(this.wasmBytes);
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    this._bindWasmInstance(instance);
+  }
+
+  _bindWasmInstance(inst) {
+    this.exports = inst.exports;
+    this.memory = inst.exports.memory;
+    this.exports.grout_image_init();
+  }
+
+  _stageBytes(u8) {
+    if (!this.exports || !this.memory || u8.byteLength === 0) return 0;
+    const ptr = this.exports.grout_image_alloc(u8.byteLength >>> 0) >>> 0;
+    if (ptr === 0) return 0;
+    new Uint8Array(this.memory.buffer, ptr, u8.byteLength).set(u8);
+    return ptr;
+  }
+
+  _stageFormat(fmtU8) {
+    if (!this.exports || !this.memory || fmtU8.byteLength === 0) return 0;
+    const len = Math.min(64, fmtU8.byteLength);
+    const ptr = this.exports.grout_image_fmt_buf_ptr() >>> 0;
+    new Uint8Array(this.memory.buffer, ptr, len).set(fmtU8.subarray(0, len));
+    return len;
+  }
+
+  capabilityHandlers(onBuffer) {
+    const toU8 = (val) => {
+      if (val instanceof Uint8Array) {
+        captureSliceBuffer(val, onBuffer);
+        return val;
+      }
+      if (typeof val === "string") return TEXT_ENCODER.encode(val);
+      if (val instanceof ArrayBuffer) return new Uint8Array(val);
+      if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      return new Uint8Array(0);
+    };
+
+    return {
+      decodeAuto: (bytesArg) => {
+        const bytes = toU8(bytesArg);
+        if (!this.exports || bytes.byteLength === 0) return 0;
+        if (this._stageBytes(bytes) === 0) return 0;
+        return this.exports.grout_image_decode_auto(bytes.byteLength >>> 0) >>> 0;
+      },
+      decodeAs: (fmtArg, bytesArg) => {
+        const fmt = toU8(fmtArg);
+        const bytes = toU8(bytesArg);
+        if (!this.exports || fmt.byteLength === 0 || bytes.byteLength === 0) return 0;
+        const flen = this._stageFormat(fmt);
+        if (this._stageBytes(bytes) === 0) return 0;
+        return this.exports.grout_image_decode_as(flen >>> 0, bytes.byteLength >>> 0) >>> 0;
+      },
+      generateMipmaps: (id, filterCode) => {
+        if (!this.exports) return 0;
+        return this.exports.grout_image_generate_mipmaps(id >>> 0, filterCode >>> 0) >>> 0;
+      },
+      encodeAs: (id, fmtArg, quality) => {
+        const fmt = toU8(fmtArg);
+        if (!this.exports || fmt.byteLength === 0) return 0;
+        const flen = this._stageFormat(fmt);
+        return this.exports.grout_image_encode_as(id >>> 0, flen >>> 0, quality >>> 0) >>> 0;
+      },
+      readEncodedBytes: (dstArg) => {
+        const dst = toU8(dstArg);
+        if (!this.exports || !this.memory || dst.byteLength === 0) return 0;
+        const ptr = this.exports.grout_image_encoded_ptr() >>> 0;
+        if (ptr === 0) return 0;
+        const avail = Math.min(dst.byteLength, this.memory.buffer.byteLength - ptr);
+        if (avail <= 0) return 0;
+        dst.set(new Uint8Array(this.memory.buffer, ptr, avail));
+        return avail >>> 0;
+      },
+      width: (id) => (this.exports ? this.exports.grout_image_width(id >>> 0) >>> 0 : 0),
+      height: (id) => (this.exports ? this.exports.grout_image_height(id >>> 0) >>> 0 : 0),
+      format: (id) => (this.exports ? this.exports.grout_image_format(id >>> 0) >>> 0 : 3),
+      colorSpace: (id) => (this.exports ? this.exports.grout_image_color_space(id >>> 0) >>> 0 : 0),
+      alphaMode: (id) => (this.exports ? this.exports.grout_image_alpha_mode(id >>> 0) >>> 0 : 0),
+      mipLevels: (id) => (this.exports ? this.exports.grout_image_mip_levels(id >>> 0) >>> 0 : 0),
+      mipWidth: (id, lvl) => (this.exports ? this.exports.grout_image_mip_width(id >>> 0, lvl >>> 0) >>> 0 : 0),
+      mipHeight: (id, lvl) => (this.exports ? this.exports.grout_image_mip_height(id >>> 0, lvl >>> 0) >>> 0 : 0),
+      mipByteLen: (id, lvl) => (this.exports ? this.exports.grout_image_mip_byte_len(id >>> 0, lvl >>> 0) >>> 0 : 0),
+      mipRowStride: (id, lvl) => (this.exports ? this.exports.grout_image_mip_row_stride(id >>> 0, lvl >>> 0) >>> 0 : 0),
+      readMipBytes: (id, lvl, dstArg) => {
+        const dst = toU8(dstArg);
+        if (!this.exports || !this.memory || dst.byteLength === 0) return 0;
+        const blen = this.exports.grout_image_mip_byte_len(id >>> 0, lvl >>> 0) >>> 0;
+        const ptr = this.exports.grout_image_mip_ptr(id >>> 0, lvl >>> 0) >>> 0;
+        if (ptr === 0 || blen === 0) return 0;
+        const n = Math.min(dst.byteLength, blen);
+        dst.set(new Uint8Array(this.memory.buffer, ptr, n));
+        return n >>> 0;
+      },
+      unload: (id) => {
+        if (this.exports) this.exports.grout_image_unload(id >>> 0);
+      },
+    };
+  }
+}
+
+/**
  * Complete Layer 2 WebGPU / WebGL2 + `EnvBuilder` + `HookRegistry` host for loading `demo_mod.wasm` and `ui_demo_mod.wasm`.
  */
 export class TessWebHost {
-  constructor({ naga, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540, audioWasmBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false } = {}) {
+  constructor({ naga, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540, audioWasmBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, imageWasmBytes = null, deferWasmInit = false } = {}) {
     this.naga = naga;
     this.backend = backend;
     this.ecs = new JsEcsWorld(1);
     this.window = new BrowserWindowHost({ width, height, canvas });
-    this.audio = new WebAudioHost({ wasmBytes: audioWasmBytes, workletUrl: audioWorkletUrl, headless: headlessAudio });
+    this.audio = new WebAudioHost({ wasmBytes: audioWasmBytes, workletUrl: audioWorkletUrl, headless: headlessAudio, deferInit: deferWasmInit });
+    this.image = new WebImageHost({ wasmBytes: imageWasmBytes, deferInit: deferWasmInit });
     this.gfx =
       backend === "webgl2"
         ? new WebGl2GfxHost({ naga, gl, windowHost: this.window })
@@ -2121,7 +2344,7 @@ export class TessWebHost {
     this.glslByShader = new Map();
   }
 
-  static async create({ nagaUrlOrBytes = "./naga.wasm", audioMixerUrlOrBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
+  static async create({ nagaUrlOrBytes = "./naga.wasm", audioMixerUrlOrBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, imageHostUrlOrBytes = null, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
     const naga = await NagaBridge.load(nagaUrlOrBytes);
     let audioWasmBytes = null;
     if (audioMixerUrlOrBytes instanceof Uint8Array || audioMixerUrlOrBytes instanceof ArrayBuffer) {
@@ -2132,7 +2355,17 @@ export class TessWebHost {
         if (resp.ok) audioWasmBytes = new Uint8Array(await resp.arrayBuffer());
       } catch (_) {}
     }
-    const host = new TessWebHost({ naga, backend, device, context, gl, surfaceFormat, canvas, width, height, audioWasmBytes, audioWorkletUrl, headlessAudio });
+    let imageWasmBytes = null;
+    if (imageHostUrlOrBytes instanceof Uint8Array || imageHostUrlOrBytes instanceof ArrayBuffer) {
+      imageWasmBytes = imageHostUrlOrBytes instanceof Uint8Array ? imageHostUrlOrBytes : new Uint8Array(imageHostUrlOrBytes);
+    } else if (typeof imageHostUrlOrBytes === "string") {
+      try {
+        const resp = await fetch(imageHostUrlOrBytes);
+        if (resp.ok) imageWasmBytes = new Uint8Array(await resp.arrayBuffer());
+      } catch (_) {}
+    }
+    const host = new TessWebHost({ naga, backend, device, context, gl, surfaceFormat, canvas, width, height, audioWasmBytes, audioWorkletUrl, headlessAudio, imageWasmBytes, deferWasmInit: true });
+    await Promise.all([host.audio.initAsync(), host.image.initAsync()]);
     if (audioWasmBytes && !headlessAudio) {
       await host.audio.attachBrowserAudio();
     }
@@ -2154,6 +2387,7 @@ export class TessWebHost {
       ["grout.window", this.window.windowHandlers(onBuffer)],
       ["grout.input", this.window.inputHandlers()],
       ["grout.audio", this.audio.capabilityHandlers(onBuffer)],
+      ["grout.image", this.image.capabilityHandlers(onBuffer)],
     ];
     for (const [name, handlers] of caps) {
       if (denySet.has(name)) {

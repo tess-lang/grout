@@ -1,0 +1,262 @@
+;;; Compiler-lowered boundary effect (`"grout.image"`), `ImageStore` handler, and
+;;; end-to-end `/grout/gfx` mipmap upload helpers.
+
+it = ~/image/types
+mip = ~/image/mipmap
+store = ~/image/store
+gfx = ~/gfx
+asset = ~/asset
+
+;;; Compiler-lowered boundary effect (`"grout.image"`) enabling Wasm mods to offload image
+;;; decoding, mipmap generation, encoding, and host custom codecs to the host `ImageStore`.
+public GroutImage = effect [/attr/abi "grout.image"].
+    ;;; Auto-detect and decode encoded image bytes into a host `ImageId` (`invalid` on error).
+    decodeAuto : fun bytes: str $R -> it/ImageId with [/mem/Read R]
+    ;;; Explicitly decode `bytes` using host codec `format_name`, returning `ImageId` (`invalid` on error).
+    decodeAs : fun format_name: str $Rf, bytes: str $Rb -> it/ImageId with [
+        /mem/Read Rf
+        /mem/Read Rb
+    ]
+    ;;; Generate a full mipmap chain in place on host image `id` using `filter`.
+    generateMipmaps : fun id: it/ImageId, filter: it/MipFilter -> Bool
+    ;;; Encode host image `id` using `format_name` and `quality` (`1..=100`), returning encoded byte length (`0` on error).
+    encodeAs : fun id: it/ImageId, format_name: str $Rf, quality: U8 -> U32 with [/mem/Read Rf]
+    ;;; Copy bytes from the most recent `encodeAs` output into `dst`, returning bytes copied.
+    readEncodedBytes : fun dst: str $R -> U32 with [/mem/Write R]
+    ;;; Return base width in texels of `id` (`0` if invalid).
+    width : fun id: it/ImageId -> U32
+    ;;; Return base height in texels of `id` (`0` if invalid).
+    height : fun id: it/ImageId -> U32
+    ;;; Return `PixelFormat` of `id`.
+    format : fun id: it/ImageId -> it/PixelFormat
+    ;;; Return `ColorSpace` of `id`.
+    colorSpace : fun id: it/ImageId -> it/ColorSpace
+    ;;; Return `AlphaMode` of `id`.
+    alphaMode : fun id: it/ImageId -> it/AlphaMode
+    ;;; Return mipmap level count of `id` (`0` if invalid).
+    mipLevels : fun id: it/ImageId -> U32
+    ;;; Return width in texels of mip level `level` of `id` (`0` if out of range).
+    mipWidth : fun id: it/ImageId, level: U32 -> U32
+    ;;; Return height in texels of mip level `level` of `id` (`0` if out of range).
+    mipHeight : fun id: it/ImageId, level: U32 -> U32
+    ;;; Return byte length of mip level `level` of `id` (`0` if out of range).
+    mipByteLen : fun id: it/ImageId, level: U32 -> U32
+    ;;; Return row byte stride of mip level `level` of `id` (`0` if out of range).
+    mipRowStride : fun id: it/ImageId, level: U32 -> U32
+    ;;; Copy raw pixel/block bytes of `(id, level)` into `dst`, returning bytes copied.
+    readMipBytes : fun id: it/ImageId, level: U32, dst: str $R -> U32 with [/mem/Write R]
+    ;;; Release host image `id`.
+    unload : fun id: it/ImageId -> ()
+
+;;; Map `(PixelFormat, ColorSpace)` to a portable `/grout/gfx/TextureFormat`, or `null` if conversion is needed.
+public pixelFormatToGfx = fun fmt: it/PixelFormat, cs: it/ColorSpace -> opt gfx/TextureFormat.
+    is_srgb = cs == .srgb
+    match fmt.
+        .r8_unorm => .r8_unorm
+        .rg8_unorm => .rg8_unorm
+        .rgba8_unorm => if is_srgb. .rgba8_srgb else .rgba8_unorm
+        .bgra8_unorm => if is_srgb. .bgra8_srgb else .bgra8_unorm
+        .rgba16_float => .rgba16_float
+        .rgba32_float => .rgba32_float
+        .bc1_rgba_unorm => if is_srgb. .bc1_rgba_srgb else .bc1_rgba_unorm
+        .bc3_rgba_unorm => if is_srgb. .bc3_rgba_srgb else .bc3_rgba_unorm
+        .bc4_r_unorm => .bc4_r_unorm
+        .bc5_rg_unorm => .bc5_rg_unorm
+        .bc7_rgba_unorm => if is_srgb. .bc7_rgba_srgb else .bc7_rgba_unorm
+        _ => null
+
+;;; Auto-detect and decode an `/grout/asset/AssetBytes` view via `GroutImage`.
+public loadAssetImage = fun view: asset/AssetBytes $Rm -> it/ImageId with [
+    GroutImage
+    /mem/Read Rm
+].
+    match view.
+        .embedded s => GroutImage.decodeAuto s
+        .owned s => GroutImage.decodeAuto s
+
+;;; Upload a freestanding CPU `Image R` (all mip levels) into a newly created `/grout/gfx/TextureHandle`.
+;;;
+;;; Automatically promotes 24-bit `.rgb8_unorm` or 16-bit integer formats to `.rgba8_unorm` when
+;;; needed for portable Vulkan / WebGPU texture compatibility.
+public uploadImageToGfx = fun
+    R: Region
+    img: ptr $Ri (it/Image $Rimg)
+    usage: U32 = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
+-> gfx/TextureHandle with [
+    gfx/GroutGfx
+    /mem/Read Ri
+    /mem/Read Rimg
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    /ctrl/assert 'InvalidImage (img.isValid ()). "cannot upload empty image to GroutGfx"
+    match pixelFormatToGfx img.format img.color_space.
+        val gfx_fmt => do
+            tex = gfx/GroutGfx.createTexture gfx/TextureDesc{
+                .width = img.width
+                .height = img.height
+                .format = gfx_fmt
+                .usage = usage
+                .mip_levels = img.mip_levels
+            }
+            lvl = local U32 0
+            while lvl < img.mip_levels.
+                ml = img.mipInfo lvl
+                sl = img.mipSlice lvl
+                gfx/GroutGfx.writeTextureMip tex lvl ml.width ml.height ml.row_stride sl
+                lvl <- lvl + 1
+            tex
+        null => do
+            when img.isCompressed ().
+                /ctrl/fail 'UnsupportedFormat "compressed PixelFormat has no portable GroutGfx TextureFormat mapping"
+            conv = local mip/convertFormat R img .rgba8_unorm img.color_space img.alpha_mode
+            defer conv.deinit ()
+            gfx_fmt: gfx/TextureFormat = if conv.color_space == .srgb. .rgba8_srgb else .rgba8_unorm
+            tex = gfx/GroutGfx.createTexture gfx/TextureDesc{
+                .width = conv.width
+                .height = conv.height
+                .format = gfx_fmt
+                .usage = usage
+                .mip_levels = conv.mip_levels
+            }
+            lvl = local U32 0
+            while lvl < conv.mip_levels.
+                ml = conv.mipInfo lvl
+                sl = conv.mipSlice lvl
+                gfx/GroutGfx.writeTextureMip tex lvl ml.width ml.height ml.row_stride sl
+                lvl <- lvl + 1
+            tex
+
+;;; Upload all mip levels of a host-decoded `GroutImage` handle into a newly created `/grout/gfx/TextureHandle`.
+public uploadHostImageToGfx = fun
+    R: Region
+    id: it/ImageId
+    usage: U32 = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
+-> gfx/TextureHandle with [
+    GroutImage
+    gfx/GroutGfx
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    w = GroutImage.width id
+    h = GroutImage.height id
+    levels = GroutImage.mipLevels id
+    /ctrl/assert 'InvalidHandle (w > 0 and h > 0 and levels > 0). "invalid GroutImage handle"
+    fmt = GroutImage.format id
+    cs = GroutImage.colorSpace id
+
+    is_rgb8 = fmt == .rgb8_unorm
+    gfx_fmt: gfx/TextureFormat = if is_rgb8.
+        if cs == .srgb. .rgba8_srgb else .rgba8_unorm
+    else
+        pixelFormatToGfx fmt cs orelse /ctrl/fail 'UnsupportedFormat "host image format unsupported by GroutGfx"
+
+    tex = gfx/GroutGfx.createTexture gfx/TextureDesc{
+        .width = w
+        .height = h
+        .format = gfx_fmt
+        .usage = usage
+        .mip_levels = levels
+    }
+
+    buf = local (/mem/ArrayList R U8).empty
+    defer buf.deinit ()
+    rgba_buf = local (/mem/ArrayList R U8).empty
+    defer rgba_buf.deinit ()
+
+    lvl = local U32 0
+    while lvl < levels.
+        mw = GroutImage.mipWidth id lvl
+        mh = GroutImage.mipHeight id lvl
+        blen = USize (GroutImage.mipByteLen id lvl)
+        bpr = GroutImage.mipRowStride id lvl
+        when blen > 0.
+            buf.resizeFill blen 0
+            got = USize (GroutImage.readMipBytes id lvl (buf.slice ()))
+            if is_rgb8.
+                px_cnt = USize mw * USize mh
+                rgba_buf.resizeFill (px_cnt * 4) 255
+                src_s = buf.slice ()
+                dst_s = rgba_buf.slice ()
+                pi = local USize 0
+                while pi < px_cnt and pi * 3 + 2 < got.
+                    dst_s[pi * 4] <- src_s[pi * 3]
+                    dst_s[pi * 4 + 1] <- src_s[pi * 3 + 1]
+                    dst_s[pi * 4 + 2] <- src_s[pi * 3 + 2]
+                    dst_s[pi * 4 + 3] <- 255
+                    pi <- pi + 1
+                gfx/GroutGfx.writeTextureMip tex lvl mw mh (mw * 4) (rgba_buf.slice ())
+            else
+                gfx/GroutGfx.writeTextureMip tex lvl mw mh bpr (buf.slice ())[0 ..< got]
+        lvl <- lvl + 1
+    tex
+
+;;; Discharge `GroutImage` directly against a freestanding `ImageStore Rm` (zero `/host/Interop`).
+public runWithImageStore = fun
+    st: ptr $Rs (store/ImageStore $Rm)
+    body: fun -> $Out with [GroutImage, ...$Rest]
+-> Out with [/mem/ReadWrite Rs, /mem/ReadWrite Rm, /mem/Alloc Rm, ...Rest].
+    do body () where
+        GroutImage.decodeAuto bytes => do
+            st.decodeAuto bytes catch it/ImageId.invalid
+        GroutImage.decodeAs fmt bytes => do
+            st.decodeAs fmt bytes catch it/ImageId.invalid
+        GroutImage.generateMipmaps id filter => do
+            st.generateMipmaps id filter catch false
+        GroutImage.encodeAs id fmt quality => do
+            opts = it/EncodeOptions{ .jpeg_quality = quality }
+            st.encodeAs id fmt opts catch U32 0
+        GroutImage.readEncodedBytes dst => do
+            src = st.lastEncodedBytes ()
+            n = /math/min src.len dst.len
+            when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
+            /instr/castWrap U32 n
+        GroutImage.width id => do
+            match st.info id.
+                val info => info.width
+                null => 0
+        GroutImage.height id => do
+            match st.info id.
+                val info => info.height
+                null => 0
+        GroutImage.format id => do
+            match st.info id.
+                val info => info.format
+                null => .rgba8_unorm
+        GroutImage.colorSpace id => do
+            match st.info id.
+                val info => info.color_space
+                null => .srgb
+        GroutImage.alphaMode id => do
+            match st.info id.
+                val info => info.alpha_mode
+                null => .straight
+        GroutImage.mipLevels id => do
+            match st.info id.
+                val info => info.mip_levels
+                null => 0
+        GroutImage.mipWidth id lvl => do
+            match st.mipInfo id lvl.
+                val ml => ml.width
+                null => 0
+        GroutImage.mipHeight id lvl => do
+            match st.mipInfo id lvl.
+                val ml => ml.height
+                null => 0
+        GroutImage.mipByteLen id lvl => do
+            match st.mipInfo id lvl.
+                val ml => /instr/castWrap U32 ml.byte_len
+                null => 0
+        GroutImage.mipRowStride id lvl => do
+            match st.mipInfo id lvl.
+                val ml => ml.row_stride
+                null => 0
+        GroutImage.readMipBytes id lvl dst => do
+            src = st.mipBytes id lvl
+            n = /math/min src.len dst.len
+            when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
+            /instr/castWrap U32 n
+        GroutImage.unload id => do
+            _ = st.unload id

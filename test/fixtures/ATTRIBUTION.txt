@@ -1,0 +1,11 @@
+Sample image fixtures in this directory:
+
+- `khronos_mip.ktx2`: Verbatim copy of `tests/resources/ktx2/r8g8b8a8_srgb_mip.ktx2`
+  from KhronosGroup/KTX-Software (Apache-2.0 License).
+  64x64 RGBA8 sRGB KTX2 texture with 7 color-coded mipmap levels (Red -> Orange ->
+  Yellow -> Green -> Blue -> Cyan -> Magenta).
+- `khronos_color_grid.png`: Downscaled 128x128 RGBA PNG derived from
+  `tests/resources/input/png/color_grid.png` in KhronosGroup/KTX-Software (Apache-2.0).
+- `khronos_iron_bars.jpg`, `khronos_iron_bars.bmp`: Downscaled 128x128 progressive JPEG
+  and 64x64 BMP derived from `tests/resources/input/jpg/Iron_Bars/Iron_Bars_001_basecolor.jpg`
+  in KhronosGroup/KTX-Software (Apache-2.0).

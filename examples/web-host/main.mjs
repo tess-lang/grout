@@ -19,6 +19,7 @@ const fpsReadout = document.getElementById("fps-readout");
 const modeWaveBtn = document.getElementById("mode-wave");
 const modeUiBtn = document.getElementById("mode-ui");
 const modeAudioBtn = document.getElementById("mode-audio");
+const modeImageBtn = document.getElementById("mode-image");
 const hintText = document.getElementById("hint-text");
 const audioStage = document.getElementById("audio-stage");
 const audioRadar = document.getElementById("audio-radar");
@@ -81,7 +82,8 @@ async function main() {
     const preferWebGl2 = params.get("backend") === "webgl2";
     const gfx = await initGraphics(canvas, preferWebGl2);
     const modeParam = params.get("mode");
-    let activeMode = modeParam === "ui" ? "ui" : modeParam === "audio" ? "audio" : "wave";
+    let activeMode =
+      modeParam === "ui" ? "ui" : modeParam === "audio" ? "audio" : modeParam === "image" ? "image" : "wave";
     let host = null;
     let rafId = 0;
     let orbitActive = false;
@@ -258,11 +260,23 @@ async function main() {
       canvas.style.cursor = mode === "ui" ? "default" : "crosshair";
       if (labelEntities) {
         labelEntities.textContent =
-          mode === "audio" ? "Audio Sample Rate" : mode === "ui" ? "UI Quads" : "ECS Entities";
+          mode === "audio"
+            ? "Audio Sample Rate"
+            : mode === "ui"
+              ? "UI Quads"
+              : mode === "image"
+                ? "Active Texture"
+                : "ECS Entities";
       }
       if (labelEnergy) {
         labelEnergy.textContent =
-          mode === "audio" ? "Clips / Triggers" : mode === "ui" ? "Batches / Clicks" : "Ticks / Energy";
+          mode === "audio"
+            ? "Clips / Triggers"
+            : mode === "ui"
+              ? "Batches / Clicks"
+              : mode === "image"
+                ? "Mip Levels Uploaded"
+                : "Ticks / Energy";
       }
       if (labelShader) {
         labelShader.innerHTML =
@@ -272,10 +286,11 @@ async function main() {
               ? "Translated GLSL ES 300 (<code>tess.shaders</code> → <code>naga.wasm</code>)"
               : "Translated WGSL (<code>tess.shaders</code> → <code>naga.wasm</code>)";
       }
-      if (modeWaveBtn && modeUiBtn && modeAudioBtn) {
+      if (modeWaveBtn && modeUiBtn && modeAudioBtn && modeImageBtn) {
         modeWaveBtn.className = mode === "wave" ? "badge ok" : "badge";
         modeUiBtn.className = mode === "ui" ? "badge ok" : "badge";
         modeAudioBtn.className = mode === "audio" ? "badge ok" : "badge";
+        modeImageBtn.className = mode === "image" ? "badge ok" : "badge";
       }
       if (hintText) {
         hintText.innerHTML =
@@ -283,13 +298,16 @@ async function main() {
             ? "Pure-Tess WAV, streaming QOA &amp; Ogg Vorbis in <code>AudioWorklet</code> · Drag radar to move 3D emitter"
             : mode === "ui"
               ? "Interactive Slate SDF UI · Click buttons, drag slider, scroll list, type into text input"
-              : "Move pointer to warp ripples · <kbd>Space</kbd> Pause / Resume · <kbd>R</kbd> Reset clock";
+              : mode === "image"
+                ? "Khronos KTX2 (7 rainbow mips) · PNG · Progressive JPEG · BMP via <code>grout_image_host.wasm</code> · <kbd>1</kbd>–<kbd>4</kbd> Format · <kbd>Space</kbd> Pause mip sweep"
+                : "Move pointer to warp ripples · <kbd>Space</kbd> Pause / Resume · <kbd>R</kbd> Reset clock";
       }
 
       host = await TessWebHost.create({
         nagaUrlOrBytes: "./naga.wasm",
         audioMixerUrlOrBytes: "./grout_audio_mixer.wasm",
         audioWorkletUrl: "./audio_worklet.mjs",
+        imageHostUrlOrBytes: "./grout_image_host.wasm",
         backend: gfx.backend,
         device: gfx.device,
         context: gfx.context,
@@ -299,7 +317,13 @@ async function main() {
       });
 
       const wasmUrl =
-        mode === "audio" ? "./audio_demo_mod.wasm" : mode === "ui" ? "./ui_demo_mod.wasm" : "./demo_mod.wasm";
+        mode === "audio"
+          ? "./audio_demo_mod.wasm"
+          : mode === "ui"
+            ? "./ui_demo_mod.wasm"
+            : mode === "image"
+              ? "./image_demo_mod.wasm"
+              : "./demo_mod.wasm";
       await host.loadMod(wasmUrl, { ownerId: 101, depRank: 0 });
 
       if (mode === "wave") {
@@ -328,6 +352,8 @@ async function main() {
           "Safety: 5ms click-free gain ramps + soft-knee Master limiter",
         ].join("\n");
         drawAudioRadar();
+      } else if (mode === "image") {
+        statHook.textContent = "KTX2 · PNG · JPG · BMP";
       } else {
         statHook.textContent = "Slate SDF";
       }
@@ -384,6 +410,14 @@ async function main() {
           const clicks = typeof host.guest?.exports?.ui_click_count === "function" ? host.guest.exports.ui_click_count() >>> 0 : 0;
           statEntities.textContent = `${frameRes} quads`;
           statEnergy.textContent = `${batches} batches · ${clicks} clicks`;
+        } else if (activeMode === "image") {
+          const names = ["KTX2", "PNG", "JPEG", "BMP"];
+          const slot = host.guest?.exports?.active_image_slot ? host.guest.exports.active_image_slot() >>> 0 : 0;
+          const iw = host.guest?.exports?.active_image_width ? host.guest.exports.active_image_width() >>> 0 : 0;
+          const ih = host.guest?.exports?.active_image_height ? host.guest.exports.active_image_height() >>> 0 : 0;
+          const tot = host.guest?.exports?.total_mips_uploaded ? host.guest.exports.total_mips_uploaded() >>> 0 : 0;
+          statEntities.textContent = `${names[slot] ?? "IMG"} ${iw}×${ih}`;
+          statEnergy.textContent = `${frameRes} mips (${tot} total)`;
         } else {
           const m = host.readDemoMetrics();
           if (m) {
@@ -419,6 +453,10 @@ async function main() {
     modeAudioBtn?.addEventListener("click", (e) => {
       e.currentTarget?.blur?.();
       loadMode("audio");
+    });
+    modeImageBtn?.addEventListener("click", (e) => {
+      e.currentTarget?.blur?.();
+      loadMode("image");
     });
     await loadMode(activeMode);
   } catch (err) {

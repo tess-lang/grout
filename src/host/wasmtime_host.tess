@@ -18,6 +18,7 @@ Reload = ~/reload
 Asset = ~/asset
 Win = ~/window
 Audio = ~/audio
+Img = ~/image
 
 EntityId = Ecs/EntityId
 WorldId = Ecs/WorldId
@@ -82,6 +83,7 @@ public baseModPolicy = fun -> /ext/PolicySpec 'C with [
     p.denyCap "grout.input" "mod lacks input capability"
     p.denyCap "grout.gfx" "mod lacks gfx capability"
     p.denyCap "grout.audio" "mod lacks audio capability"
+    p.denyCap "grout.image" "mod lacks image capability"
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting core ECS/events/time plus `"grout.input"` while denying GPU access.
@@ -102,6 +104,7 @@ public inputModPolicy = fun -> /ext/PolicySpec 'C with [
     p.allowMemory "grout" "ecs" .read_write null
     p.denyCap "grout.gfx" "mod lacks gfx capability"
     p.denyCap "grout.audio" "mod lacks audio capability"
+    p.denyCap "grout.image" "mod lacks image capability"
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting all standard Layer 2 capabilities (ECS, events, time, input, window, gfx, mod).
@@ -120,6 +123,7 @@ public fullHostPolicy = fun -> /ext/PolicySpec 'C with [
     p.allowCap "grout.gfx"
     p.allowCap "grout.window"
     p.allowCap "grout.audio"
+    p.allowCap "grout.image"
     p.allowCap "grout.mod"
     p.allow_tess_hook <- true
     p.allowMemory "grout" "ecs" .read_write null
@@ -202,6 +206,8 @@ public WasmHostContext = newtype struct {
     .input: ptr 'C InputState
     ;;; Optional host-owned audio engine bridged onto `"grout.audio"` when permitted by policy.
     .audio: opt ptr 'C (Audio/AudioEngine 'C) = null
+    ;;; Optional host-owned image store bridged onto `"grout.image"` when permitted by policy.
+    .images: opt ptr 'C (Img/ImageStore 'C) = null
     ;;; Optional Layer 3 hook to attach custom capabilities during `EnvBuilder` setup.
     .extra_env_fn: opt ExtraEnvConfigFn = null
     ;;; Opaque user pointer forwarded to `extra_env_fn`.
@@ -1172,6 +1178,170 @@ private cbAudioSampleRate : WT/TessHostCallback = fun env, caller, _a, _na, res,
             null => U32 48000
         setResAt res 0 (WRT/valU32 sr)
 
+;; "grout.image" host callbacks
+
+private cbImageDecodeAuto : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        id = match hctx.images.
+            val st => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                st.decodeAuto bytes catch Img/ImageId.invalid
+            null => Img/ImageId.invalid
+        setResAt res 0 (WRT/valU32 (id.raw ()))
+
+private cbImageDecodeAs : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        id = match hctx.images.
+            val st => do
+                fmt = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                bytes = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                st.decodeAs fmt bytes catch Img/ImageId.invalid
+            null => Img/ImageId.invalid
+        setResAt res 0 (WRT/valU32 (id.raw ()))
+
+private cbImageGenMips : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.images.
+            val st => do
+                fc = argU32 args 1
+                flt: Img/MipFilter = if fc == 0. .box
+                    else if fc == 1. .triangle
+                    else if fc == 2. .lanczos3
+                    else if fc == 3. .kaiser
+                    else .nearest
+                st.generateMipmaps (Img/ImageId (argU32 args 0)) flt catch false
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbImageEncodeAs : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        blen = match hctx.images.
+            val st => do
+                fmt = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                q = /instr/castWrap U8 (/math/clamp (argU32 args 3) 1 100)
+                st.encodeAs (Img/ImageId (argU32 args 0)) fmt Img/EncodeOptions{ .jpeg_quality = q } catch U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 blen)
+
+private cbImageReadEncoded : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.images.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                src = st.lastEncodedBytes ()
+                n = /math/min src.len dst.len
+                when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
+                /instr/castWrap U32 n
+            null => U32 0
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbImageWidth : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => info.width
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageHeight : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => info.height
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageFormat : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => U32 (/refl/convert U8 info.format)
+                null => U32 3
+            null => U32 3
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageColorSpace : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => U32 (/refl/convert U8 info.color_space)
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageAlphaMode : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => U32 (/refl/convert U8 info.alpha_mode)
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipLevels : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => info.mip_levels
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipWidth : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
+                val ml => ml.width
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipHeight : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
+                val ml => ml.height
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipByteLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
+                val ml => /instr/castWrap U32 ml.byte_len
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipRowStride : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
+                val ml => ml.row_stride
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageReadMipBytes : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.images.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                src = st.mipBytes (Img/ImageId (argU32 args 0)) (argU32 args 1)
+                n = /math/min src.len dst.len
+                when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
+                /instr/castWrap U32 n
+            null => U32 0
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbImageUnload : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.images is val st.
+            _ = st.unload (Img/ImageId (argU32 args 0))
+
 private resolvePolicySpec = fun
     hctx: ptr 'C WasmHostContext
     mod_id: str $Rm
@@ -1355,6 +1525,30 @@ public configureGroutEnv = fun
         env.provideFunc "grout.audio" "setListener3D" a_9f32[..] ek cbAudioSetListener3D env_p
         env.provideFunc "grout.audio" "stopAll" a_f32[..] ek cbAudioStopAll env_p
         env.provideFunc "grout.audio" "sampleRate" ek a_i32[..] cbAudioSampleRate env_p
+
+    ;; "grout.image"
+    when isCapPermitted policy "grout.image".
+        i_1 = local [k_i32]
+        i_2 = local [k_i32, k_i32]
+        i_4 = local [k_i32, k_i32, k_i32, k_i32]
+
+        env.provideFunc "grout.image" "decodeAuto" i_2[..] i_1[..] cbImageDecodeAuto env_p
+        env.provideFunc "grout.image" "decodeAs" i_4[..] i_1[..] cbImageDecodeAs env_p
+        env.provideFunc "grout.image" "generateMipmaps" i_2[..] i_1[..] cbImageGenMips env_p
+        env.provideFunc "grout.image" "encodeAs" i_4[..] i_1[..] cbImageEncodeAs env_p
+        env.provideFunc "grout.image" "readEncodedBytes" i_2[..] i_1[..] cbImageReadEncoded env_p
+        env.provideFunc "grout.image" "width" i_1[..] i_1[..] cbImageWidth env_p
+        env.provideFunc "grout.image" "height" i_1[..] i_1[..] cbImageHeight env_p
+        env.provideFunc "grout.image" "format" i_1[..] i_1[..] cbImageFormat env_p
+        env.provideFunc "grout.image" "colorSpace" i_1[..] i_1[..] cbImageColorSpace env_p
+        env.provideFunc "grout.image" "alphaMode" i_1[..] i_1[..] cbImageAlphaMode env_p
+        env.provideFunc "grout.image" "mipLevels" i_1[..] i_1[..] cbImageMipLevels env_p
+        env.provideFunc "grout.image" "mipWidth" i_2[..] i_1[..] cbImageMipWidth env_p
+        env.provideFunc "grout.image" "mipHeight" i_2[..] i_1[..] cbImageMipHeight env_p
+        env.provideFunc "grout.image" "mipByteLen" i_2[..] i_1[..] cbImageMipByteLen env_p
+        env.provideFunc "grout.image" "mipRowStride" i_2[..] i_1[..] cbImageMipRowStride env_p
+        env.provideFunc "grout.image" "readMipBytes" i_4[..] i_1[..] cbImageReadMipBytes env_p
+        env.provideFunc "grout.image" "unload" i_1[..] ek cbImageUnload env_p
 
     ;; Optional Layer 3 engine capabilities (e.g. Mosaic's `"mosaic.render"`).
     when hctx.extra_env_fn is val hook_fn.

@@ -1,0 +1,369 @@
+;;; Dual-target portable image & mipmap demo mod (`image_demo_mod.tess`) exercising
+;;; `GroutImage` (`"grout.image"`) and `GroutGfx.writeTextureMip` (`"grout.gfx"`) across
+;;; browser WebGPU / WebGL2 (`grout_image_host.wasm` + `naga.wasm`) and trusted native plugins.
+;;;
+;;; Loads official KhronosGroup/KTX-Software sample assets across all four built-in codecs:
+;;; - Slot 0: KTX2 (`khronos_mip.ktx2`, 64x64, 7 color-coded sRGB mip levels)
+;;; - Slot 1: PNG (`khronos_color_grid.png`, 128x128 RGBA + generated 8-level Lanczos3 mip chain)
+;;; - Slot 2: Progressive JPEG (`khronos_iron_bars.jpg`, 128x128 + generated 8-level mip chain)
+;;; - Slot 3: BMP (`khronos_iron_bars.bmp`, 64x64 + generated 7-level mip chain)
+;;;
+;;; Renders a live split stage: left shows the full-resolution texture, while right renders a
+;;; smoothly zooming / receding quad so the GPU's hardware trilinear mipmap sampler sweeps
+;;; visually across all uploaded mipmap levels.
+
+gfx = ~/gfx
+img = ~/image
+win = ~/window
+
+private sample_ktx2 : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_mip.ktx2"
+private sample_png : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_color_grid.png"
+private sample_jpg : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_iron_bars.jpg"
+private sample_bmp : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_iron_bars.bmp"
+
+private g_heap_mem = shared (array 262144 U8) undefined
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+
+;;; 48-byte `std140` GPU uniform block shared between CPU, Wasm32, SPIR-V, WGSL, and GLSL ES 300.
+public ImageStageUniforms = struct [/attr/std140] {
+    ;;; Viewport dimensions `[width, height]` in physical pixels.
+    .viewport: vec 2 F32 = [960.0, 540.0]
+    ;;; Active quad destination rectangle `[x, y, w, h]` in normalized clip space `[-1, 1]`.
+    .quad_rect: vec 4 F32 = [-0.9, -0.7, 0.85, 1.4]
+    ;;; UV tiling multiplier (`1.0` for single image, higher to force mip LOD selection).
+    .uv_scale: F32 = 1.0
+    ;;; Elapsed animation time in seconds.
+    .time: F32 = 0.0
+    ;;; Checkerboard backdrop indicator (`1.0` draws alpha-checkered background behind transparent PNGs).
+    .show_checker: F32 = 1.0
+    ;;; Explicit 16-byte tail alignment padding.
+    .pad: F32 = 0.0
+}
+
+;;; Portable inline `.spirv32` textured quad shader translating cleanly to WGSL and GLSL ES 300.
+public image_shader = shader.
+    Varyings = struct {
+        .uv: vec 2 F32
+    }
+
+    uniforms = shared 'Uniform [/attr/binding 0 0] ImageStageUniforms
+    tex_img = shared 'UniformConstant [/attr/binding 0 1] /gpu/Image2D
+    tex_samp = shared 'UniformConstant [/attr/binding 0 2] /gpu/Sampler
+
+    vertex_index = shared 'Input [/attr/builtin .vertexIndex] U32
+    position = shared 'Output [/attr/builtin .position] vec 4 F32
+    vs_out = shared 'Output Varyings
+    fs_in = shared 'Input Varyings
+    out_color = shared 'Output [/attr/location 0] vec 4 F32
+
+    public vert = fun -> () with [
+        /attr/stage .vertex
+        /mem/Read 'Uniform
+        /mem/Read 'Input
+        /mem/Write 'Output
+    ].
+        u: ImageStageUniforms = uniforms
+        vi = vertex_index
+        cx: F32 = if vi == 2 or vi == 3 or vi == 5. 1.0 else 0.0
+        cy: F32 = if vi == 1 or vi == 4 or vi == 5. 1.0 else 0.0
+        ndc_x = u.quad_rect[0] + u.quad_rect[2] * cx
+        ndc_y = u.quad_rect[1] + u.quad_rect[3] * (1.0 - cy)
+        position <- /math/vec4 ndc_x ndc_y 0.0 1.0
+        vs_out <- Varyings{ .uv = /math/vec2 (cx * u.uv_scale) (cy * u.uv_scale) }
+
+    public frag = fun -> () with [
+        /attr/stage .fragment
+        /mem/Read 'Input
+        /mem/Read 'UniformConstant
+        /mem/Write 'Output
+    ].
+        uv: vec 2 F32 = fs_in.uv
+        samp_col = /gpu/sample2d tex_img tex_samp uv
+
+        ;; Subtle dark checkerboard backdrop visible through straight-alpha PNG corners.
+        cx = /math/floor (uv[0] * 10.0)
+        cy = /math/floor (uv[1] * 10.0)
+        parity = /math/fract ((cx + cy) * 0.5)
+        bg = if parity > 0.25. F32 0.14 else F32 0.09
+        a = /math/clamp samp_col[3] 0.0 1.0
+        r = /math/mix bg samp_col[0] a
+        g = /math/mix bg samp_col[1] a
+        b = /math/mix bg samp_col[2] a
+        out_color <- /math/vec4 r g b 1.0
+
+private g_shader = shared gfx/ShaderHandle.invalid
+private g_pipeline = shared gfx/PipelineHandle.invalid
+private g_sampler = shared gfx/SamplerHandle.invalid
+private g_ubo_left = shared gfx/BufferHandle.invalid
+private g_ubo_right = shared gfx/BufferHandle.invalid
+private g_textures = shared (array 4 gfx/TextureHandle) undefined
+private g_bg_left = shared (array 4 gfx/BindGroupHandle) undefined
+private g_bg_right = shared (array 4 gfx/BindGroupHandle) undefined
+private g_widths = shared (array 4 U32) undefined
+private g_heights = shared (array 4 U32) undefined
+private g_mip_counts = shared (array 4 U32) undefined
+
+private g_active_slot = shared U32 0
+private g_zoom_paused = shared false
+private g_manual_scale = shared F32 0.0
+private g_time = shared F32 0.0
+private g_total_mips_uploaded = shared U32 0
+
+private withModHeap = fun
+    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize image_demo_mod heap"
+        g_heap_ready <- true
+    g_heap_alloc.run body
+
+private loadSlot = fun
+    slot: USize
+    bytes: str 'Constant
+    gen_mips: Bool
+-> () with [
+    img/GroutImage
+    gfx/GroutGfx
+    /mem/ReadWrite 'Shared
+    /mem/Alloc 'Shared
+    /ctrl/Err
+].
+    id = img/GroutImage.decodeAuto bytes
+    /ctrl/assert 'ImageLoadFailed (id.isValid ()). "GroutImage.decodeAuto failed on embedded sample"
+    defer img/GroutImage.unload id
+
+    when gen_mips.
+        ok = img/GroutImage.generateMipmaps id .lanczos3
+        /ctrl/assert 'MipmapFailed ok. "GroutImage.generateMipmaps failed"
+
+    w = img/GroutImage.width id
+    h = img/GroutImage.height id
+    mips = img/GroutImage.mipLevels id
+    tex = img/uploadHostImageToGfx 'Shared id
+
+    g_textures[slot] <- tex
+    g_widths[slot] <- w
+    g_heights[slot] <- h
+    g_mip_counts[slot] <- mips
+    g_total_mips_uploaded <- g_total_mips_uploaded + mips
+
+    entries_l = local [
+        gfx/BindEntry{ .binding = 0, .kind = .uniform_buffer, .resource_id = g_ubo_left.raw () }
+        gfx/BindEntry{ .binding = 1, .kind = .sampled_texture, .resource_id = tex.raw () }
+        gfx/BindEntry{ .binding = 2, .kind = .sampler, .resource_id = g_sampler.raw () }
+    ]
+    entries_r = local [
+        gfx/BindEntry{ .binding = 0, .kind = .uniform_buffer, .resource_id = g_ubo_right.raw () }
+        gfx/BindEntry{ .binding = 1, .kind = .sampled_texture, .resource_id = tex.raw () }
+        gfx/BindEntry{ .binding = 2, .kind = .sampler, .resource_id = g_sampler.raw () }
+    ]
+    g_bg_left[slot] <- gfx/GroutGfx.createBindGroup 0 (@entries_l)[..]
+    g_bg_right[slot] <- gfx/GroutGfx.createBindGroup 0 (@entries_r)[..]
+
+;;; Register shader, decode all 4 Khronos sample images via `GroutImage`, generate mips, and upload to `GroutGfx`.
+public on_load = fun -> () with [
+    img/GroutImage
+    gfx/GroutGfx
+    win/GroutWindow
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    win/GroutWindow.setTitle "Tess Grout — Image & Mipmap Demo (KTX2 · PNG · JPEG · BMP)"
+    g_active_slot <- 0
+    g_zoom_paused <- false
+    g_manual_scale <- 0.0
+    g_time <- 0.0
+    g_total_mips_uploaded <- 0
+
+    g_shader <- gfx/registerShaderBlob image_shader.blob
+    g_pipeline <- gfx/GroutGfx.createRenderPipeline gfx/RenderPipelineDesc{
+        .shader = g_shader
+        .color_format = .surface_preferred
+        .topology = .triangle_list
+        .blend = .opaque
+        .cull = .none
+    }
+    g_sampler <- gfx/GroutGfx.createSampler gfx/SamplerDesc{
+        .min_filter = .linear
+        .mag_filter = .linear
+        .address_u = .repeat
+        .address_v = .repeat
+    }
+    ubo_sz = /instr/castWrap U32 (/refl/sizeOf ImageStageUniforms)
+    g_ubo_left <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
+        .size_bytes = ubo_sz
+        .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
+    }
+    g_ubo_right <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
+        .size_bytes = ubo_sz
+        .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
+    }
+
+    withModHeap fun.
+        ;; Slot 0: Official Khronos KTX2 already has 7 hand-authored color-coded mip levels.
+        loadSlot 0 sample_ktx2 false
+        ;; Slots 1..3: PNG, Progressive JPEG, and BMP get CPU sRGB-aware Lanczos3 mipmaps on the host.
+        loadSlot 1 sample_png true
+        loadSlot 2 sample_jpg true
+        loadSlot 3 sample_bmp true
+
+;;; Select active sample slot (`0=KTX2`, `1=PNG`, `2=JPEG`, `3=BMP`).
+public select_image_slot = fun slot: U32 -> () with [/mem/ReadWrite 'Shared].
+    when slot < 4.
+        g_active_slot <- slot
+
+;;; Toggle automatic zoom-sweep animation on the mipmap preview quad.
+public toggle_zoom_pause = fun -> U32 with [/mem/ReadWrite 'Shared].
+    g_zoom_paused <- not g_zoom_paused
+    if g_zoom_paused. 1 else 0
+
+;;; Set manual mip-zoom UV tiling factor (`0.0` returns to automatic smooth sweep).
+public set_mip_zoom = fun zoom: F32 -> () with [/mem/ReadWrite 'Shared].
+    g_manual_scale <- zoom
+
+;;; Return active slot index (`0..3`).
+public active_image_slot = fun -> U32 with [/mem/Read 'Shared].
+    g_active_slot
+
+;;; Return base width of active sample image.
+public active_image_width = fun -> U32 with [/mem/Read 'Shared].
+    g_widths[USize g_active_slot]
+
+;;; Return base height of active sample image.
+public active_image_height = fun -> U32 with [/mem/Read 'Shared].
+    g_heights[USize g_active_slot]
+
+;;; Return mipmap level count of active sample image.
+public active_image_mips = fun -> U32 with [/mem/Read 'Shared].
+    g_mip_counts[USize g_active_slot]
+
+;;; Return total mip levels uploaded across all 4 textures during `on_load`.
+public total_mips_uploaded = fun -> U32 with [/mem/Read 'Shared].
+    g_total_mips_uploaded
+
+;;; Step animation, process keyboard shortcuts (`1`-`4`, `Space`), and draw left/right texture quads.
+public on_frame = fun dt: F32, _elapsed: F32 -> U32 with [
+    gfx/GroutGfx
+    win/GroutInput
+    /mem/ReadWrite 'Shared
+].
+    when win/GroutInput.isKeyPressed win/key_1. g_active_slot <- 0
+    when win/GroutInput.isKeyPressed win/key_2. g_active_slot <- 1
+    when win/GroutInput.isKeyPressed win/key_3. g_active_slot <- 2
+    when win/GroutInput.isKeyPressed win/key_4. g_active_slot <- 3
+    when win/GroutInput.isKeyPressed win/key_space. g_zoom_paused <- not g_zoom_paused
+
+    unless g_zoom_paused.
+        g_time <- g_time + dt
+
+    sw = /refl/convert F32 (/math/max (U32 1) (gfx/GroutGfx.surfaceWidth ()))
+    sh = /refl/convert F32 (/math/max (U32 1) (gfx/GroutGfx.surfaceHeight ()))
+    aspect = sw / sh
+
+    ;; Compute square quad dimensions in NDC accounting for viewport aspect ratio.
+    quad_h = F32 1.38
+    quad_w = /math/min (F32 0.84) (quad_h / /math/max 0.25 aspect)
+    quad_h_adj = quad_w * aspect
+    quad_y = -quad_h_adj * 0.5
+
+    ;; Left quad: crisp 1:1 full-resolution texture preview.
+    u_left = ImageStageUniforms{
+        .viewport = [sw, sh]
+        .quad_rect = [-0.06 - quad_w, quad_y, quad_w, quad_h_adj]
+        .uv_scale = 1.0
+        .time = g_time
+        .show_checker = 1.0
+    }
+    gfx/writeUniform g_ubo_left 0 u_left
+
+    ;; Right quad: smoothly sweeps UV density across all mip levels (0 -> max) independent of canvas DPR.
+    slot = USize g_active_slot
+    quad_px = quad_w * 0.5 * sw
+    min_dim = /refl/convert F32 (/math/max (U32 1) (/math/min g_widths[slot] g_heights[slot]))
+    max_lod = /refl/convert F32 (/math/max (U32 1) (g_mip_counts[slot] - 1))
+    sweep = 0.5 - 0.5 * /math/cos (g_time * 0.85)
+    mip_tiling = if g_manual_scale > 0.0.
+        g_manual_scale
+    else if sweep <= 0.005.
+        F32 1.0
+    else
+        /math/max (F32 1.0) ((quad_px / min_dim) * /math/pow 2.0 (sweep * max_lod))
+    u_right = ImageStageUniforms{
+        .viewport = [sw, sh]
+        .quad_rect = [0.06, quad_y, quad_w, quad_h_adj]
+        .uv_scale = mip_tiling
+        .time = g_time
+        .show_checker = 1.0
+    }
+    gfx/writeUniform g_ubo_right 0 u_right
+
+    pass_desc = gfx/RenderPassDesc{
+        .target = gfx/TextureHandle.swapchain
+        .load_op = .clear
+        .store_op = .store
+        .clear_r = 0.03
+        .clear_g = 0.05
+        .clear_b = 0.10
+        .clear_a = 1.0
+    }
+    gfx/withRenderPass pass_desc fun.
+        gfx/GroutGfx.setPipeline g_pipeline
+        gfx/GroutGfx.setBindGroup 0 g_bg_left[slot]
+        gfx/GroutGfx.draw 6 1 0 0
+        gfx/GroutGfx.setBindGroup 0 g_bg_right[slot]
+        gfx/GroutGfx.draw 6 1 0 0
+
+    g_mip_counts[slot]
+
+;;; Release GPU resources cleanly on mod unload.
+public on_unload = fun -> () with [gfx/GroutGfx, /mem/ReadWrite 'Shared].
+    i = local USize 0
+    while i < 4.
+        when g_bg_left[i].isValid (). gfx/GroutGfx.destroyBindGroup g_bg_left[i]
+        when g_bg_right[i].isValid (). gfx/GroutGfx.destroyBindGroup g_bg_right[i]
+        when g_textures[i].isValid (). gfx/GroutGfx.destroyTexture g_textures[i]
+        g_bg_left[i] <- gfx/BindGroupHandle.invalid
+        g_bg_right[i] <- gfx/BindGroupHandle.invalid
+        g_textures[i] <- gfx/TextureHandle.invalid
+        i <- i + 1
+    when g_ubo_left.isValid (). gfx/GroutGfx.destroyBuffer g_ubo_left
+    when g_ubo_right.isValid (). gfx/GroutGfx.destroyBuffer g_ubo_right
+    when g_sampler.isValid (). gfx/GroutGfx.destroySampler g_sampler
+    when g_pipeline.isValid (). gfx/GroutGfx.destroyPipeline g_pipeline
+    when g_shader.isValid (). gfx/GroutGfx.destroyShader g_shader
+
+private parity_heap = shared (array 4194304 U8) undefined
+
+test image_demo_mod_trusted_native_plugin_parity = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice parity_heap[..]
+    fl.run fun.
+        st = local (img/ImageStore 'Shared).init ()
+        defer st.deinit ()
+        rec = local (gfx/GfxRecorder 'Shared).init 960 540
+        defer rec.deinit ()
+        ws = local win/WindowState{ .width = 960, .height = 540 }
+        inp = local win/InputState{}
+
+        img/runWithImageStore @st fun.
+            gfx/runWithGfxRecorder @rec fun.
+                win/runWithWindowState @ws fun.
+                    win/runWithInputState @inp fun.
+                        on_load ()
+                        ;; 7 (KTX2) + 8 (128x128 PNG) + 8 (128x128 JPG) + 7 (64x64 BMP) = 30 mip levels!
+                        /testing/expectEqual (U32 30) (total_mips_uploaded ())
+                        /testing/expectEqual (U32 4) rec.textures_created
+                        /testing/expectEqual (U32 30) rec.texture_mip_writes
+                        mips = on_frame 0.016 0.016
+                        /testing/expectEqual (U32 7) mips
+                        /testing/expectEqual (U32 2) rec.draw_count
+                        select_image_slot 1
+                        /testing/expectEqual (U32 128) (active_image_width ())
+                        /testing/expectEqual (U32 8) (active_image_mips ())
+                        on_unload ()

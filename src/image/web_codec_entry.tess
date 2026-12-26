@@ -1,0 +1,208 @@
+;;; Standalone freestanding `wasm32` image codec host entry point (`grout_image_host.wasm`).
+;;;
+;;; Compiled into `grout/tess-out/web-host/grout_image_host.wasm` so browser and Node.js hosts
+;;; implement `"grout.image"` with the exact same pure-Tess BMP/PNG/JPEG/KTX2 codecs and
+;;; sRGB/alpha-aware mipmap generator as native desktop hosts.
+
+it = ~/image/types
+st = ~/image/store
+
+private g_heap_mem = shared (array 8388608 U8) undefined
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+private g_store = shared (st/ImageStore 'Shared) undefined
+private g_initialized = shared false
+private g_xfer_buf = shared (opt str 'Shared) null
+private g_fmt_buf = shared (array 64 U8) undefined
+
+private withAlloc = fun
+    body: fun -> $O with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize grout_image_host heap"
+        g_heap_ready <- true
+    g_heap_alloc.run body
+
+private ensureInit = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    unless g_initialized.
+        g_store <- withAlloc fun. (st/ImageStore 'Shared).init ()
+        g_initialized <- true
+
+;;; Initialize (or re-initialize) the freestanding Wasm image host store.
+public grout_image_init = fun -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        withAlloc fun.
+            when g_initialized.
+                g_store.deinit ()
+                g_initialized <- false
+            g_store <- (st/ImageStore 'Shared).init ()
+            g_initialized <- true
+            U32 1
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Allocate or resize the linear-memory transfer buffer and return its byte offset (`0` on error).
+public grout_image_alloc = fun byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        withAlloc fun.
+            when g_xfer_buf is val prev.
+                /mem/free prev
+                g_xfer_buf <- null
+            when byte_len == 0. return U32 0
+            sl = /mem/allocZeroed 'Shared U8 (USize byte_len)
+            g_xfer_buf <- sl
+            /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize sl.ptr))
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Return linear-memory address of the 64-byte format-name scratch buffer.
+public grout_image_fmt_buf_ptr = fun -> U32.
+    /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize (@g_fmt_buf)))
+
+;;; Auto-detect and decode `byte_len` bytes previously copied into `grout_image_alloc`.
+public grout_image_decode_auto = fun byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        n = USize byte_len
+        xb = g_xfer_buf orelse return U32 0
+        when n == 0 or n > xb.len. return U32 0
+        id = withAlloc fun. g_store.decodeAuto xb[0 ..< n]
+        id.raw ()
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Explicitly decode `byte_len` bytes using the format name stored in `grout_image_fmt_buf_ptr`.
+public grout_image_decode_as = fun fmt_len: U32, byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        fn = USize fmt_len
+        n = USize byte_len
+        xb = g_xfer_buf orelse return U32 0
+        when fn == 0 or fn > 64 or n == 0 or n > xb.len. return U32 0
+        id = withAlloc fun. g_store.decodeAs g_fmt_buf[0 ..< fn] xb[0 ..< n]
+        id.raw ()
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Generate mipmaps in place on `image_id` using `filter_code` (`0..4`).
+public grout_image_generate_mipmaps = fun image_id: U32, filter_code: U32 -> U32
+    with [/mem/ReadWrite 'Shared].
+        do
+            ensureInit ()
+            flt: it/MipFilter = if filter_code == 0. .box
+                else if filter_code == 1. .triangle
+                else if filter_code == 2. .lanczos3
+                else if filter_code == 3. .kaiser
+                else .nearest
+            ok = withAlloc fun. g_store.generateMipmaps (it/ImageId image_id) flt
+            if ok. U32 1 else U32 0
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Encode `image_id` using the format name in `g_fmt_buf[0 ..< fmt_len]` and `quality`, returning byte length.
+public grout_image_encode_as = fun image_id: U32, fmt_len: U32, quality: U32 -> U32
+    with [/mem/ReadWrite 'Shared].
+        do
+            ensureInit ()
+            fn = USize fmt_len
+            when fn == 0 or fn > 64. return U32 0
+            q = /instr/castWrap U8 (/math/clamp quality 1 100)
+            withAlloc fun.
+                g_store.encodeAs (it/ImageId image_id) g_fmt_buf[0 ..< fn] it/EncodeOptions{ .jpeg_quality = q }
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Return linear-memory byte pointer of the most recent `grout_image_encode_as` output.
+public grout_image_encoded_ptr = fun -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return U32 0
+    sl = g_store.lastEncodedBytes ()
+    when sl.len == 0. return U32 0
+    /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize sl.ptr))
+
+;;; Return base width of `image_id` (`0` if invalid).
+public grout_image_width = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.info (it/ImageId image_id).
+        val info => info.width
+        null => 0
+
+;;; Return base height of `image_id` (`0` if invalid).
+public grout_image_height = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.info (it/ImageId image_id).
+        val info => info.height
+        null => 0
+
+;;; Return raw `PixelFormat` backing byte of `image_id`.
+public grout_image_format = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 3
+    match g_store.info (it/ImageId image_id).
+        val info => U32 (/refl/convert U8 info.format)
+        null => 3
+
+;;; Return raw `ColorSpace` backing byte of `image_id`.
+public grout_image_color_space = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.info (it/ImageId image_id).
+        val info => U32 (/refl/convert U8 info.color_space)
+        null => 0
+
+;;; Return raw `AlphaMode` backing byte of `image_id`.
+public grout_image_alpha_mode = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.info (it/ImageId image_id).
+        val info => U32 (/refl/convert U8 info.alpha_mode)
+        null => 0
+
+;;; Return mipmap level count of `image_id`.
+public grout_image_mip_levels = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.info (it/ImageId image_id).
+        val info => info.mip_levels
+        null => 0
+
+;;; Return width of mip `level` of `image_id`.
+public grout_image_mip_width = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.mipInfo (it/ImageId image_id) level.
+        val ml => ml.width
+        null => 0
+
+;;; Return height of mip `level` of `image_id`.
+public grout_image_mip_height = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.mipInfo (it/ImageId image_id) level.
+        val ml => ml.height
+        null => 0
+
+;;; Return byte length of mip `level` of `image_id`.
+public grout_image_mip_byte_len = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.mipInfo (it/ImageId image_id) level.
+        val ml => /instr/castWrap U32 ml.byte_len
+        null => 0
+
+;;; Return row stride in bytes of mip `level` of `image_id`.
+public grout_image_mip_row_stride = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.mipInfo (it/ImageId image_id) level.
+        val ml => ml.row_stride
+        null => 0
+
+;;; Return linear-memory byte pointer of mip `level` of `image_id` (`0` if invalid/empty).
+public grout_image_mip_ptr = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    sl = g_store.mipBytes (it/ImageId image_id) level
+    when sl.len == 0. return U32 0
+    /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize sl.ptr))
+
+;;; Unload `image_id` and reclaim its backing memory.
+public grout_image_unload = fun image_id: U32 -> () with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        _ = withAlloc fun. g_store.unload (it/ImageId image_id)
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> (). ()

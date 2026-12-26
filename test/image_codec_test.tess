@@ -1,0 +1,702 @@
+;;; Freestanding unit tests for `/compress` and `/grout/image`:
+;;; - `/compress` CRC-32, Adler-32, raw DEFLATE, and zlib inflate/deflate round-trips & validation
+;;; - BMP 24-bit BGR, 32-bit V4 BGRA, and RLE8 fixture decoding & encoding
+;;; - PNG R8/RGB8/RGBA8/R16/RGBA16, sRGB/linear chunks, indexed PLTE+tRNS, Adam7 interlaced, CRC validation
+;;; - JPEG baseline & progressive (SOF2) decoding and grayscale / 4:4:4 / 4:2:0 baseline encoding
+;;; - KTX2 multi-mip (`none` & `zlib` supercompression), DFD sRGB/linear, cubemap, 2D array, and BC7 passthrough
+;;; - CPU mipmap generation (POT/NPOT, sRGB energy conservation, premultiplied alpha anti-fringing, all 5 filters)
+;;; - Pluggable user-defined codecs in `CodecRegistry`, priority overrides, `/fs/MemoryFs`, and `AssetServer`
+;;; - `GroutImage` boundary effect (`runWithImageStore`) + end-to-end `GroutGfx.writeTextureMip` upload.
+;;;
+;;; Runs identically on both `--target=native` and `--target=wasm32`.
+
+img = ~/image
+gfx = ~/gfx
+asset = ~/asset
+
+private test_heap = shared (array 4194304 U8) undefined
+
+private fix_indexed_png : str 'Constant = /comptime/embedFile "fixtures/ref_indexed_trns.png"
+private fix_adam7_png : str 'Constant = /comptime/embedFile "fixtures/ref_adam7.png"
+private fix_baseline_jpg : str 'Constant = /comptime/embedFile "fixtures/ref_baseline_420.jpg"
+private fix_progressive_jpg : str 'Constant = /comptime/embedFile "fixtures/ref_progressive.jpg"
+private fix_rle8_bmp : str 'Constant = /comptime/embedFile "fixtures/ref_rle8.bmp"
+private fix_khronos_ktx2 : str 'Constant = /comptime/embedFile "fixtures/khronos_mip.ktx2"
+private fix_khronos_png : str 'Constant = /comptime/embedFile "fixtures/khronos_color_grid.png"
+private fix_khronos_jpg : str 'Constant = /comptime/embedFile "fixtures/khronos_iron_bars.jpg"
+private fix_khronos_bmp : str 'Constant = /comptime/embedFile "fixtures/khronos_iron_bars.bmp"
+
+private withHeap = fun
+    body: fun -> () with [
+        /mem/Alloc 'Shared
+        /mem/ReadWrite 'Shared
+        /ctrl/Err
+        ...$Rest
+    ]
+-> () with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[..]
+    fl.run body
+
+private absDiffU8 = fun a: U8, b: U8 -> U32.
+    if a >= b. U32 (a - b) else U32 (b - a)
+
+private computePsnr = fun a: str $Ra, b: str $Rb -> F64 with [/mem/Read Ra, /mem/Read Rb].
+    when a.len == 0 or a.len != b.len. return 0.0
+    mse = local F64 0.0
+    i = local USize 0
+    while i < a.len.
+        d = /refl/convert F64 (I32 a[i] - I32 b[i])
+        mse <- mse + d * d
+        i <- i + 1
+    mse <- mse / /refl/convert F64 a.len
+    when mse <= 1.0e-12. return 99.0
+    10.0 * /math/log10 (65025.0 / mse)
+
+test compress_crc32_adler32_and_zlib_roundtrip = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    ;; Standard RFC / IEEE test vectors.
+    /testing/expectEqual (U32 0xCBF43926) (/compress/crc32 "123456789")
+    /testing/expectEqual (U32 0x11E60398) (/compress/adler32 "Wikipedia")
+
+    withHeap fun.
+        ;; Repetitive payload should compress significantly under level 6.
+        src = local (/mem/ArrayList 'Shared U8).empty
+        defer src.deinit ()
+        i = local USize 0
+        while i < 200.
+            src.appendSlice "tess-lang/grout/image zlib compression round-trip! "
+            i <- i + 1
+
+        z6 = local /compress/deflateZlib 'Shared (src.slice ()) 6
+        defer z6.deinit ()
+        /testing/expect. z6.len () < src.len () / 10
+
+        dec6 = local /compress/inflateZlib 'Shared (z6.slice ())
+        defer dec6.deinit ()
+        /testing/expect. /mem/eql (dec6.slice ()) (src.slice ())
+
+        ;; Level 0 stored blocks round-trip verbatim.
+        z0 = local /compress/deflateZlib 'Shared (src.slice ()) 0
+        defer z0.deinit ()
+        dec0 = local /compress/inflateZlib 'Shared (z0.slice ())
+        defer dec0.deinit ()
+        /testing/expect. /mem/eql (dec0.slice ()) (src.slice ())
+
+        ;; Corrupted Adler-32 trailer must be rejected cleanly.
+        corrupt = local (/mem/ArrayList 'Shared U8).empty
+        defer corrupt.deinit ()
+        corrupt.appendSlice (z6.slice ())
+        last = corrupt.len () - 1
+        (corrupt.slice ())[last] <- (corrupt.slice ())[last] bxor 0xFF
+        bad_crc = local false
+        _ = do
+            d = local /compress/inflateZlib 'Shared (corrupt.slice ())
+            d.deinit ()
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> (). do
+                bad_crc <- true
+        /testing/expect bad_crc
+
+test bmp_encode_decode_24_32_and_rle8_fixture = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        ;; 24-bit RGB round-trip with non-4-byte-aligned width (7x5 tests row padding).
+        src24 = local (img/Image 'Shared).init2D 7 5 .rgb8_unorm .srgb .opaque
+        defer src24.deinit ()
+        y = local U32 0
+        while y < 5.
+            x = local U32 0
+            while x < 7.
+                src24.setPixelRgba8 x y [
+                    /instr/castWrap U8 (x * 35)
+                    /instr/castWrap U8 (y * 50)
+                    /instr/castWrap U8 ((x + y) * 20)
+                    255
+                ]
+                x <- x + 1
+            y <- y + 1
+
+        b24 = local img/encodeBmp 'Shared @src24
+        defer b24.deinit ()
+        /testing/expect. img/probeBmp (b24.slice ())
+        info24 = img/probeBmpInfo (b24.slice ())
+        /testing/expectEqual (U32 7) info24.width
+        /testing/expectEqual (U32 5) info24.height
+
+        dec24 = local img/decodeBmp 'Shared (b24.slice ())
+        defer dec24.deinit ()
+        /testing/expect. dec24.format == .rgb8_unorm
+        /testing/expect. /mem/eql (dec24.pixels ()) (src24.pixels ())
+
+        ;; 32-bit V4 BGRA round-trip preserving straight alpha.
+        src32 = local (img/Image 'Shared).init2D 4 4 .rgba8_unorm .srgb .straight
+        defer src32.deinit ()
+        src32.setPixelRgba8 0 0 [255, 10, 20, 255]
+        src32.setPixelRgba8 1 0 [10, 200, 30, 128]
+        src32.setPixelRgba8 2 1 [40, 50, 240, 0]
+        b32 = local img/encodeBmp 'Shared @src32
+        defer b32.deinit ()
+        dec32 = local img/decodeBmp 'Shared (b32.slice ())
+        defer dec32.deinit ()
+        /testing/expect. dec32.format == .rgba8_unorm
+        /testing/expect. /mem/eql (dec32.pixels ()) (src32.pixels ())
+
+        ;; External Pillow-verified RLE8 paletted BMP fixture (16x16 four quadrants).
+        rle_img = local img/decodeBmp 'Shared fix_rle8_bmp
+        defer rle_img.deinit ()
+        /testing/expectEqual (U32 16) rle_img.width
+        /testing/expectEqual (U32 16) rle_img.height
+        p_tl = rle_img.getPixelRgba8 0 0
+        p_tr = rle_img.getPixelRgba8 12 0
+        p_bl = rle_img.getPixelRgba8 0 12
+        p_br = rle_img.getPixelRgba8 12 12
+        /testing/expect. p_tl[0] == 255 and p_tl[1] == 0 and p_tl[2] == 0
+        /testing/expect. p_tr[0] == 0 and p_tr[1] == 255 and p_tr[2] == 0
+        /testing/expect. p_bl[0] == 0 and p_bl[1] == 0 and p_bl[2] == 255
+        /testing/expect. p_br[0] == 255 and p_br[1] == 255 and p_br[2] == 0
+
+test png_formats_interlace_indexed_and_crc_validation = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        ;; RGBA8 sRGB encode/decode round-trip (preserves straight alpha without premultiplying).
+        src = local (img/Image 'Shared).init2D 11 9 .rgba8_unorm .srgb .straight
+        defer src.deinit ()
+        y = local U32 0
+        while y < 9.
+            x = local U32 0
+            while x < 11.
+                src.setPixelRgba8 x y [
+                    /instr/castWrap U8 (x * 23)
+                    /instr/castWrap U8 (y * 27)
+                    /instr/castWrap U8 ((x bxor y) * 17)
+                    /instr/castWrap U8 (if (x + y) % 2 == 0. 255 else 96)
+                ]
+                x <- x + 1
+            y <- y + 1
+
+        encoded = local img/encodePng 'Shared @src
+        defer encoded.deinit ()
+        /testing/expect. img/probePng (encoded.slice ())
+        pinfo = img/probePngInfo (encoded.slice ())
+        /testing/expectEqual (U32 11) pinfo.width
+        /testing/expectEqual (U32 9) pinfo.height
+        /testing/expect. pinfo.format == .rgba8_unorm
+        /testing/expect. pinfo.color_space == .srgb
+
+        dec = local img/decodePng 'Shared (encoded.slice ())
+        defer dec.deinit ()
+        /testing/expect. dec.color_space == .srgb
+        /testing/expect. dec.alpha_mode == .straight
+        /testing/expect. /mem/eql (dec.pixels ()) (src.pixels ())
+
+        ;; 16-bit linear RGBA16 round-trip (gAMA=100000 -> ColorSpace.linear).
+        src16 = local (img/Image 'Shared).init2D 4 3 .rgba16_unorm .linear .straight
+        defer src16.deinit ()
+        px16 = src16.pixels ()
+        k = local USize 0
+        while k < 4 * 3 * 4.
+            /bits/writeLeU16 px16 (k * 2) (/instr/castWrap U16 (k * 1313 + 7))
+            k <- k + 1
+        p16 = local img/encodePng 'Shared @src16
+        defer p16.deinit ()
+        dec16 = local img/decodePng 'Shared (p16.slice ())
+        defer dec16.deinit ()
+        /testing/expect. dec16.format == .rgba16_unorm
+        /testing/expect. dec16.color_space == .linear
+        /testing/expect. /mem/eql (dec16.pixels ()) (src16.pixels ())
+
+        ;; External Pillow-generated indexed PNG with tRNS chunk.
+        idx_img = local img/decodePng 'Shared fix_indexed_png
+        defer idx_img.deinit ()
+        /testing/expectEqual (U32 16) idx_img.width
+        /testing/expectEqual (U32 16) idx_img.height
+        /testing/expect. idx_img.format == .rgba8_unorm
+        q0 = idx_img.getPixelRgba8 2 2
+        q1 = idx_img.getPixelRgba8 12 2
+        q2 = idx_img.getPixelRgba8 2 12
+        q3 = idx_img.getPixelRgba8 12 12
+        /testing/expect. q0[0] == 255 and q0[3] == 255
+        /testing/expect. q1[1] == 200 and q1[3] == 128
+        /testing/expect. q2[2] == 255 and q2[3] == 0
+        /testing/expect. q3[0] == 240 and q3[3] == 255
+
+        ;; External Pillow-verified 17x13 Adam7 interlaced RGBA8 PNG.
+        a7 = local img/decodePng 'Shared fix_adam7_png
+        defer a7.deinit ()
+        /testing/expectEqual (U32 17) a7.width
+        /testing/expectEqual (U32 13) a7.height
+        ay = local U32 0
+        while ay < 13.
+            ax = local U32 0
+            while ax < 17.
+                px = a7.getPixelRgba8 ax ay
+                /testing/expectEqual (/instr/castWrap U8 ((ax * 15) band 255)) px[0]
+                /testing/expectEqual (/instr/castWrap U8 ((ay * 19) band 255)) px[1]
+                /testing/expectEqual (/instr/castWrap U8 (((ax + ay) * 9) band 255)) px[2]
+                exp_a: U8 = if (ax + ay) % 3 != 0. 255 else 128
+                /testing/expectEqual exp_a px[3]
+                ax <- ax + 1
+            ay <- ay + 1
+
+        ;; Flipping a byte inside IHDR must fail CRC-32 verification.
+        tampered = local (/mem/ArrayList 'Shared U8).empty
+        defer tampered.deinit ()
+        tampered.appendSlice (encoded.slice ())
+        (tampered.slice ())[20] <- (tampered.slice ())[20] bxor 0x01
+        crc_failed = local false
+        _ = do
+            bad = local img/decodePng 'Shared (tampered.slice ())
+            bad.deinit ()
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> (). do
+                crc_failed <- true
+        /testing/expect crc_failed
+
+test jpeg_encode_decode_baseline_and_progressive_fixtures = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        ;; Smooth 24x24 RGB gradient encoded at Q=92 (both 4:4:4 and 4:2:0) and decoded back.
+        src = local (img/Image 'Shared).init2D 24 24 .rgb8_unorm .srgb .opaque
+        defer src.deinit ()
+        y = local U32 0
+        while y < 24.
+            x = local U32 0
+            while x < 24.
+                src.setPixelRgba8 x y [
+                    /instr/castWrap U8 (x * 10)
+                    /instr/castWrap U8 (y * 10)
+                    /instr/castWrap U8 (240 - (x + y) * 5)
+                    255
+                ]
+                x <- x + 1
+            y <- y + 1
+
+        j444 = local img/encodeJpeg 'Shared @src img/EncodeOptions{
+            .jpeg_quality = 92
+            .jpeg_subsampling = .yuv444
+        }
+        defer j444.deinit ()
+        /testing/expect. img/probeJpeg (j444.slice ())
+        jinfo = img/probeJpegInfo (j444.slice ())
+        /testing/expectEqual (U32 24) jinfo.width
+        /testing/expectEqual (U32 24) jinfo.height
+        d444 = local img/decodeJpeg 'Shared (j444.slice ())
+        defer d444.deinit ()
+        /testing/expect. computePsnr (src.pixels ()) (d444.pixels ()) > 38.0
+
+        j420 = local img/encodeJpeg 'Shared @src img/EncodeOptions{
+            .jpeg_quality = 92
+            .jpeg_subsampling = .yuv420
+        }
+        defer j420.deinit ()
+        d420 = local img/decodeJpeg 'Shared (j420.slice ())
+        defer d420.deinit ()
+        /testing/expect. computePsnr (src.pixels ()) (d420.pixels ()) > 35.0
+
+        ;; Grayscale JPEG round-trip.
+        gray = local (img/Image 'Shared).init2D 16 16 .r8_unorm .srgb .opaque
+        defer gray.deinit ()
+        gy = local U32 0
+        while gy < 16.
+            gx = local U32 0
+            while gx < 16.
+                v = /instr/castWrap U8 ((gx + gy) * 8)
+                gray.setPixelRgba8 gx gy [v, v, v, 255]
+                gx <- gx + 1
+            gy <- gy + 1
+        jg = local img/encodeJpeg 'Shared @gray img/EncodeOptions{ .jpeg_quality = 95 }
+        defer jg.deinit ()
+        dg = local img/decodeJpeg 'Shared (jg.slice ())
+        defer dg.deinit ()
+        /testing/expect. dg.format == .r8_unorm
+        /testing/expect. computePsnr (gray.pixels ()) (dg.pixels ()) > 40.0
+
+        ;; External Pillow-generated Baseline 4:2:0 and Progressive (SOF2) 4:2:0 JPEG fixtures.
+        dec_base = local img/decodeJpeg 'Shared fix_baseline_jpg
+        defer dec_base.deinit ()
+        /testing/expectEqual (U32 24) dec_base.width
+        /testing/expectEqual (U32 24) dec_base.height
+        /testing/expect. computePsnr (src.pixels ()) (dec_base.pixels ()) > 35.0
+
+        dec_prog = local img/decodeJpeg 'Shared fix_progressive_jpg
+        defer dec_prog.deinit ()
+        /testing/expectEqual (U32 24) dec_prog.width
+        /testing/expectEqual (U32 24) dec_prog.height
+        /testing/expect. computePsnr (src.pixels ()) (dec_prog.pixels ()) > 35.0
+
+test mipmap_srgb_energy_premul_alpha_npot_and_filters = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        ;; 16x16 black/white checkerboard: sRGB box downsample averages linear 0.5 -> sRGB ~188 (not naive 128!).
+        chk_srgb = local (img/Image 'Shared).init2D 16 16 .rgba8_unorm .srgb .opaque
+        defer chk_srgb.deinit ()
+        chk_lin = local (img/Image 'Shared).init2D 16 16 .rgba8_unorm .linear .opaque
+        defer chk_lin.deinit ()
+        y = local U32 0
+        while y < 16.
+            x = local U32 0
+            while x < 16.
+                v: U8 = if (x + y) band 1 == 0. 255 else 0
+                chk_srgb.setPixelRgba8 x y [v, v, v, 255]
+                chk_lin.setPixelRgba8 x y [v, v, v, 255]
+                x <- x + 1
+            y <- y + 1
+
+        ms = local img/generateMipmaps 'Shared @chk_srgb .box
+        defer ms.deinit ()
+        /testing/expectEqual (U32 5) ms.mip_levels
+        m1_s = ms.mipSlice 1
+        /testing/expect. m1_s[0] >= 185 and m1_s[0] <= 191
+
+        ml = local img/generateMipmaps 'Shared @chk_lin .box
+        defer ml.deinit ()
+        m1_l = ml.mipSlice 1
+        /testing/expect. m1_l[0] >= 126 and m1_l[0] <= 129
+
+        ;; Premultiplied alpha anti-fringing: opaque red beside transparent black keeps pure red RGB (255, 0, 0).
+        fringe = local (img/Image 'Shared).init2D 4 4 .rgba8_unorm .linear .straight
+        defer fringe.deinit ()
+        y <- 0
+        while y < 4.
+            fringe.setPixelRgba8 0 y [255, 0, 0, 255]
+            fringe.setPixelRgba8 1 y [0, 0, 0, 0]
+            fringe.setPixelRgba8 2 y [255, 0, 0, 255]
+            fringe.setPixelRgba8 3 y [0, 0, 0, 0]
+            y <- y + 1
+        mf = local img/generateMipmaps 'Shared @fringe .box
+        defer mf.deinit ()
+        f1 = mf.mipSlice 1
+        /testing/expectEqual (U8 255) f1[0]
+        /testing/expectEqual (U8 0) f1[1]
+        /testing/expectEqual (U8 0) f1[2]
+        /testing/expect. f1[3] >= 126 and f1[3] <= 129
+
+        ;; NPOT 13x9 produces 4 levels: 13x9 -> 6x4 -> 3x2 -> 1x1 across all filter modes.
+        npot = local (img/Image 'Shared).init2D 13 9 .rgba8_unorm .srgb .straight
+        defer npot.deinit ()
+        /mem/fill (npot.pixels ()) 200
+        filters : array _ img/MipFilter = [.box, .triangle, .lanczos3, .kaiser, .nearest]
+        fi = local USize 0
+        while fi < 5.
+            mn = local img/generateMipmaps 'Shared @npot filters[fi]
+            defer mn.deinit ()
+            /testing/expectEqual (U32 4) mn.mip_levels
+            /testing/expectEqual (U32 6) (mn.mipInfo 1).width
+            /testing/expectEqual (U32 4) (mn.mipInfo 1).height
+            /testing/expectEqual (U32 3) (mn.mipInfo 2).width
+            /testing/expectEqual (U32 2) (mn.mipInfo 2).height
+            /testing/expectEqual (U32 1) (mn.mipInfo 3).width
+            /testing/expectEqual (U32 1) (mn.mipInfo 3).height
+            ;; Constant image must stay ~200 at mip 3 regardless of filter.
+            /testing/expect. absDiffU8 (mn.mipSlice 3)[0] 200 <= 2
+            fi <- fi + 1
+
+        ;; Format conversion round-trip RGBA8 -> RGBA16F -> RGBA32F -> BGRA8 -> RGBA8.
+        hf = local img/convertFormat 'Shared @chk_srgb .rgba16_float .linear .opaque
+        defer hf.deinit ()
+        ff = local img/convertFormat 'Shared @hf .rgba32_float .linear .opaque
+        defer ff.deinit ()
+        bg = local img/convertFormat 'Shared @ff .bgra8_unorm .srgb .opaque
+        defer bg.deinit ()
+        back = local img/convertFormat 'Shared @bg .rgba8_unorm .srgb .opaque
+        defer back.deinit ()
+        /testing/expect. /mem/eql (back.pixels ()) (chk_srgb.pixels ())
+
+test ktx2_mipmaps_supercompression_cubemap_and_bc7_passthrough = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        ;; Multi-mip RGBA8 sRGB image encoded to KTX2 with both Zlib and None supercompression.
+        base_img = local (img/Image 'Shared).init2D 16 16 .rgba8_unorm .srgb .straight
+        defer base_img.deinit ()
+        y = local U32 0
+        while y < 16.
+            x = local U32 0
+            while x < 16.
+                base_img.setPixelRgba8 x y [
+                    /instr/castWrap U8 (x * 16)
+                    /instr/castWrap U8 (y * 16)
+                    120
+                    255
+                ]
+                x <- x + 1
+            y <- y + 1
+        mipped = local img/generateMipmaps 'Shared @base_img .lanczos3
+        defer mipped.deinit ()
+
+        k_zlib = local img/encodeKtx2 'Shared @mipped img/EncodeOptions{
+            .ktx2_supercompression = .zlib
+            .include_mipmaps = true
+        }
+        defer k_zlib.deinit ()
+        /testing/expect. img/probeKtx2 (k_zlib.slice ())
+        kinfo = img/probeKtx2Info (k_zlib.slice ())
+        /testing/expectEqual (U32 16) kinfo.width
+        /testing/expectEqual (U32 16) kinfo.height
+        /testing/expectEqual (U32 5) kinfo.mip_levels
+        /testing/expect. kinfo.color_space == .srgb
+
+        dec_z = local img/decodeKtx2 'Shared (k_zlib.slice ())
+        defer dec_z.deinit ()
+        /testing/expectEqual (U32 5) dec_z.mip_levels
+        /testing/expect. dec_z.color_space == .srgb
+        lvl = local U32 0
+        while lvl < 5.
+            /testing/expect. /mem/eql (dec_z.mipSlice lvl) (mipped.mipSlice lvl)
+            lvl <- lvl + 1
+
+        k_none = local img/encodeKtx2 'Shared @mipped img/EncodeOptions{
+            .ktx2_supercompression = .none
+            .include_mipmaps = true
+        }
+        defer k_none.deinit ()
+        /testing/expect. k_zlib.len () < k_none.len ()
+        dec_n = local img/decodeKtx2 'Shared (k_none.slice ())
+        defer dec_n.deinit ()
+        /testing/expect. /mem/eql (dec_n.data.slice ()) (mipped.data.slice ())
+
+        ;; 6-face Cubemap with 3 mip levels.
+        cube = local (img/Image 'Shared).initWithLayout 8 8 1 3 1 6 .cubemap .rgba8_unorm .linear .opaque
+        defer cube.deinit ()
+        f = local U32 0
+        while f < 6.
+            /mem/fill (cube.subresourceSlice 0 0 f) (/instr/castWrap U8 (f * 37 + 11))
+            /mem/fill (cube.subresourceSlice 1 0 f) (/instr/castWrap U8 (f * 37 + 22))
+            /mem/fill (cube.subresourceSlice 2 0 f) (/instr/castWrap U8 (f * 37 + 33))
+            f <- f + 1
+        k_cube = local img/encodeKtx2 'Shared @cube img/EncodeOptions{ .ktx2_supercompression = .zlib }
+        defer k_cube.deinit ()
+        dec_cube = local img/decodeKtx2 'Shared (k_cube.slice ())
+        defer dec_cube.deinit ()
+        /testing/expect. dec_cube.kind == .cubemap
+        /testing/expectEqual (U32 6) dec_cube.face_count
+        /testing/expectEqual (U32 3) dec_cube.mip_levels
+        /testing/expect. dec_cube.color_space == .linear
+        /testing/expect. /mem/eql (dec_cube.subresourceSlice 2 0 5) (cube.subresourceSlice 2 0 5)
+
+        ;; BC7 4x4 block-compressed passthrough with 3 mip levels (8x8 -> 4x4 -> 2x2).
+        bc7 = local (img/Image 'Shared).initWithLayout 8 8 1 3 1 1 .tex_2d .bc7_rgba_unorm .srgb .straight
+        defer bc7.deinit ()
+        /testing/expectEqual (USize 64) (bc7.mipSlice 0).len
+        /testing/expectEqual (USize 16) (bc7.mipSlice 1).len
+        /testing/expectEqual (USize 16) (bc7.mipSlice 2).len
+        /mem/fill (bc7.mipSlice 0) 0xA5
+        /mem/fill (bc7.mipSlice 1) 0x5A
+        /mem/fill (bc7.mipSlice 2) 0xCC
+        k_bc7 = local img/encodeKtx2 'Shared @bc7 img/EncodeOptions{ .ktx2_supercompression = .none }
+        defer k_bc7.deinit ()
+        dec_bc7 = local img/decodeKtx2 'Shared (k_bc7.slice ())
+        defer dec_bc7.deinit ()
+        /testing/expect. dec_bc7.format == .bc7_rgba_unorm
+        /testing/expect. dec_bc7.isCompressed ()
+        /testing/expect. dec_bc7.color_space == .srgb
+        /testing/expect. /mem/eql (dec_bc7.mipSlice 0) (bc7.mipSlice 0)
+        /testing/expect. /mem/eql (dec_bc7.mipSlice 2) (bc7.mipSlice 2)
+
+;; Custom user-defined "timg" codec (magic "TIMG" + LE u16 w, u16 h + RGBA8 pixels) for dogfooding CodecRegistry.
+private timgProbe : img/ProbeFn 'Shared = fun bytes, _ud.
+    bytes.len >= 8 and /mem/eql bytes[0 ..< 4] "TIMG"
+
+private timgInfo : img/DecodeInfoFn 'Shared = fun bytes, _ud.
+    /ctrl/assert 'InvalidTimg (bytes.len >= 8 and /mem/eql bytes[0 ..< 4] "TIMG"). "invalid TIMG header"
+    img/ImageInfo{
+        .width = U32 (/bits/readLeU16 bytes 4)
+        .height = U32 (/bits/readLeU16 bytes 6)
+        .format = .rgba8_unorm
+        .color_space = .srgb
+        .alpha_mode = .straight
+    }
+
+private timgDecode : img/DecodeFn 'Shared = fun bytes, _ud.
+    /ctrl/assert 'InvalidTimg (bytes.len >= 8 and /mem/eql bytes[0 ..< 4] "TIMG"). "invalid TIMG header"
+    w = U32 (/bits/readLeU16 bytes 4)
+    h = U32 (/bits/readLeU16 bytes 6)
+    expected = USize w * USize h * 4
+    /ctrl/assert 'InvalidTimg (bytes.len >= 8 + expected). "truncated TIMG payload"
+    (img/Image 'Shared).fromPixels2D w h .rgba8_unorm bytes[8 ..< 8 + expected] .srgb .straight
+
+private timgEncode : img/EncodeFn 'Shared = fun im, _opts, _ud.
+    out = local (/mem/ArrayList 'Shared U8).empty
+    unwind defer out.deinit ()
+    out.appendSlice "TIMG"
+    /bits/appendLeU16 @out (/instr/castWrap U16 im.width)
+    /bits/appendLeU16 @out (/instr/castWrap U16 im.height)
+    out.appendSlice (im.pixels ())
+    out
+
+test user_defined_codec_registry_memoryfs_and_asset_server = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        reg = local (img/CodecRegistry 'Shared).withBuiltins ()
+        defer reg.deinit ()
+        /testing/expectEqual (USize 4) (reg.count ())
+
+        ;; Register user-defined TIMG codec.
+        reg.register (img/ImageCodec 'Shared){
+            .name = "timg"
+            .extensions = "timg,ti"
+            .priority = 10
+            .probe = timgProbe
+            .decode_info = timgInfo
+            .decode = timgDecode
+            .encode = timgEncode
+        }
+        /testing/expectEqual (USize 5) (reg.count ())
+
+        src = local (img/Image 'Shared).init2D 3 2 .rgba8_unorm .srgb .straight
+        defer src.deinit ()
+        src.setPixelRgba8 1 1 [11, 22, 33, 44]
+
+        ;; Encode & auto-detect via CodecRegistry.
+        enc = local reg.encode "timg" @src
+        defer enc.deinit ()
+        info = reg.probeInfo (enc.slice ())
+        /testing/expectEqual (U32 3) info.width
+        /testing/expectEqual (U32 2) info.height
+
+        dec = local reg.decode (enc.slice ())
+        defer dec.deinit ()
+        px = dec.getPixelRgba8 1 1
+        /testing/expect. px[0] == 11 and px[1] == 22 and px[2] == 33 and px[3] == 44
+
+        ;; Round-trip through freestanding /fs/MemoryFs (`writeFile` + `readFile`).
+        vfs = local (/fs/MemoryFs 'Shared).empty
+        defer vfs.deinit ()
+        vfs.runWrite fun.
+            reg.writeFile "sprites/hero.timg" @src
+            reg.writeFile "sprites/hero.png" @src
+        vfs.runRead fun.
+            f_timg = local reg.readFile "sprites/hero.timg"
+            defer f_timg.deinit ()
+            f_png = local reg.readFile "sprites/hero.png"
+            defer f_png.deinit ()
+            /testing/expect. /mem/eql (f_timg.pixels ()) (src.pixels ())
+            /testing/expect. /mem/eql (f_png.pixels ()) (src.pixels ())
+
+        ;; AssetServer integration (`decodeAsset`).
+        srv = local (asset/AssetServer 'Shared).init ()
+        defer srv.deinit ()
+        _ = srv.mountOwnedRaw "res://textures/hero.timg" (enc.slice ()) 1
+        view = srv.getBytes "res://textures/hero.timg"
+        a_img = local reg.decodeAsset view
+        defer a_img.deinit ()
+        /testing/expect. /mem/eql (a_img.pixels ()) (src.pixels ())
+
+test grout_image_boundary_effect_and_gfx_mipmap_upload = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        st = local (img/ImageStore 'Shared).init ()
+        defer st.deinit ()
+        rec = local (gfx/GfxRecorder 'Shared).init 1280 720
+        defer rec.deinit ()
+
+        ;; Build a 16x16 PNG in memory to feed through the "grout.image" boundary effect.
+        src = local (img/Image 'Shared).init2D 16 16 .rgba8_unorm .srgb .straight
+        defer src.deinit ()
+        /mem/fill (src.pixels ()) 180
+        png_bytes = local img/encodePng 'Shared @src
+        defer png_bytes.deinit ()
+
+        ;; Run GroutImage + GroutGfx together via zero-overhead `where` handlers.
+        img/runWithImageStore @st fun.
+            gfx/runWithGfxRecorder @rec fun.
+                id = img/GroutImage.decodeAuto (png_bytes.slice ())
+                /testing/expect. id.isValid ()
+                /testing/expectEqual (U32 16) (img/GroutImage.width id)
+                /testing/expectEqual (U32 1) (img/GroutImage.mipLevels id)
+
+                ;; Generate mipmaps on host, encode to KTX2, re-decode KTX2, and upload all 5 mips to GroutGfx.
+                /testing/expect. img/GroutImage.generateMipmaps id .lanczos3
+                /testing/expectEqual (U32 5) (img/GroutImage.mipLevels id)
+
+                ktx_len = img/GroutImage.encodeAs id "ktx2" 85
+                /testing/expect. ktx_len > 80
+                ktx_buf = local (/mem/ArrayList 'Shared U8).empty
+                defer ktx_buf.deinit ()
+                ktx_buf.resizeFill (USize ktx_len) 0
+                got = img/GroutImage.readEncodedBytes (ktx_buf.slice ())
+                /testing/expectEqual ktx_len got
+
+                id2 = img/GroutImage.decodeAuto (ktx_buf.slice ())
+                /testing/expect. id2.isValid ()
+                /testing/expectEqual (U32 5) (img/GroutImage.mipLevels id2)
+
+                tex = img/uploadHostImageToGfx 'Shared id2
+                /testing/expect. tex.isValid ()
+                img/GroutImage.unload id
+                img/GroutImage.unload id2
+
+        ;; Verify GfxRecorder received 1 texture with 5 mip levels and all 5 writeTextureMip uploads.
+        /testing/expectEqual (U32 1) rec.textures_created
+        /testing/expectEqual (U32 5) rec.last_texture_mip_levels
+        /testing/expectEqual (U32 5) rec.texture_mip_writes
+        ;; Total bytes across 16x16 + 8x8 + 4x4 + 2x2 + 1x1 RGBA8 = (256+64+16+4+1)*4 = 1364 bytes.
+        /testing/expectEqual (U64 1364) rec.texture_bytes_written
+        /testing/expectEqual (U32 0) (st.activeCount ())
+
+test khronos_official_ktx2_and_demo_fixtures_decode = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        reg = local (img/CodecRegistry 'Shared).withBuiltins ()
+        defer reg.deinit ()
+
+        ;; Official KhronosGroup/KTX-Software 64x64 7-mip RGBA8 sRGB rainbow pyramid.
+        ktx = local reg.decode fix_khronos_ktx2
+        defer ktx.deinit ()
+        /testing/expectEqual (U32 64) ktx.width
+        /testing/expectEqual (U32 64) ktx.height
+        /testing/expectEqual (U32 7) ktx.mip_levels
+        /testing/expect. ktx.format == .rgba8_unorm
+        /testing/expect. ktx.color_space == .srgb
+
+        ;; Verify all 7 Khronos color-coded mip levels (Red, Orange, Yellow, Green, Blue, Cyan, Magenta).
+        m0 = ktx.mipSlice 0
+        m1 = ktx.mipSlice 1
+        m2 = ktx.mipSlice 2
+        m3 = ktx.mipSlice 3
+        m4 = ktx.mipSlice 4
+        m5 = ktx.mipSlice 5
+        m6 = ktx.mipSlice 6
+        /testing/expect. m0[0] == 255 and m0[1] == 0 and m0[2] == 0
+        /testing/expect. m1[0] == 255 and m1[1] == 116 and m1[2] == 0
+        /testing/expect. m2[0] == 255 and m2[1] == 255 and m2[2] == 0
+        /testing/expect. m3[0] == 0 and m3[1] == 255 and m3[2] == 0
+        /testing/expect. m4[0] == 0 and m4[1] == 0 and m4[2] == 255
+        /testing/expect. m5[0] == 0 and m5[1] == 255 and m5[2] == 255
+        /testing/expect. m6[0] == 255 and m6[1] == 0 and m6[2] == 255
+
+        png = local reg.decode fix_khronos_png
+        defer png.deinit ()
+        /testing/expectEqual (U32 128) png.width
+        /testing/expectEqual (U32 128) png.height
+        /testing/expect. png.format == .rgba8_unorm
+
+        jpg = local reg.decode fix_khronos_jpg
+        defer jpg.deinit ()
+        /testing/expectEqual (U32 128) jpg.width
+        /testing/expectEqual (U32 128) jpg.height
+        /testing/expect. jpg.format == .rgb8_unorm
+
+        bmp = local reg.decode fix_khronos_bmp
+        defer bmp.deinit ()
+        /testing/expectEqual (U32 64) bmp.width
+        /testing/expectEqual (U32 64) bmp.height
+        /testing/expect. bmp.format == .rgb8_unorm

@@ -1,0 +1,1515 @@
+;;; Freestanding pure-Tess JPEG (ITU-T T.81 / JFIF) decoder and encoder for `/grout/image`.
+;;;
+;;; Decoder supports Baseline (`SOF0`), Extended Sequential (`SOF1`), and Progressive (`SOF2`)
+;;; DCT streams, grayscale / YCbCr / RGB / CMYK / YCCK, arbitrary chroma subsampling
+;;; (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1), 8/16-bit quantization tables, and `DRI`/`RSTn` restart markers.
+;;; Encoder emits JFIF Baseline (`SOF0`) streams with configurable quality (`1..=100`) and
+;;; `4:4:4` or `4:2:0` chroma subsampling.
+
+it = ~/image/types
+
+private jpeg_zigzag : array 64 USize = [
+    0, 1, 8, 16, 9, 2, 3, 10
+    17, 24, 32, 25, 18, 11, 4, 5
+    12, 19, 26, 33, 40, 48, 41, 34
+    27, 20, 13, 6, 7, 14, 21, 28
+    35, 42, 49, 56, 57, 50, 43, 36
+    29, 22, 15, 23, 30, 37, 44, 51
+    58, 59, 52, 45, 38, 31, 39, 46
+    53, 60, 61, 54, 47, 55, 62, 63
+]
+
+;; ITU-T T.81 Annex K standard luminance & chrominance quantization tables (in natural order).
+private std_luma_qt : array 64 U8 = [
+    16, 11, 10, 16, 24, 40, 51, 61
+    12, 12, 14, 19, 26, 58, 60, 55
+    14, 13, 16, 24, 40, 57, 69, 56
+    14, 17, 22, 29, 51, 87, 80, 62
+    18, 22, 37, 56, 68, 109, 103, 77
+    24, 35, 55, 64, 81, 104, 113, 92
+    49, 64, 78, 87, 103, 121, 120, 101
+    72, 92, 95, 98, 112, 100, 103, 99
+]
+
+private std_chroma_qt : array 64 U8 = [
+    17, 18, 24, 47, 99, 99, 99, 99
+    18, 21, 26, 66, 99, 99, 99, 99
+    24, 26, 56, 99, 99, 99, 99, 99
+    47, 66, 99, 99, 99, 99, 99, 99
+    99, 99, 99, 99, 99, 99, 99, 99
+    99, 99, 99, 99, 99, 99, 99, 99
+    99, 99, 99, 99, 99, 99, 99, 99
+    99, 99, 99, 99, 99, 99, 99, 99
+]
+
+;; Annex K standard Huffman tables for baseline JPEG encoding.
+private std_dc_luma_bits : array 16 U8 = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+private std_dc_luma_vals : array 12 U8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+private std_dc_chroma_bits : array 16 U8 = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+private std_dc_chroma_vals : array 12 U8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+private std_ac_luma_bits : array 16 U8 = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125]
+private std_ac_luma_vals : array 162 U8 = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28
+    0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89
+    0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7
+    0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5
+    0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8
+    0xF9, 0xFA
+]
+
+private std_ac_chroma_bits : array 16 U8 = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]
+private std_ac_chroma_vals : array 162 U8 = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0
+    0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26
+    0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48
+    0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68
+    0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87
+    0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5
+    0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3
+    0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA
+    0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8
+    0xF9, 0xFA
+]
+
+private dct_cos : array 64 F32 = [
+    0.35355339, 0.35355339, 0.35355339, 0.35355339, 0.35355339, 0.35355339, 0.35355339, 0.35355339
+    0.49039264, 0.41573481, 0.27778512, 0.09754516, -0.09754516, -0.27778512, -0.41573481, -0.49039264
+    0.46193977, 0.19134172, -0.19134172, -0.46193977, -0.46193977, -0.19134172, 0.19134172, 0.46193977
+    0.41573481, -0.09754516, -0.49039264, -0.27778512, 0.27778512, 0.49039264, 0.09754516, -0.41573481
+    0.35355339, -0.35355339, -0.35355339, 0.35355339, 0.35355339, -0.35355339, -0.35355339, 0.35355339
+    0.27778512, -0.49039264, 0.09754516, 0.41573481, -0.41573481, -0.09754516, 0.49039264, -0.27778512
+    0.19134172, -0.46193977, 0.46193977, -0.19134172, -0.19134172, 0.46193977, -0.46193977, 0.19134172
+    0.09754516, -0.27778512, 0.41573481, -0.49039264, 0.49039264, -0.41573481, 0.27778512, -0.09754516
+]
+
+;;; Fast magic-byte probe returning `true` when `bytes` begins with the JPEG `SOI` + marker prefix.
+public probeJpeg = fun bytes: str $R -> Bool with [/mem/Read R].
+    bytes.len >= 4 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF
+
+;;; Parse JPEG header metadata (`SOF0`/`SOF1`/`SOF2`) without decoding entropy scans.
+public probeJpegInfo = fun bytes: str $R -> it/ImageInfo with [/mem/Read R, /ctrl/Err].
+    unless probeJpeg bytes.
+        /ctrl/fail 'InvalidJpeg "missing JPEG SOI marker"
+
+    pos = local USize 2
+    while pos + 2 <= bytes.len.
+        while pos < bytes.len and bytes[pos] != 0xFF.
+            pos <- pos + 1
+        while pos < bytes.len and bytes[pos] == 0xFF.
+            pos <- pos + 1
+        when pos >= bytes.len. break
+        marker = bytes[pos]
+        pos <- pos + 1
+        when marker == 0xD9 or marker == 0xDA. break
+        when marker == 0x01 or (marker >= 0xD0 and marker <= 0xD8). continue
+        when pos + 2 > bytes.len.
+            /ctrl/fail 'InvalidJpeg "truncated JPEG segment length"
+        seg_len = USize (/bits/readBeU16 bytes pos)
+        when seg_len < 2 or pos + seg_len > bytes.len.
+            /ctrl/fail 'InvalidJpeg "invalid JPEG segment length"
+        when marker == 0xC0 or marker == 0xC1 or marker == 0xC2.
+            when seg_len < 8.
+                /ctrl/fail 'InvalidJpeg "truncated JPEG SOF segment"
+            h = U32 (/bits/readBeU16 bytes (pos + 3))
+            w = U32 (/bits/readBeU16 bytes (pos + 5))
+            nf = bytes[pos + 7]
+            when w == 0 or h == 0 or w > it/max_image_dim or h > it/max_image_dim.
+                /ctrl/fail 'InvalidJpeg "invalid JPEG dimensions"
+            fmt: it/PixelFormat = if nf == 1. .r8_unorm else .rgb8_unorm
+            return it/ImageInfo{
+                .width = w
+                .height = h
+                .depth = 1
+                .mip_levels = 1
+                .array_layers = 1
+                .face_count = 1
+                .kind = .tex_2d
+                .format = fmt
+                .color_space = .srgb
+                .alpha_mode = .opaque
+            }
+        pos <- pos + seg_len
+    /ctrl/fail 'InvalidJpeg "JPEG missing SOF frame header"
+
+private JpegHuffDec = struct {
+    .valid: Bool = false
+    .counts: array 17 U16 = [U16 0] ** 17
+    .symbols: array 256 U8 = [U8 0] ** 256
+    .mincode: array 17 I32 = [I32 0] ** 17
+    .maxcode: array 17 I32 = [I32 -1] ** 17
+    .valptr: array 17 I32 = [I32 0] ** 17
+}
+
+private buildJpegHuffDec = fun
+    counts: str $Rc
+    vals: str $Rv
+    out: ptr $Ro JpegHuffDec
+-> () with [/mem/Read Rc, /mem/Read Rv, /mem/ReadWrite Ro, /ctrl/Err].
+    total = local USize 0
+    i = local USize 0
+    while i < 16.
+        c = USize counts[i]
+        out.counts[i + 1] <- /instr/castWrap U16 c
+        total <- total + c
+        i <- i + 1
+    when total > 256 or total > vals.len.
+        /ctrl/fail 'InvalidJpeg "JPEG Huffman table symbol count out of range"
+    i <- 0
+    while i < total.
+        out.symbols[i] <- vals[i]
+        i <- i + 1
+
+    code = local I32 0
+    si = local I32 0
+    len = local USize 1
+    while len <= 16.
+        cnt = I32 out.counts[len]
+        if cnt == 0.
+            out.maxcode[len] <- -1
+            out.mincode[len] <- 0
+            out.valptr[len] <- 0
+        else
+            out.valptr[len] <- si
+            out.mincode[len] <- code
+            out.maxcode[len] <- code + cnt - 1
+            si <- si + cnt
+            code <- code + cnt
+        code <- code bshl 1
+        len <- len + 1
+    out.valid <- true
+
+private JpegBitReader = struct {
+    .pos: USize = 0
+    .bit_buf: U32 = 0
+    .bit_cnt: U8 = 0
+    .marker: U8 = 0
+}
+
+private fillJpegBits = fun
+    br: ptr $Rb JpegBitReader
+    src: str $Rs
+    need: U8
+-> () with [/mem/ReadWrite Rb, /mem/Read Rs].
+    while br.bit_cnt < need.
+        if br.marker != 0 or br.pos >= src.len.
+            ;; Pad with zero bits after encountering a marker or EOF.
+            br.bit_buf <- br.bit_buf bshl 8
+            br.bit_cnt <- br.bit_cnt + 8
+        else
+            b = src[br.pos]
+            br.pos <- br.pos + 1
+            if b == 0xFF.
+                while br.pos < src.len and src[br.pos] == 0xFF.
+                    br.pos <- br.pos + 1
+                if br.pos >= src.len.
+                    br.marker <- 0xD9
+                    br.bit_buf <- br.bit_buf bshl 8
+                    br.bit_cnt <- br.bit_cnt + 8
+                else
+                    nxt = src[br.pos]
+                    br.pos <- br.pos + 1
+                    if nxt == 0x00.
+                        ;; Byte-stuffed literal 0xFF.
+                        br.bit_buf <- (br.bit_buf bshl 8) bor 0xFF
+                        br.bit_cnt <- br.bit_cnt + 8
+                    else
+                        br.marker <- nxt
+                        br.bit_buf <- br.bit_buf bshl 8
+                        br.bit_cnt <- br.bit_cnt + 8
+            else
+                br.bit_buf <- (br.bit_buf bshl 8) bor U32 b
+                br.bit_cnt <- br.bit_cnt + 8
+
+private readJpegBits = fun
+    br: ptr $Rb JpegBitReader
+    src: str $Rs
+    n: U8
+-> U32 with [/mem/ReadWrite Rb, /mem/Read Rs].
+    when n == 0. return 0
+    fillJpegBits br src n
+    shift = U32 (br.bit_cnt - n)
+    mask = (U32 1 bshl U32 n) - 1
+    v = (br.bit_buf bshr shift) band mask
+    br.bit_cnt <- br.bit_cnt - n
+    v
+
+private decodeJpegHuff = fun
+    br: ptr $Rb JpegBitReader
+    src: str $Rs
+    tbl: ptr $Rt JpegHuffDec
+-> U8 with [/mem/ReadWrite Rb, /mem/Read Rs, /mem/Read Rt, /ctrl/Err].
+    unless tbl.valid.
+        /ctrl/fail 'InvalidJpeg "scan references undefined Huffman table"
+    code = local I32 0
+    len = local USize 1
+    while len <= 16.
+        bit = readJpegBits br src 1
+        code <- (code bshl 1) bor /instr/castWrap I32 bit
+        maxc = tbl.maxcode[len]
+        when maxc >= 0 and code <= maxc.
+            idx = tbl.valptr[len] + (code - tbl.mincode[len])
+            when idx < 0 or idx >= 256.
+                /ctrl/fail 'InvalidJpeg "Huffman symbol index out of range"
+            return tbl.symbols[/instr/castWrap USize idx]
+        len <- len + 1
+    /ctrl/fail 'InvalidJpeg "invalid JPEG Huffman code"
+
+private extendSign = fun v: U32, nbits: U8 -> I32.
+    when nbits == 0. return 0
+    vt = U32 1 bshl U32 (nbits - 1)
+    if v < vt.
+        /instr/castWrap I32 v + (I32 -1 bshl U32 nbits) + 1
+    else
+        /instr/castWrap I32 v
+
+private consumeRestartMarker = fun
+    br: ptr $Rb JpegBitReader
+    src: str $Rs
+-> () with [/mem/ReadWrite Rb, /mem/Read Rs].
+    br.bit_buf <- 0
+    br.bit_cnt <- 0
+    when br.marker >= 0xD0 and br.marker <= 0xD7.
+        br.marker <- 0
+        return
+    when br.marker != 0. return
+    ;; Advance to next 0xFF 0xD0..0xD7 marker if not already buffered.
+    while br.pos < src.len.
+        b = src[br.pos]
+        br.pos <- br.pos + 1
+        when b == 0xFF.
+            while br.pos < src.len and src[br.pos] == 0xFF.
+                br.pos <- br.pos + 1
+            when br.pos < src.len.
+                m = src[br.pos]
+                br.pos <- br.pos + 1
+                when m >= 0xD0 and m <= 0xD7. return
+                br.marker <- m
+                return
+
+private JpegComp = struct {
+    .id: U8 = 0
+    .h_samp: U8 = 1
+    .v_samp: U8 = 1
+    .qt_id: U8 = 0
+    .dc_tbl: U8 = 0
+    .ac_tbl: U8 = 0
+    .dc_pred: I32 = 0
+    .blocks_x: USize = 0
+    .blocks_y: USize = 0
+    .block_off: USize = 0
+}
+
+private decodeBaselineBlock = fun
+    br: ptr $Rb JpegBitReader
+    src: str $Rs
+    dc_tbl: ptr $Rd JpegHuffDec
+    ac_tbl: ptr $Ra JpegHuffDec
+    dc_pred: ptr $Rp I32
+    coeffs: ptr $Rc slice I16
+    base: USize
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/Read Rs
+    /mem/Read Rd
+    /mem/Read Ra
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rc
+    /ctrl/Err
+].
+    ;; DC coefficient.
+    t = decodeJpegHuff br src dc_tbl
+    when t > 15. /ctrl/fail 'InvalidJpeg "JPEG DC category exceeds 15"
+    diff = if t > 0. extendSign (readJpegBits br src t) t else I32 0
+    dc_val = dc_pred.* + diff
+    dc_pred.* <- dc_val
+    coeffs[base] <- /instr/castWrap I16 dc_val
+
+    ;; AC coefficients 1..63 in zigzag order.
+    k = local USize 1
+    while k < 64.
+        rs = decodeJpegHuff br src ac_tbl
+        run = USize (rs bshr 4)
+        size = rs band 0x0F
+        if size == 0.
+            if run == 15.
+                k <- k + 16
+            else
+                break
+        else
+            k <- k + run
+            when k >= 64. break
+            ac = extendSign (readJpegBits br src size) size
+            coeffs[base + k] <- /instr/castWrap I16 ac
+            k <- k + 1
+
+private decodeProgDcFirst = fun
+    br: ptr $Rb JpegBitReader
+    src: str $Rs
+    dc_tbl: ptr $Rd JpegHuffDec
+    dc_pred: ptr $Rp I32
+    al: U8
+    coeffs: ptr $Rc slice I16
+    base: USize
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/Read Rs
+    /mem/Read Rd
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rc
+    /ctrl/Err
+].
+    t = decodeJpegHuff br src dc_tbl
+    when t > 15. /ctrl/fail 'InvalidJpeg "JPEG progressive DC category exceeds 15"
+    diff = if t > 0. extendSign (readJpegBits br src t) t else I32 0
+    dc_val = dc_pred.* + diff
+    dc_pred.* <- dc_val
+    coeffs[base] <- /instr/castWrap I16 (dc_val bshl U32 al)
+
+private decodeProgDcRefine = fun
+    br: ptr $Rb JpegBitReader
+    src: str $Rs
+    al: U8
+    coeffs: ptr $Rc slice I16
+    base: USize
+-> () with [/mem/ReadWrite Rb, /mem/Read Rs, /mem/ReadWrite Rc].
+    bit = readJpegBits br src 1
+    when bit != 0.
+        cur = I32 coeffs[base]
+        coeffs[base] <- /instr/castWrap I16 (cur bor (I32 1 bshl U32 al))
+
+private decodeProgAcFirst = fun
+    br: ptr $Rb JpegBitReader
+    src: str $Rs
+    ac_tbl: ptr $Ra JpegHuffDec
+    ss: USize
+    se: USize
+    al: U8
+    eobrun: ptr $Re U32
+    coeffs: ptr $Rc slice I16
+    base: USize
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/Read Rs
+    /mem/Read Ra
+    /mem/ReadWrite Re
+    /mem/ReadWrite Rc
+    /ctrl/Err
+].
+    when eobrun.* > 0.
+        eobrun.* <- eobrun.* - 1
+        return
+    k = local ss
+    while k <= se.
+        rs = decodeJpegHuff br src ac_tbl
+        run = USize (rs bshr 4)
+        size = rs band 0x0F
+        if size == 0.
+            if run == 15.
+                k <- k + 16
+            else
+                er = (U32 1 bshl /instr/castWrap U32 run) + (if run > 0. readJpegBits br src (/instr/castWrap U8 run) else U32 0)
+                eobrun.* <- er - 1
+                break
+        else
+            k <- k + run
+            when k > se. break
+            ac = extendSign (readJpegBits br src size) size
+            coeffs[base + k] <- /instr/castWrap I16 (ac bshl U32 al)
+            k <- k + 1
+
+private decodeProgAcRefine = fun
+    br: ptr $Rb JpegBitReader
+    src: str $Rs
+    ac_tbl: ptr $Ra JpegHuffDec
+    ss: USize
+    se: USize
+    al: U8
+    eobrun: ptr $Re U32
+    coeffs: ptr $Rc slice I16
+    base: USize
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/Read Rs
+    /mem/Read Ra
+    /mem/ReadWrite Re
+    /mem/ReadWrite Rc
+    /ctrl/Err
+].
+    p1 = I32 1 bshl U32 al
+    m1 = -p1
+    k = local ss
+    when eobrun.* == 0.
+        while k <= se.
+            rs = decodeJpegHuff br src ac_tbl
+            run = local USize (rs bshr 4)
+            size = rs band 0x0F
+            new_val = local I32 0
+            if size == 0.
+                when run != 15.
+                    er = (U32 1 bshl /instr/castWrap U32 run) + (if run > 0. readJpegBits br src (/instr/castWrap U8 run) else U32 0)
+                    eobrun.* <- er
+                    break
+            else
+                when size != 1. /ctrl/fail 'InvalidJpeg "progressive AC refinement size must be 1"
+                new_val <- if readJpegBits br src 1 != 0. p1 else m1
+
+            ;; Advance through `run` zero coefficients while refining existing non-zero ones.
+            while k <= se.
+                cur = I32 coeffs[base + k]
+                if cur != 0.
+                    when readJpegBits br src 1 != 0, cur band p1 == 0.
+                        coeffs[base + k] <- /instr/castWrap I16 (if cur > 0. cur + p1 else cur + m1)
+                else
+                    when run == 0.
+                        when new_val != 0.
+                            coeffs[base + k] <- /instr/castWrap I16 new_val
+                        k <- k + 1
+                        break
+                    run <- run - 1
+                k <- k + 1
+
+    when eobrun.* > 0.
+        while k <= se.
+            cur = I32 coeffs[base + k]
+            when cur != 0, readJpegBits br src 1 != 0, cur band p1 == 0.
+                coeffs[base + k] <- /instr/castWrap I16 (if cur > 0. cur + p1 else cur + m1)
+            k <- k + 1
+        eobrun.* <- eobrun.* - 1
+
+private idct8x8 = fun
+    zz_coeffs: ptr $Rc slice I16
+    base: USize
+    qt: ptr $Rq array 64 U16
+    out: ptr $Ro array 64 U8
+-> () with [/mem/Read Rc, /mem/Read Rq, /mem/ReadWrite Ro].
+    ;; Dequantize from zigzag into natural 8x8 frequency block.
+    freq = local [F32 0.0] ** 64
+    k = local USize 0
+    while k < 64.
+        nat = jpeg_zigzag[k]
+        freq[nat] <- /refl/convert F32 (I32 zz_coeffs[base + k] * I32 qt[k])
+        k <- k + 1
+
+    ;; Separable 1D IDCT across rows, then columns.
+    tmp = local [F32 0.0] ** 64
+    y = local USize 0
+    while y < 8.
+        row_off = y * 8
+        x = local USize 0
+        while x < 8.
+            sum = local F32 0.0
+            u = local USize 0
+            while u < 8.
+                sum <- sum + freq[row_off + u] * dct_cos[u * 8 + x]
+                u <- u + 1
+            tmp[row_off + x] <- sum
+            x <- x + 1
+        y <- y + 1
+
+    x = local USize 0
+    while x < 8.
+        y <- 0
+        while y < 8.
+            sum = local F32 0.0
+            v = local USize 0
+            while v < 8.
+                sum <- sum + tmp[v * 8 + x] * dct_cos[v * 8 + y]
+                v <- v + 1
+            val_i = /math/clamp (/refl/convert I32 (/math/round (sum + 128.0))) 0 255
+            out[y * 8 + x] <- /instr/castWrap U8 val_i
+            y <- y + 1
+        x <- x + 1
+
+private fdct8x8 = fun
+    spatial: ptr $Rs array 64 F32
+    out_freq: ptr $Ro array 64 F32
+-> () with [/mem/Read Rs, /mem/ReadWrite Ro].
+    tmp = local [F32 0.0] ** 64
+    y = local USize 0
+    while y < 8.
+        row_off = y * 8
+        u = local USize 0
+        while u < 8.
+            sum = local F32 0.0
+            x = local USize 0
+            while x < 8.
+                sum <- sum + spatial[row_off + x] * dct_cos[u * 8 + x]
+                x <- x + 1
+            tmp[row_off + u] <- sum
+            u <- u + 1
+        y <- y + 1
+
+    u = local USize 0
+    while u < 8.
+        v = local USize 0
+        while v < 8.
+            sum = local F32 0.0
+            y <- 0
+            while y < 8.
+                sum <- sum + tmp[y * 8 + u] * dct_cos[v * 8 + y]
+                y <- y + 1
+            out_freq[v * 8 + u] <- sum
+            v <- v + 1
+        u <- u + 1
+
+private clampU8I32 = fun v: I32 -> U8.
+    /instr/castWrap U8 (/math/clamp v 0 255)
+
+private samplePlaneBilinear = fun
+    plane: str $R
+    pw: USize
+    cw: USize
+    ch: USize
+    x: USize
+    y: USize
+    hs: USize
+    vs: USize
+    mh: USize
+    mv: USize
+-> I32 with [/mem/Read R].
+    when hs == mh and vs == mv.
+        return I32 plane[y * pw + x]
+    ;; Map luma pixel center `(x + 0.5, y + 0.5)` into subsampled chroma pixel space.
+    fx = (/refl/convert F32 x + 0.5) * (/refl/convert F32 hs / /refl/convert F32 mh) - 0.5
+    fy = (/refl/convert F32 y + 0.5) * (/refl/convert F32 vs / /refl/convert F32 mv) - 0.5
+    fx_c = /math/clamp fx 0.0 (/refl/convert F32 (cw - 1))
+    fy_c = /math/clamp fy 0.0 (/refl/convert F32 (ch - 1))
+    x0 = /instr/castWrap USize (/refl/convert I32 (/math/floor fx_c))
+    y0 = /instr/castWrap USize (/refl/convert I32 (/math/floor fy_c))
+    x1 = /math/min (x0 + 1) (cw - 1)
+    y1 = /math/min (y0 + 1) (ch - 1)
+    tx = fx_c - /refl/convert F32 x0
+    ty = fy_c - /refl/convert F32 y0
+    v00 = /refl/convert F32 plane[y0 * pw + x0]
+    v10 = /refl/convert F32 plane[y0 * pw + x1]
+    v01 = /refl/convert F32 plane[y1 * pw + x0]
+    v11 = /refl/convert F32 plane[y1 * pw + x1]
+    top = v00 + (v10 - v00) * tx
+    bot = v01 + (v11 - v01) * tx
+    /refl/convert I32 (/math/round (top + (bot - top) * ty))
+
+;;; Decode a JPEG byte slice (`SOF0`, `SOF1`, or `SOF2`) into an `Image R` (`.r8_unorm` or `.rgb8_unorm`).
+public decodeJpeg = fun R: Region, bytes: str $Rb -> it/Image R with [
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless probeJpeg bytes.
+        /ctrl/fail 'InvalidJpeg "missing JPEG SOI marker"
+
+    ;; Quantization tables (0..3) stored in zigzag order matching DQT payload.
+    qts = local [([U16 1] ** 64)] ** 4
+    qt_valid = local [false] ** 4
+    dc_huffs = local [JpegHuffDec{}] ** 4
+    ac_huffs = local [JpegHuffDec{}] ** 4
+
+    width = local U32 0
+    height = local U32 0
+    num_comps = local USize 0
+    is_progressive = local false
+    have_sof = local false
+    restart_interval = local U32 0
+    adobe_transform = local I32 -1
+    max_h = local U8 1
+    max_v = local U8 1
+    comps = local [JpegComp{}] ** 4
+
+    ;; Coefficient storage across all components (allocated when SOF is seen).
+    coeffs = local (/mem/ArrayList R I16).empty
+    defer coeffs.deinit ()
+
+    pos = local USize 2
+    while pos < bytes.len.
+        while pos < bytes.len and bytes[pos] != 0xFF.
+            pos <- pos + 1
+        while pos < bytes.len and bytes[pos] == 0xFF.
+            pos <- pos + 1
+        when pos >= bytes.len. break
+        marker = bytes[pos]
+        pos <- pos + 1
+
+        when marker == 0xD9. break
+        when marker == 0x01 or (marker >= 0xD0 and marker <= 0xD8). continue
+
+        when pos + 2 > bytes.len.
+            /ctrl/fail 'InvalidJpeg "truncated JPEG marker segment"
+        seg_len = USize (/bits/readBeU16 bytes pos)
+        when seg_len < 2 or pos + seg_len > bytes.len.
+            /ctrl/fail 'InvalidJpeg "JPEG marker segment length out of bounds"
+        seg_body = pos + 2
+        seg_end = pos + seg_len
+
+        if marker == 0xDB.
+            ;; DQT: Define Quantization Table(s).
+            p = local seg_body
+            while p < seg_end.
+                pq_tq = bytes[p]
+                p <- p + 1
+                prec = pq_tq bshr 4
+                tid = USize (pq_tq band 0x0F)
+                when tid >= 4. /ctrl/fail 'InvalidJpeg "JPEG quantization table ID > 3"
+                if prec == 0.
+                    when p + 64 > seg_end. /ctrl/fail 'InvalidJpeg "truncated 8-bit DQT"
+                    k = local USize 0
+                    while k < 64.
+                        v = U16 bytes[p + k]
+                        qts[tid][k] <- if v == 0. 1 else v
+                        k <- k + 1
+                    p <- p + 64
+                else if prec == 1.
+                    when p + 128 > seg_end. /ctrl/fail 'InvalidJpeg "truncated 16-bit DQT"
+                    k = local USize 0
+                    while k < 64.
+                        v = /bits/readBeU16 bytes (p + k * 2)
+                        qts[tid][k] <- if v == 0. 1 else v
+                        k <- k + 1
+                    p <- p + 128
+                else
+                    /ctrl/fail 'InvalidJpeg "invalid DQT precision"
+                qt_valid[tid] <- true
+        else if marker == 0xC4.
+            ;; DHT: Define Huffman Table(s).
+            p = local seg_body
+            while p < seg_end.
+                when p + 17 > seg_end. /ctrl/fail 'InvalidJpeg "truncated DHT header"
+                tc_th = bytes[p]
+                tc = tc_th bshr 4
+                th = USize (tc_th band 0x0F)
+                when tc > 1 or th >= 4. /ctrl/fail 'InvalidJpeg "invalid DHT class or table ID"
+                cnts = bytes[p + 1 ..< p + 17]
+                total = local USize 0
+                i = local USize 0
+                while i < 16.
+                    total <- total + USize cnts[i]
+                    i <- i + 1
+                p <- p + 17
+                when p + total > seg_end. /ctrl/fail 'InvalidJpeg "truncated DHT symbols"
+                vals = bytes[p ..< p + total]
+                if tc == 0.
+                    buildJpegHuffDec cnts vals @dc_huffs[th]
+                else
+                    buildJpegHuffDec cnts vals @ac_huffs[th]
+                p <- p + total
+        else if marker == 0xDD.
+            ;; DRI: Define Restart Interval.
+            when seg_len < 4. /ctrl/fail 'InvalidJpeg "truncated DRI segment"
+            restart_interval <- U32 (/bits/readBeU16 bytes seg_body)
+        else if marker == 0xEE.
+            ;; APP14 (Adobe color transform flag).
+            when seg_end - seg_body >= 12
+                and /mem/eql bytes[seg_body ..< seg_body + 5] "Adobe"
+            .
+                adobe_transform <- I32 bytes[seg_body + 11]
+        else if marker == 0xC0 or marker == 0xC1 or marker == 0xC2.
+            ;; SOF0 / SOF1 / SOF2 frame header.
+            when have_sof. /ctrl/fail 'InvalidJpeg "duplicate JPEG SOF header"
+            when seg_len < 8. /ctrl/fail 'InvalidJpeg "truncated SOF header"
+            precision = bytes[seg_body]
+            when precision != 8. /ctrl/fail 'UnsupportedJpeg "only 8-bit JPEG precision is supported"
+            height <- U32 (/bits/readBeU16 bytes (seg_body + 1))
+            width <- U32 (/bits/readBeU16 bytes (seg_body + 3))
+            nf = USize bytes[seg_body + 5]
+            when width == 0 or height == 0 or width > it/max_image_dim or height > it/max_image_dim.
+                /ctrl/fail 'InvalidJpeg "invalid JPEG dimensions"
+            when nf != 1 and nf != 3 and nf != 4.
+                /ctrl/fail 'UnsupportedJpeg "unsupported JPEG component count"
+            when seg_body + 6 + nf * 3 > seg_end.
+                /ctrl/fail 'InvalidJpeg "truncated SOF component table"
+
+            is_progressive <- marker == 0xC2
+            num_comps <- nf
+            max_h <- 1
+            max_v <- 1
+            ci = local USize 0
+            while ci < nf.
+                off = seg_body + 6 + ci * 3
+                cid = bytes[off]
+                hv = bytes[off + 1]
+                hs = hv bshr 4
+                vs = hv band 0x0F
+                qid = bytes[off + 2]
+                when hs == 0 or vs == 0 or hs > 4 or vs > 4 or qid >= 4.
+                    /ctrl/fail 'InvalidJpeg "invalid JPEG component sampling factor or QT ID"
+                when hs > max_h. max_h <- hs
+                when vs > max_v. max_v <- vs
+                comps[ci] <- JpegComp{
+                    .id = cid
+                    .h_samp = hs
+                    .v_samp = vs
+                    .qt_id = qid
+                }
+                ci <- ci + 1
+
+            mcu_w = USize max_h * 8
+            mcu_h = USize max_v * 8
+            mcus_x = (USize width + mcu_w - 1) / mcu_w
+            mcus_y = (USize height + mcu_h - 1) / mcu_h
+
+            total_blocks = local USize 0
+            ci <- 0
+            while ci < nf.
+                bx = mcus_x * USize comps[ci].h_samp
+                by = mcus_y * USize comps[ci].v_samp
+                comps[ci].blocks_x <- bx
+                comps[ci].blocks_y <- by
+                comps[ci].block_off <- total_blocks
+                total_blocks <- total_blocks + bx * by
+                ci <- ci + 1
+            coeffs.resizeFill (total_blocks * 64) 0
+            have_sof <- true
+        else if marker == 0xDA.
+            ;; SOS: Start of Scan.
+            unless have_sof. /ctrl/fail 'InvalidJpeg "JPEG SOS before SOF"
+            when seg_body + 1 > seg_end. /ctrl/fail 'InvalidJpeg "truncated SOS"
+            ns = USize bytes[seg_body]
+            when ns == 0 or ns > num_comps or seg_body + 1 + ns * 2 + 3 > seg_end.
+                /ctrl/fail 'InvalidJpeg "invalid SOS component list"
+
+            scan_order = local [USize 0] ** 4
+            si = local USize 0
+            while si < ns.
+                cs_id = bytes[seg_body + 1 + si * 2]
+                td_ta = bytes[seg_body + 2 + si * 2]
+                td = td_ta bshr 4
+                ta = td_ta band 0x0F
+                when td >= 4 or ta >= 4. /ctrl/fail 'InvalidJpeg "invalid SOS Huffman table selector"
+                found = local false
+                ci = local USize 0
+                while ci < num_comps.
+                    when comps[ci].id == cs_id.
+                        comps[ci].dc_tbl <- td
+                        comps[ci].ac_tbl <- ta
+                        comps[ci].dc_pred <- 0
+                        scan_order[si] <- ci
+                        found <- true
+                        break
+                    ci <- ci + 1
+                unless found. /ctrl/fail 'InvalidJpeg "SOS references unknown component ID"
+                si <- si + 1
+
+            ss = USize bytes[seg_body + 1 + ns * 2]
+            se = USize bytes[seg_body + 2 + ns * 2]
+            ah_al = bytes[seg_body + 3 + ns * 2]
+            ah = ah_al bshr 4
+            al = ah_al band 0x0F
+            when ss > se or se >= 64. /ctrl/fail 'InvalidJpeg "invalid SOS spectral selection range"
+
+            br = local JpegBitReader{ .pos = seg_end }
+            eobrun = local U32 0
+            csl = coeffs.slice ()
+
+            mcu_w = USize max_h * 8
+            mcu_h = USize max_v * 8
+            mcus_x = (USize width + mcu_w - 1) / mcu_w
+            mcus_y = (USize height + mcu_h - 1) / mcu_h
+
+            if not is_progressive.
+                ;; Baseline / Extended sequential scan.
+                if ns == 1.
+                    ;; Non-interleaved single-component scan.
+                    ci = scan_order[0]
+                    c_w = (USize width * USize comps[ci].h_samp + USize max_h - 1) / USize max_h
+                    c_h = (USize height * USize comps[ci].v_samp + USize max_v - 1) / USize max_v
+                    bx_cnt = (c_w + 7) / 8
+                    by_cnt = (c_h + 7) / 8
+                    mcu_i = local U32 0
+                    by = local USize 0
+                    while by < by_cnt.
+                        bx = local USize 0
+                        while bx < bx_cnt.
+                            when
+                                restart_interval > 0
+                                mcu_i > 0
+                                mcu_i % restart_interval == 0
+                            .
+                                consumeRestartMarker @br bytes
+                                comps[ci].dc_pred <- 0
+                            bidx = comps[ci].block_off + by * comps[ci].blocks_x + bx
+                            decodeBaselineBlock
+                                @br
+                                bytes
+                                @dc_huffs[USize comps[ci].dc_tbl]
+                                @ac_huffs[USize comps[ci].ac_tbl]
+                                @comps[ci].dc_pred
+                                csl
+                                (bidx * 64)
+                            mcu_i <- mcu_i + 1
+                            bx <- bx + 1
+                        by <- by + 1
+                else
+                    ;; Interleaved MCU scan.
+                    mcu_i = local U32 0
+                    my = local USize 0
+                    while my < mcus_y.
+                        mx = local USize 0
+                        while mx < mcus_x.
+                            when
+                                restart_interval > 0
+                                mcu_i > 0
+                                mcu_i % restart_interval == 0
+                            .
+                                consumeRestartMarker @br bytes
+                                k = local USize 0
+                                while k < num_comps.
+                                    comps[k].dc_pred <- 0
+                                    k <- k + 1
+                            si <- 0
+                            while si < ns.
+                                ci = scan_order[si]
+                                hs = USize comps[ci].h_samp
+                                vs = USize comps[ci].v_samp
+                                vy = local USize 0
+                                while vy < vs.
+                                    hx = local USize 0
+                                    while hx < hs.
+                                        bidx = comps[ci].block_off + (my * vs + vy) * comps[ci].blocks_x + (mx * hs + hx)
+                                        decodeBaselineBlock
+                                            @br
+                                            bytes
+                                            @dc_huffs[USize comps[ci].dc_tbl]
+                                            @ac_huffs[USize comps[ci].ac_tbl]
+                                            @comps[ci].dc_pred
+                                            csl
+                                            (bidx * 64)
+                                        hx <- hx + 1
+                                    vy <- vy + 1
+                                si <- si + 1
+                            mcu_i <- mcu_i + 1
+                            mx <- mx + 1
+                        my <- my + 1
+            else
+                ;; Progressive DCT scan (SOF2).
+                if ss == 0.
+                    ;; DC scan (may be interleaved or single-component).
+                    if ns == 1.
+                        ci = scan_order[0]
+                        c_w = (USize width * USize comps[ci].h_samp + USize max_h - 1) / USize max_h
+                        c_h = (USize height * USize comps[ci].v_samp + USize max_v - 1) / USize max_v
+                        bx_cnt = (c_w + 7) / 8
+                        by_cnt = (c_h + 7) / 8
+                        mcu_i = local U32 0
+                        by = local USize 0
+                        while by < by_cnt.
+                            bx = local USize 0
+                            while bx < bx_cnt.
+                                when
+                                    restart_interval > 0
+                                    mcu_i > 0
+                                    mcu_i % restart_interval == 0
+                                .
+                                    consumeRestartMarker @br bytes
+                                    comps[ci].dc_pred <- 0
+                                bidx = comps[ci].block_off + by * comps[ci].blocks_x + bx
+                                if ah == 0.
+                                    decodeProgDcFirst @br bytes @dc_huffs[USize comps[ci].dc_tbl] @comps[ci].dc_pred al csl (bidx * 64)
+                                else
+                                    decodeProgDcRefine @br bytes al csl (bidx * 64)
+                                mcu_i <- mcu_i + 1
+                                bx <- bx + 1
+                            by <- by + 1
+                    else
+                        mcu_i = local U32 0
+                        my = local USize 0
+                        while my < mcus_y.
+                            mx = local USize 0
+                            while mx < mcus_x.
+                                when
+                                    restart_interval > 0
+                                    mcu_i > 0
+                                    mcu_i % restart_interval == 0
+                                .
+                                    consumeRestartMarker @br bytes
+                                    k = local USize 0
+                                    while k < num_comps.
+                                        comps[k].dc_pred <- 0
+                                        k <- k + 1
+                                si <- 0
+                                while si < ns.
+                                    ci = scan_order[si]
+                                    hs = USize comps[ci].h_samp
+                                    vs = USize comps[ci].v_samp
+                                    vy = local USize 0
+                                    while vy < vs.
+                                        hx = local USize 0
+                                        while hx < hs.
+                                            bidx = comps[ci].block_off + (my * vs + vy) * comps[ci].blocks_x + (mx * hs + hx)
+                                            if ah == 0.
+                                                decodeProgDcFirst @br bytes @dc_huffs[USize comps[ci].dc_tbl] @comps[ci].dc_pred al csl (bidx * 64)
+                                            else
+                                                decodeProgDcRefine @br bytes al csl (bidx * 64)
+                                            hx <- hx + 1
+                                        vy <- vy + 1
+                                    si <- si + 1
+                                mcu_i <- mcu_i + 1
+                                mx <- mx + 1
+                            my <- my + 1
+                else
+                    ;; AC progressive scan (always single-component per ITU-T T.81).
+                    when ns != 1. /ctrl/fail 'InvalidJpeg "progressive AC scan must contain exactly 1 component"
+                    ci = scan_order[0]
+                    c_w = (USize width * USize comps[ci].h_samp + USize max_h - 1) / USize max_h
+                    c_h = (USize height * USize comps[ci].v_samp + USize max_v - 1) / USize max_v
+                    bx_cnt = (c_w + 7) / 8
+                    by_cnt = (c_h + 7) / 8
+                    mcu_i = local U32 0
+                    by = local USize 0
+                    while by < by_cnt.
+                        bx = local USize 0
+                        while bx < bx_cnt.
+                            when
+                                restart_interval > 0
+                                mcu_i > 0
+                                mcu_i % restart_interval == 0
+                            .
+                                consumeRestartMarker @br bytes
+                                eobrun <- 0
+                            bidx = comps[ci].block_off + by * comps[ci].blocks_x + bx
+                            if ah == 0.
+                                decodeProgAcFirst @br bytes @ac_huffs[USize comps[ci].ac_tbl] ss se al @eobrun csl (bidx * 64)
+                            else
+                                decodeProgAcRefine @br bytes @ac_huffs[USize comps[ci].ac_tbl] ss se al @eobrun csl (bidx * 64)
+                            mcu_i <- mcu_i + 1
+                            bx <- bx + 1
+                        by <- by + 1
+
+            ;; Rewind marker cursor if `br` already consumed the next marker byte.
+            if br.marker != 0.
+                when br.marker == 0xD9. break
+                ;; Back up 2 bytes so the outer loop sees the latched `0xFF <marker>`.
+                pos <- if br.pos >= 2. br.pos - 2 else br.pos
+            else
+                pos <- br.pos
+            continue
+        else when marker >= 0xC3 and marker <= 0xCF and marker != 0xC4 and marker != 0xC8 and marker != 0xCC.
+            /ctrl/fail 'UnsupportedJpeg "unsupported JPEG SOF mode (lossless/arithmetic/hierarchical)"
+
+        pos <- seg_end
+
+    unless have_sof.
+        /ctrl/fail 'InvalidJpeg "JPEG missing SOF header"
+
+    ;; Inverse DCT every component into planar byte surfaces.
+    planes = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    defer do
+        i = local USize 0
+        while i < planes.len ().
+            pl = planes.getPtr i catch unreachable
+            pl.deinit ()
+            i <- i + 1
+        planes.deinit ()
+
+    csl = coeffs.slice ()
+    blk_px = local [U8 0] ** 64
+    ci = local USize 0
+    while ci < num_comps.
+        qid = USize comps[ci].qt_id
+        unless qt_valid[qid].
+            /ctrl/fail 'InvalidJpeg "component references undefined quantization table"
+        pw = comps[ci].blocks_x * 8
+        ph = comps[ci].blocks_y * 8
+        plane = local (/mem/ArrayList R U8).empty
+        unwind defer plane.deinit ()
+        plane.resizeFill (pw * ph) 0
+        psl = plane.slice ()
+
+        by = local USize 0
+        while by < comps[ci].blocks_y.
+            bx = local USize 0
+            while bx < comps[ci].blocks_x.
+                bidx = comps[ci].block_off + by * comps[ci].blocks_x + bx
+                idct8x8 csl (bidx * 64) @qts[qid] @blk_px
+                ry = local USize 0
+                while ry < 8.
+                    dst_off = (by * 8 + ry) * pw + bx * 8
+                    rx = local USize 0
+                    while rx < 8.
+                        psl[dst_off + rx] <- blk_px[ry * 8 + rx]
+                        rx <- rx + 1
+                    ry <- ry + 1
+                bx <- bx + 1
+            by <- by + 1
+        planes.append plane
+        ci <- ci + 1
+
+    ;; Assemble final RGB8 / R8 image with subsampling upsampling & color conversion.
+    out_fmt: it/PixelFormat = if num_comps == 1. .r8_unorm else .rgb8_unorm
+    img = local (it/Image R).init2D width height out_fmt .srgb .opaque
+    unwind defer img.deinit ()
+    dst = img.pixels ()
+    wu = USize width
+    hu = USize height
+    mh_u = USize max_h
+    mv_u = USize max_v
+
+    when num_comps == 1.
+        p0 = (planes.getPtr 0 catch unreachable).slice ()
+        pw0 = comps[0].blocks_x * 8
+        y = local USize 0
+        while y < hu.
+            /mem/move dst[y * wu ..< (y + 1) * wu] p0[y * pw0 ..< y * pw0 + wu]
+            y <- y + 1
+        return img
+
+    p0 = (planes.getPtr 0 catch unreachable).slice ()
+    p1 = (planes.getPtr 1 catch unreachable).slice ()
+    p2 = (planes.getPtr 2 catch unreachable).slice ()
+    pw0 = comps[0].blocks_x * 8
+    pw1 = comps[1].blocks_x * 8
+    pw2 = comps[2].blocks_x * 8
+    h0 = USize comps[0].h_samp
+    v0 = USize comps[0].v_samp
+    h1 = USize comps[1].h_samp
+    v1 = USize comps[1].v_samp
+    h2 = USize comps[2].h_samp
+    v2 = USize comps[2].v_samp
+
+    cw0 = /math/max (USize 1) ((wu * h0 + mh_u - 1) / mh_u)
+    ch0 = /math/max (USize 1) ((hu * v0 + mv_u - 1) / mv_u)
+    cw1 = /math/max (USize 1) ((wu * h1 + mh_u - 1) / mh_u)
+    ch1 = /math/max (USize 1) ((hu * v1 + mv_u - 1) / mv_u)
+    cw2 = /math/max (USize 1) ((wu * h2 + mh_u - 1) / mh_u)
+    ch2 = /math/max (USize 1) ((hu * v2 + mv_u - 1) / mv_u)
+
+    is_rgb_3 = num_comps == 3 and (adobe_transform == 0 or (comps[0].id == U8 'R' and comps[1].id == U8 'G' and comps[2].id == U8 'B'))
+
+    if num_comps == 3.
+        y = local USize 0
+        while y < hu.
+            x = local USize 0
+            while x < wu.
+                c0 = samplePlaneBilinear p0 pw0 cw0 ch0 x y h0 v0 mh_u mv_u
+                c1 = samplePlaneBilinear p1 pw1 cw1 ch1 x y h1 v1 mh_u mv_u
+                c2 = samplePlaneBilinear p2 pw2 cw2 ch2 x y h2 v2 mh_u mv_u
+                doff = (y * wu + x) * 3
+                if is_rgb_3.
+                    dst[doff] <- /instr/castWrap U8 c0
+                    dst[doff + 1] <- /instr/castWrap U8 c1
+                    dst[doff + 2] <- /instr/castWrap U8 c2
+                else
+                    ;; ITU-R BT.601 full-range YCbCr -> RGB (fixed-point scaled by 65536).
+                    cb = c1 - 128
+                    cr = c2 - 128
+                    r = c0 + ((91881 * cr + 32768) bshr 16)
+                    g = c0 - ((22554 * cb + 46802 * cr + 32768) bshr 16)
+                    b = c0 + ((116130 * cb + 32768) bshr 16)
+                    dst[doff] <- clampU8I32 r
+                    dst[doff + 1] <- clampU8I32 g
+                    dst[doff + 2] <- clampU8I32 b
+                x <- x + 1
+            y <- y + 1
+    else
+        ;; 4-component CMYK or Adobe YCCK -> RGB8.
+        p3 = (planes.getPtr 3 catch unreachable).slice ()
+        pw3 = comps[3].blocks_x * 8
+        h3 = USize comps[3].h_samp
+        v3 = USize comps[3].v_samp
+        cw3 = /math/max (USize 1) ((wu * h3 + mh_u - 1) / mh_u)
+        ch3 = /math/max (USize 1) ((hu * v3 + mv_u - 1) / mv_u)
+        y = local USize 0
+        while y < hu.
+            x = local USize 0
+            while x < wu.
+                c0 = samplePlaneBilinear p0 pw0 cw0 ch0 x y h0 v0 mh_u mv_u
+                c1 = samplePlaneBilinear p1 pw1 cw1 ch1 x y h1 v1 mh_u mv_u
+                c2 = samplePlaneBilinear p2 pw2 cw2 ch2 x y h2 v2 mh_u mv_u
+                k_ch = samplePlaneBilinear p3 pw3 cw3 ch3 x y h3 v3 mh_u mv_u
+                c_v = local c0
+                m_v = local c1
+                y_v = local c2
+                when adobe_transform == 2.
+                    cb = c1 - 128
+                    cr = c2 - 128
+                    c_v <- 255 - /math/clamp (c0 + ((91881 * cr + 32768) bshr 16)) 0 255
+                    m_v <- 255 - /math/clamp (c0 - ((22554 * cb + 46802 * cr + 32768) bshr 16)) 0 255
+                    y_v <- 255 - /math/clamp (c0 + ((116130 * cb + 32768) bshr 16)) 0 255
+                r = (c_v * k_ch) / 255
+                g = (m_v * k_ch) / 255
+                b = (y_v * k_ch) / 255
+                doff = (y * wu + x) * 3
+                dst[doff] <- clampU8I32 r
+                dst[doff + 1] <- clampU8I32 g
+                dst[doff + 2] <- clampU8I32 b
+                x <- x + 1
+            y <- y + 1
+    img
+
+private JpegHuffEnc = struct {
+    .codes: array 256 U16 = [U16 0] ** 256
+    .lens: array 256 U8 = [U8 0] ** 256
+}
+
+private buildJpegHuffEnc = fun
+    bits: ptr $Rb array 16 U8
+    vals: str $Rv
+-> JpegHuffEnc with [/mem/Read Rb, /mem/Read Rv].
+    enc = local JpegHuffEnc{}
+    code = local U32 0
+    vi = local USize 0
+    len = local USize 1
+    while len <= 16.
+        cnt = USize bits[len - 1]
+        k = local USize 0
+        while k < cnt.
+            sym = USize vals[vi]
+            enc.codes[sym] <- /instr/castWrap U16 code
+            enc.lens[sym] <- /instr/castWrap U8 len
+            code <- code + 1
+            vi <- vi + 1
+            k <- k + 1
+        code <- code bshl 1
+        len <- len + 1
+    enc
+
+private JpegBitWriter = struct {
+    .bit_buf: U32 = 0
+    .bit_cnt: U8 = 0
+}
+
+private emitJpegBits = fun
+    bw: ptr $Rb JpegBitWriter
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    code: U32
+    nbits: U8
+-> () with [/mem/ReadWrite Rb, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when nbits == 0. return
+    bw.bit_buf <- (bw.bit_buf bshl U32 nbits) bor (code band ((U32 1 bshl U32 nbits) - 1))
+    bw.bit_cnt <- bw.bit_cnt + nbits
+    while bw.bit_cnt >= 8.
+        bw.bit_cnt <- bw.bit_cnt - 8
+        b = /instr/castWrap U8 ((bw.bit_buf bshr U32 bw.bit_cnt) band 0xFF)
+        out.append b
+        when b == 0xFF. out.append 0x00
+
+private flushJpegBits = fun
+    bw: ptr $Rb JpegBitWriter
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [/mem/ReadWrite Rb, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when bw.bit_cnt > 0.
+        pad = 8 - bw.bit_cnt
+        emitJpegBits bw out ((U32 1 bshl U32 pad) - 1) pad
+
+private jpegBitSize = fun v_in: I32 -> U8.
+    v = local (if v_in < 0. -v_in else v_in)
+    bits = local U8 0
+    while v > 0.
+        v <- v bshr 1
+        bits <- bits + 1
+    bits
+
+private encodeDctBlock = fun
+    bw: ptr $Rb JpegBitWriter
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    spatial: ptr $Rs array 64 F32
+    qt_zz: ptr $Rq array 64 U8
+    dc_enc: ptr $Rd JpegHuffEnc
+    ac_enc: ptr $Ra JpegHuffEnc
+    dc_pred: ptr $Rp I32
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Ro
+    /mem/Read Rs
+    /mem/Read Rq
+    /mem/Read Rd
+    /mem/Read Ra
+    /mem/ReadWrite Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    freq = local [F32 0.0] ** 64
+    fdct8x8 spatial @freq
+
+    qblk = local [I32 0] ** 64
+    k = local USize 0
+    while k < 64.
+        nat = jpeg_zigzag[k]
+        qv = /refl/convert F32 qt_zz[k]
+        qblk[k] <- /refl/convert I32 (/math/round (freq[nat] / qv))
+        k <- k + 1
+
+    ;; Encode DC difference.
+    diff = qblk[0] - dc_pred.*
+    dc_pred.* <- qblk[0]
+    ds = jpegBitSize diff
+    emitJpegBits bw out (U32 dc_enc.codes[USize ds]) dc_enc.lens[USize ds]
+    when ds > 0.
+        bits_v = if diff < 0. /instr/castWrap U32 (diff - 1) else /instr/castWrap U32 diff
+        emitJpegBits bw out bits_v ds
+
+    ;; Encode AC coefficients 1..63.
+    last_nz = local USize 0
+    k <- 63
+    while k >= 1.
+        when qblk[k] != 0.
+            last_nz <- k
+            break
+        k <- k - 1
+
+    run = local USize 0
+    k <- 1
+    while k <= last_nz.
+        v = qblk[k]
+        if v == 0.
+            run <- run + 1
+            when run == 16.
+                emitJpegBits bw out (U32 ac_enc.codes[0xF0]) ac_enc.lens[0xF0]
+                run <- 0
+        else
+            s = jpegBitSize v
+            sym = (run bshl 4) bor USize s
+            emitJpegBits bw out (U32 ac_enc.codes[sym]) ac_enc.lens[sym]
+            bits_v = if v < 0. /instr/castWrap U32 (v - 1) else /instr/castWrap U32 v
+            emitJpegBits bw out bits_v s
+            run <- 0
+        k <- k + 1
+
+    when last_nz < 63.
+        emitJpegBits bw out (U32 ac_enc.codes[0x00]) ac_enc.lens[0x00]
+
+private scaleQuantTable = fun base_nat: ptr $Rb array 64 U8, quality: U8 -> array 64 U8 with [/mem/Read Rb].
+    q = /math/clamp (U32 quality) 1 100
+    scale = if q < 50. 5000 / q else 200 - q * 2
+    out = local [U8 1] ** 64
+    k = local USize 0
+    while k < 64.
+        nat = jpeg_zigzag[k]
+        v = (U32 base_nat[nat] * scale + 50) / 100
+        out[k] <- /instr/castWrap U8 (/math/clamp v 1 255)
+        k <- k + 1
+    out
+
+private appendDhtSegment = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    tc_th: U8
+    bits: ptr $Rb array 16 U8
+    vals: str $Rv
+-> () with [
+    /mem/ReadWrite Ro
+    /mem/Read Rb
+    /mem/Read Rv
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out.append 0xFF
+    out.append 0xC4
+    /bits/appendBeU16 out (/instr/castWrap U16 (2 + 1 + 16 + vals.len))
+    out.append tc_th
+    out.appendSlice bits[..]
+    out.appendSlice vals
+
+private sampleRgbClamped = fun
+    img: ptr $Ri (it/Image $Rimg)
+    x: USize
+    y: USize
+-> array 3 F32 with [/mem/Read Ri, /mem/Read Rimg, /ctrl/Err].
+    cx = /math/min x (USize img.width - 1)
+    cy = /math/min y (USize img.height - 1)
+    px = img.getPixelRgba8 (/instr/castWrap U32 cx) (/instr/castWrap U32 cy)
+    [/refl/convert F32 px[0], /refl/convert F32 px[1], /refl/convert F32 px[2]]
+
+;;; Encode mip level `0` of `img` into a JFIF Baseline (`SOF0`) JPEG byte buffer.
+public encodeJpeg = fun
+    R: Region
+    img: ptr $Ri (it/Image $Rimg)
+    opts: it/EncodeOptions = it/EncodeOptions{}
+-> /mem/ArrayList R U8 with [
+    /mem/Read Ri
+    /mem/Read Rimg
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when img.isCompressed ().
+        /ctrl/fail 'UnsupportedFormat "JPEG encoder does not support block-compressed formats"
+    when img.width == 0 or img.height == 0 or img.width > 65535 or img.height > 65535.
+        /ctrl/fail 'InvalidImage "JPEG dimensions must be in 1..65535"
+
+    is_gray = img.format == .r8_unorm
+    use_420 = not is_gray and opts.jpeg_subsampling == .yuv420
+    q = if opts.jpeg_quality == 0. U8 85 else opts.jpeg_quality
+
+    qt_y = local scaleQuantTable @std_luma_qt q
+    qt_c = local scaleQuantTable @std_chroma_qt q
+    dc_y = local buildJpegHuffEnc @std_dc_luma_bits (@std_dc_luma_vals)[..]
+    ac_y = local buildJpegHuffEnc @std_ac_luma_bits (@std_ac_luma_vals)[..]
+    dc_c = local buildJpegHuffEnc @std_dc_chroma_bits (@std_dc_chroma_vals)[..]
+    ac_c = local buildJpegHuffEnc @std_ac_chroma_bits (@std_ac_chroma_vals)[..]
+
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity (1024 + (USize img.width * USize img.height) / 2)
+
+    ;; SOI + JFIF APP0.
+    out.append 0xFF
+    out.append 0xD8
+    app0 = local [U8 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]
+    out.appendSlice (@app0)[..]
+
+    ;; DQT (table 0 = luma, table 1 = chroma if color).
+    out.append 0xFF
+    out.append 0xDB
+    /bits/appendBeU16 @out 67
+    out.append 0x00
+    out.appendSlice (@qt_y)[..]
+    unless is_gray.
+        out.append 0xFF
+        out.append 0xDB
+        /bits/appendBeU16 @out 67
+        out.append 0x01
+        out.appendSlice (@qt_c)[..]
+
+    ;; SOF0.
+    nf: U8 = if is_gray. 1 else 3
+    out.append 0xFF
+    out.append 0xC0
+    /bits/appendBeU16 @out (/instr/castWrap U16 (8 + USize nf * 3))
+    out.append 8
+    /bits/appendBeU16 @out (/instr/castWrap U16 img.height)
+    /bits/appendBeU16 @out (/instr/castWrap U16 img.width)
+    out.append nf
+    out.append 1
+    out.append (if use_420. U8 0x22 else U8 0x11)
+    out.append 0
+    unless is_gray.
+        out.append 2
+        out.append 0x11
+        out.append 1
+        out.append 3
+        out.append 0x11
+        out.append 1
+
+    ;; DHT.
+    appendDhtSegment @out 0x00 @std_dc_luma_bits (@std_dc_luma_vals)[..]
+    appendDhtSegment @out 0x10 @std_ac_luma_bits (@std_ac_luma_vals)[..]
+    unless is_gray.
+        appendDhtSegment @out 0x01 @std_dc_chroma_bits (@std_dc_chroma_vals)[..]
+        appendDhtSegment @out 0x11 @std_ac_chroma_bits (@std_ac_chroma_vals)[..]
+
+    ;; SOS.
+    out.append 0xFF
+    out.append 0xDA
+    /bits/appendBeU16 @out (/instr/castWrap U16 (6 + USize nf * 2))
+    out.append nf
+    out.append 1
+    out.append 0x00
+    unless is_gray.
+        out.append 2
+        out.append 0x11
+        out.append 3
+        out.append 0x11
+    out.append 0
+    out.append 63
+    out.append 0
+
+    ;; Entropy-coded MCU scan.
+    bw = local JpegBitWriter{}
+    pred_y = local I32 0
+    pred_cb = local I32 0
+    pred_cr = local I32 0
+    wu = USize img.width
+    hu = USize img.height
+
+    blk_y = local [F32 0.0] ** 64
+    blk_cb = local [F32 0.0] ** 64
+    blk_cr = local [F32 0.0] ** 64
+
+    if is_gray.
+        my = local USize 0
+        while my < hu.
+            mx = local USize 0
+            while mx < wu.
+                ry = local USize 0
+                while ry < 8.
+                    rx = local USize 0
+                    while rx < 8.
+                        rgb = sampleRgbClamped img (mx + rx) (my + ry)
+                        blk_y[ry * 8 + rx] <- rgb[0] - 128.0
+                        rx <- rx + 1
+                    ry <- ry + 1
+                encodeDctBlock @bw @out @blk_y @qt_y @dc_y @ac_y @pred_y
+                mx <- mx + 8
+            my <- my + 8
+    else if not use_420.
+        ;; 4:4:4 color MCU (8x8).
+        my = local USize 0
+        while my < hu.
+            mx = local USize 0
+            while mx < wu.
+                ry = local USize 0
+                while ry < 8.
+                    rx = local USize 0
+                    while rx < 8.
+                        rgb = sampleRgbClamped img (mx + rx) (my + ry)
+                        r = rgb[0]
+                        g = rgb[1]
+                        b = rgb[2]
+                        blk_y[ry * 8 + rx] <- 0.299 * r + 0.587 * g + 0.114 * b - 128.0
+                        blk_cb[ry * 8 + rx] <- -0.168736 * r - 0.331264 * g + 0.5 * b
+                        blk_cr[ry * 8 + rx] <- 0.5 * r - 0.418688 * g - 0.081312 * b
+                        rx <- rx + 1
+                    ry <- ry + 1
+                encodeDctBlock @bw @out @blk_y @qt_y @dc_y @ac_y @pred_y
+                encodeDctBlock @bw @out @blk_cb @qt_c @dc_c @ac_c @pred_cb
+                encodeDctBlock @bw @out @blk_cr @qt_c @dc_c @ac_c @pred_cr
+                mx <- mx + 8
+            my <- my + 8
+    else
+        ;; 4:2:0 color MCU (16x16: 4 Y blocks + 1 Cb + 1 Cr).
+        my = local USize 0
+        while my < hu.
+            mx = local USize 0
+            while mx < wu.
+                ;; Emit 4 luma 8x8 blocks (TL, TR, BL, BR).
+                by = local USize 0
+                while by < 2.
+                    bx = local USize 0
+                    while bx < 2.
+                        ry = local USize 0
+                        while ry < 8.
+                            rx = local USize 0
+                            while rx < 8.
+                                rgb = sampleRgbClamped img (mx + bx * 8 + rx) (my + by * 8 + ry)
+                                blk_y[ry * 8 + rx] <- 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] - 128.0
+                                rx <- rx + 1
+                            ry <- ry + 1
+                        encodeDctBlock @bw @out @blk_y @qt_y @dc_y @ac_y @pred_y
+                        bx <- bx + 1
+                    by <- by + 1
+
+                ;; Downsample 2x2 chroma blocks into 8x8 Cb and Cr.
+                ry = local USize 0
+                while ry < 8.
+                    rx = local USize 0
+                    while rx < 8.
+                        px0 = mx + rx * 2
+                        py0 = my + ry * 2
+                        c00 = sampleRgbClamped img px0 py0
+                        c10 = sampleRgbClamped img (px0 + 1) py0
+                        c01 = sampleRgbClamped img px0 (py0 + 1)
+                        c11 = sampleRgbClamped img (px0 + 1) (py0 + 1)
+                        r = (c00[0] + c10[0] + c01[0] + c11[0]) * 0.25
+                        g = (c00[1] + c10[1] + c01[1] + c11[1]) * 0.25
+                        b = (c00[2] + c10[2] + c01[2] + c11[2]) * 0.25
+                        blk_cb[ry * 8 + rx] <- -0.168736 * r - 0.331264 * g + 0.5 * b
+                        blk_cr[ry * 8 + rx] <- 0.5 * r - 0.418688 * g - 0.081312 * b
+                        rx <- rx + 1
+                    ry <- ry + 1
+                encodeDctBlock @bw @out @blk_cb @qt_c @dc_c @ac_c @pred_cb
+                encodeDctBlock @bw @out @blk_cr @qt_c @dc_c @ac_c @pred_cr
+                mx <- mx + 16
+            my <- my + 16
+
+    flushJpegBits @bw @out
+    out.append 0xFF
+    out.append 0xD9
+    out

@@ -460,3 +460,131 @@ test("audio_demo_mod.wasm drives grout_audio_mixer.wasm via grout.audio with WAV
 
   host.unload();
 });
+
+test("grout.image freestanding WebImageHost (grout_image_host.wasm) and GroutGfx writeTextureMip", async () => {
+  const imageWasmPath = path.join(webOutDir, "grout_image_host.wasm");
+  assert.ok(fs.existsSync(imageWasmPath), `Expected grout_image_host.wasm at ${imageWasmPath}`);
+  const imageWasmBytes = new Uint8Array(fs.readFileSync(imageWasmPath));
+  const nagaBytes = new Uint8Array(fs.readFileSync(nagaWasmPath));
+
+  const host = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    imageHostUrlOrBytes: imageWasmBytes,
+    headlessAudio: true,
+  });
+
+  const imgCaps = host.image.capabilityHandlers();
+  const refPng = new Uint8Array(fs.readFileSync(path.join(groutDir, "test/fixtures/ref_adam7.png")));
+  const refJpg = new Uint8Array(fs.readFileSync(path.join(groutDir, "test/fixtures/ref_progressive.jpg")));
+  const refBmp = new Uint8Array(fs.readFileSync(path.join(groutDir, "test/fixtures/ref_rle8.bmp")));
+
+  // Decode Adam7 PNG via pure-Tess Wasm image host, generate 5 mip levels, encode KTX2, and re-decode.
+  const idPng = imgCaps.decodeAuto(refPng);
+  assert.ok(idPng > 0, `Expected valid ImageId for Adam7 PNG, got ${idPng}`);
+  assert.equal(imgCaps.width(idPng), 17);
+  assert.equal(imgCaps.height(idPng), 13);
+  assert.equal(imgCaps.mipLevels(idPng), 1);
+
+  assert.equal(imgCaps.generateMipmaps(idPng, 2), 1);
+  assert.equal(imgCaps.mipLevels(idPng), 5);
+  assert.equal(imgCaps.mipWidth(idPng, 1), 8);
+  assert.equal(imgCaps.mipHeight(idPng, 1), 6);
+
+  const ktxLen = imgCaps.encodeAs(idPng, "ktx2", 85);
+  assert.ok(ktxLen > 80, `Expected KTX2 byte length > 80, got ${ktxLen}`);
+  const ktxBytes = new Uint8Array(ktxLen);
+  assert.equal(imgCaps.readEncodedBytes(ktxBytes), ktxLen);
+
+  const idKtx = imgCaps.decodeAuto(ktxBytes);
+  assert.ok(idKtx > 0, "Expected valid ImageId re-decoding KTX2");
+  assert.equal(imgCaps.mipLevels(idKtx), 5);
+
+  // Verify progressive JPEG and RLE8 BMP decoding via WebImageHost.
+  const idJpg = imgCaps.decodeAuto(refJpg);
+  assert.ok(idJpg > 0, "Expected valid ImageId for progressive JPEG");
+  assert.equal(imgCaps.width(idJpg), 24);
+  assert.equal(imgCaps.height(idJpg), 24);
+
+  const idBmp = imgCaps.decodeAuto(refBmp);
+  assert.ok(idBmp > 0, "Expected valid ImageId for RLE8 BMP");
+  assert.equal(imgCaps.width(idBmp), 16);
+  assert.equal(imgCaps.height(idBmp), 16);
+
+  // Exercise writeTextureMip on headless WebGpuGfxHost and WebGl2GfxHost.
+  const descBuf = new ArrayBuffer(20);
+  const dv = new DataView(descBuf);
+  dv.setUint32(0, 17, true);
+  dv.setUint32(4, 13, true);
+  dv.setUint8(8, 1); // rgba8_srgb
+  dv.setUint32(12, 17, true); // sampled | copy_dst
+  dv.setUint32(16, 5, true); // 5 mip levels
+
+  const gfxCaps = host.gfx.capabilityHandlers(() => descBuf, () => {});
+  const texH = gfxCaps.createTexture(0);
+  for (let lvl = 0; lvl < 5; lvl++) {
+    const blen = imgCaps.mipByteLen(idKtx, lvl);
+    const mw = imgCaps.mipWidth(idKtx, lvl);
+    const mh = imgCaps.mipHeight(idKtx, lvl);
+    const bpr = imgCaps.mipRowStride(idKtx, lvl);
+    const mipPixels = new Uint8Array(blen);
+    assert.equal(imgCaps.readMipBytes(idKtx, lvl, mipPixels), blen);
+    gfxCaps.writeTextureMip(texH, lvl, mw, mh, bpr, mipPixels);
+  }
+  assert.equal(host.gfx.textureMipWrites, 5);
+
+  imgCaps.unload(idPng);
+  imgCaps.unload(idKtx);
+  imgCaps.unload(idJpg);
+  imgCaps.unload(idBmp);
+});
+
+test("image_demo_mod.wasm drives grout_image_host.wasm + GroutGfx.writeTextureMip across KTX2, PNG, JPEG, BMP", async () => {
+  const imageWasmPath = path.join(webOutDir, "grout_image_host.wasm");
+  const modPath = path.join(webOutDir, "image_demo_mod.wasm");
+  assert.ok(fs.existsSync(modPath), `Expected image_demo_mod.wasm at ${modPath}`);
+
+  const imageWasmBytes = new Uint8Array(fs.readFileSync(imageWasmPath));
+  const modBytes = new Uint8Array(fs.readFileSync(modPath));
+  const nagaBytes = new Uint8Array(fs.readFileSync(nagaWasmPath));
+
+  const abi = readAbiManifest(modBytes);
+  assert.ok(abi, "Expected embedded tess.abi manifest on image_demo_mod.wasm");
+  assert.ok(
+    (abi.capabilities ?? []).some((c) => c.abi_name === "grout.image"),
+    "Expected image_demo_mod.wasm to declare grout.image capability",
+  );
+
+  // Policy denial: denying grout.image must reject instantiation.
+  const deniedHost = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    imageHostUrlOrBytes: imageWasmBytes,
+    headlessAudio: true,
+  });
+  await assert.rejects(
+    () => deniedHost.loadMod(modBytes, { ownerId: 501, envOptions: { denyCaps: ["grout.image"] } }),
+    /grout\.image|denied/i,
+  );
+
+  // Full WebGPU + WebGL2 host parity: decode all 4 Khronos images, upload 30 mip levels, and draw frames.
+  for (const backend of ["webgpu", "webgl2"]) {
+    const host = await TessWebHost.create({
+      nagaUrlOrBytes: nagaBytes,
+      imageHostUrlOrBytes: imageWasmBytes,
+      backend,
+      headlessAudio: true,
+    });
+    await host.loadMod(modBytes, { ownerId: backend === "webgpu" ? 502 : 503 });
+
+    assert.equal(host.guest.exports.total_mips_uploaded() >>> 0, 30);
+    assert.equal(host.gfx.textureMipWrites, 30);
+    assert.equal(host.guest.exports.active_image_width() >>> 0, 64);
+    assert.equal(host.guest.exports.active_image_mips() >>> 0, 7);
+
+    const mipsRet = host.stepFrame(0.016, 0.016);
+    assert.equal(mipsRet, 7);
+    host.guest.exports.select_image_slot(1);
+    assert.equal(host.guest.exports.active_image_width() >>> 0, 128);
+    assert.equal(host.guest.exports.active_image_mips() >>> 0, 8);
+    host.unload();
+  }
+});

@@ -1,0 +1,196 @@
+;;; Host-side generational `ImageStore R` owning a `CodecRegistry R` and resident `Image R` slots.
+;;;
+;;; Powers both native hosts (`runWithImageStore`), Wasmtime hosts (`"grout.image"`), and the
+;;; freestanding `grout_image_host.wasm` web host adapter.
+
+it = ~/image/types
+mip = ~/image/mipmap
+reg = ~/image/registry
+asset = ~/asset
+
+private ImageSlot = fun R: Region -> Type.
+    struct {
+        .alive: Bool = false
+        .generation: U32 = 1
+        .image: it/Image R = (it/Image R).empty
+    }
+
+;;; Host-side image decoder/encoder store managing generational `ImageId` handles in region `R`.
+public ImageStore = fun R: Region -> Type.
+    Slot = ImageSlot R
+    SlotList = /mem/ArrayList R Slot
+    ByteBuf = /mem/ArrayList R U8
+
+    newtype struct {
+        ;;; Pluggable codec registry (pre-populated with BMP, PNG, JPEG, and KTX2).
+        .registry: reg/CodecRegistry R = (reg/CodecRegistry R).empty ()
+        ;;; Generational resident image slots.
+        .slots: SlotList = SlotList.empty
+        ;;; Scratch buffer holding the most recent `encodeAs` output for boundary reads.
+        .last_encoded: ByteBuf = ByteBuf.empty
+        ;;; Number of currently live images.
+        .active_count: U32 = 0
+    } with
+        ;;; Initialize an `ImageStore R` with built-in BMP, PNG, JPEG, and KTX2 codecs.
+        init = fun -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            r = local (reg/CodecRegistry R).withBuiltins ()
+            unwind defer r.deinit ()
+            Self{ .registry = r }
+
+        ;;; Release all resident images, the codec registry, and the scratch buffer.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            i = local USize 0
+            while i < self.slots.len ().
+                sp = self.slots.getPtr i catch unreachable
+                when sp.alive.
+                    sp.image.deinit ()
+                    sp.alive <- false
+                i <- i + 1
+            self.slots.deinit ()
+            self.registry.deinit ()
+            self.last_encoded.deinit ()
+            self.active_count <- 0
+
+        ;;; Borrow a mutable pointer to the underlying `CodecRegistry R` to register custom codecs.
+        registryPtr = fun self: ptr $Rs Self -> ptr Rs (reg/CodecRegistry R).
+            @self.registry
+
+        ;;; Return the number of currently resident images.
+        activeCount = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs].
+            self.active_count
+
+        ;;; Insert an already-constructed `Image R` into a generational slot, returning its `ImageId`.
+        insertImage = fun self: ptr $Rs Self, img: it/Image R -> it/ImageId
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                n = self.slots.len ()
+                i = local USize 0
+                while i < n.
+                    sp = self.slots.getPtr i catch unreachable
+                    unless sp.alive.
+                        sp.alive <- true
+                        sp.image <- img
+                        self.active_count <- self.active_count + 1
+                        return it/ImageId.make (/instr/castWrap U32 i) sp.generation
+                    i <- i + 1
+
+                when n >= it/max_images.
+                    /ctrl/fail 'ImageStoreFull "ImageStore reached max_images capacity"
+                self.slots.append Slot{
+                    .alive = true
+                    .generation = 1
+                    .image = img
+                }
+                self.active_count <- self.active_count + 1
+                it/ImageId.make (/instr/castWrap U32 n) 1
+
+        ;;; Look up a live `Image R` pointer by generational `ImageId`, or `null` if invalid/stale.
+        getPtr = fun self: ptr $Rs Self, id: it/ImageId -> opt ptr R (it/Image R)
+            with [/mem/Read Rs, /mem/Read R].
+                unless id.isValid (). return null
+                idx = id.slot ()
+                when idx >= self.slots.len (). return null
+                sp = self.slots.getPtr idx catch unreachable
+                when not sp.alive or sp.generation != id.generation (). return null
+                @sp.image
+
+        ;;; Auto-detect and decode `bytes` into a new resident `ImageId`.
+        decodeAuto = fun self: ptr $Rs Self, bytes: str $Rb -> it/ImageId
+            with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                img = local self.registry.decode bytes
+                unwind defer img.deinit ()
+                self.insertImage img
+
+        ;;; Explicitly decode `bytes` using codec `format_name` into a new resident `ImageId`.
+        decodeAs = fun self: ptr $Rs Self, format_name: str $Rf, bytes: str $Rb -> it/ImageId
+            with [
+                /mem/ReadWrite Rs
+                /mem/Read Rf
+                /mem/Read Rb
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                img = local self.registry.decodeAs format_name bytes
+                unwind defer img.deinit ()
+                self.insertImage img
+
+        ;;; Decode an `AssetBytes` view into a new resident `ImageId`.
+        decodeAsset = fun self: ptr $Rs Self, view: asset/AssetBytes $Rm -> it/ImageId
+            with [/mem/ReadWrite Rs, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                img = local self.registry.decodeAsset view
+                unwind defer img.deinit ()
+                self.insertImage img
+
+        ;;; Replace a resident image's mip chain in place with newly generated mipmaps.
+        generateMipmaps = fun self: ptr $Rs Self, id: it/ImageId, filter: it/MipFilter = .lanczos3 -> Bool
+            with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                ip = self.getPtr id orelse return false
+                gen = local mip/generateMipmaps R ip filter
+                unwind defer gen.deinit ()
+                ip.deinit ()
+                ip.* <- gen
+                true
+
+        ;;; Encode a resident image into `.last_encoded` using `format_name`, returning its byte length.
+        encodeAs = fun
+            self: ptr $Rs Self
+            id: it/ImageId
+            format_name: str $Rf
+            opts: it/EncodeOptions = it/EncodeOptions{}
+        -> U32 with [/mem/ReadWrite Rs, /mem/Read Rf, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            ip = self.getPtr id orelse /ctrl/fail 'InvalidHandle "unknown or stale ImageId"
+            encoded = local self.registry.encode format_name ip opts
+            defer encoded.deinit ()
+            self.last_encoded.clear ()
+            when encoded.len () > 0.
+                self.last_encoded.appendSlice (encoded.slice ())
+            /instr/castWrap U32 (self.last_encoded.len ())
+
+        ;;; Borrow the bytes produced by the most recent `encodeAs` call.
+        lastEncodedBytes = fun self: ptr $Rs Self -> str R with [/mem/Read Rs].
+            self.last_encoded.slice ()
+
+        ;;; Return `ImageInfo` for `id`, or `null` when invalid/stale.
+        info = fun self: ptr $Rs Self, id: it/ImageId -> opt it/ImageInfo
+            with [/mem/Read Rs, /mem/Read R].
+                ip = self.getPtr id orelse return null
+                ip.info ()
+
+        ;;; Return `MipLevel` metadata for `(id, level, layer = 0, face = 0)`, or `null` when out of range.
+        mipInfo = fun self: ptr $Rs Self, id: it/ImageId, level: U32 -> opt it/MipLevel
+            with [/mem/Read Rs, /mem/Read R].
+                ip = self.getPtr id orelse return null
+                do
+                    ip.mipInfo level
+                where
+                    /ctrl/Err => fun _: /ctrl/Error -> opt it/MipLevel. null
+
+        ;;; Borrow raw bytes of mip level `level` for `id`, or an empty slice when invalid/out of range.
+        mipBytes = fun self: ptr $Rs Self, id: it/ImageId, level: U32 -> str R
+            with [/mem/Read Rs, /mem/Read R].
+                ip = self.getPtr id orelse return /mem/emptySlice R U8
+                do
+                    ip.mipSlice level
+                where
+                    /ctrl/Err => fun _: /ctrl/Error -> str R. /mem/emptySlice R U8
+
+        ;;; Release the image at `id` and advance its slot generation to invalidate stale handles.
+        unload = fun self: ptr $Rs Self, id: it/ImageId -> Bool
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+                unless id.isValid (). return false
+                idx = id.slot ()
+                when idx >= self.slots.len (). return false
+                sp = self.slots.getPtr idx catch unreachable
+                when not sp.alive or sp.generation != id.generation (). return false
+                sp.image.deinit ()
+                sp.image <- (it/Image R).empty
+                sp.alive <- false
+                next_gen = (sp.generation + 1) band 0xFFFF
+                sp.generation <- if next_gen == 0. 1 else next_gen
+                when self.active_count > 0.
+                    self.active_count <- self.active_count - 1
+                true

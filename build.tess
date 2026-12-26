@@ -647,6 +647,97 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
         cmd_am.setCwd (ctx.rootDir ())
         ctx.runChecked @cmd_am "failed to compile examples/web-host/audio_demo_mod.tess to wasm32"
 
+    ;; Compile freestanding Wasm32 image codec host (`web_codec_entry.tess` -> `grout_image_host.wasm`).
+    ihost_src = local ctx.path "src/image/web_codec_entry.tess"
+    defer ihost_src.deinit ()
+    ihost_ty = local ctx.path "src/image/types.tess"
+    defer ihost_ty.deinit ()
+    ihost_mip = local ctx.path "src/image/mipmap.tess"
+    defer ihost_mip.deinit ()
+    ihost_bmp = local ctx.path "src/image/codec_bmp.tess"
+    defer ihost_bmp.deinit ()
+    ihost_png = local ctx.path "src/image/codec_png.tess"
+    defer ihost_png.deinit ()
+    ihost_jpg = local ctx.path "src/image/codec_jpeg.tess"
+    defer ihost_jpg.deinit ()
+    ihost_ktx = local ctx.path "src/image/codec_ktx2.tess"
+    defer ihost_ktx.deinit ()
+    ihost_reg = local ctx.path "src/image/registry.tess"
+    defer ihost_reg.deinit ()
+    ihost_st = local ctx.path "src/image/store.tess"
+    defer ihost_st.deinit ()
+    ihost_out = local ctx.outPath "web-host/grout_image_host.wasm"
+    defer ihost_out.deinit ()
+    ihost_ins = local [
+        ihost_src.slice ()
+        ihost_ty.slice ()
+        ihost_mip.slice ()
+        ihost_bmp.slice ()
+        ihost_png.slice ()
+        ihost_jpg.slice ()
+        ihost_ktx.slice ()
+        ihost_reg.slice ()
+        ihost_st.slice ()
+        ctx.compiler ()
+    ]
+    when ctx.isStaleOne (ihost_out.slice ()) ihost_ins[0 ..< 10].
+        cmd_ih = local ctx.tessCmd ()
+        defer cmd_ih.deinit ()
+        cmd_ih.arg "build"
+        cmd_ih.arg "--no-build-script"
+        cmd_ih.arg "--atomic"
+        cmd_ih.arg "--target=wasm32"
+        cmd_ih.arg "--mode"
+        if ctx.option "mode" is val m.
+            cmd_ih.arg m
+        else
+            cmd_ih.arg "release-safe"
+        cmd_ih.arg "--manifest"
+        cmd_ih.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd_ih
+        cmd_ih.arg "-o"
+        cmd_ih.arg (ihost_out.slice ())
+        cmd_ih.arg (ihost_src.slice ())
+        cmd_ih.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd_ih "failed to compile src/image/web_codec_entry.tess to wasm32"
+
+    ;; Compile portable image & mipmap demo mod (`image_demo_mod.tess` -> `image_demo_mod.wasm`).
+    imod_src = local ctx.path "examples/web-host/image_demo_mod.tess"
+    defer imod_src.deinit ()
+    icon_src = local ctx.path "src/image/contract.tess"
+    defer icon_src.deinit ()
+    imod_out = local ctx.outPath "web-host/image_demo_mod.wasm"
+    defer imod_out.deinit ()
+    imod_abi = local ctx.outPath "web-host/image_demo_mod.tess-abi.json"
+    defer imod_abi.deinit ()
+    imod_ins = local [imod_src.slice (), icon_src.slice (), gfx_src.slice (), win_src.slice (), ctx.compiler ()]
+    when not /fs/exists R (imod_abi.slice ()) or ctx.isStaleOne (imod_out.slice ()) imod_ins[0 ..< 5].
+        efi = local (OwnedStr R).empty
+        defer efi.deinit ()
+        efi.appendSlice "--emit-abi="
+        efi.appendSlice (imod_abi.slice ())
+
+        cmd_im = local ctx.tessCmd ()
+        defer cmd_im.deinit ()
+        cmd_im.arg "build"
+        cmd_im.arg "--no-build-script"
+        cmd_im.arg "--atomic"
+        cmd_im.arg "--target=wasm32"
+        cmd_im.arg "--mode"
+        if ctx.option "mode" is val m.
+            cmd_im.arg m
+        else
+            cmd_im.arg "release-safe"
+        cmd_im.arg "--manifest"
+        cmd_im.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd_im
+        cmd_im.arg (efi.slice ())
+        cmd_im.arg "-o"
+        cmd_im.arg (imod_out.slice ())
+        cmd_im.arg (imod_src.slice ())
+        cmd_im.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd_im "failed to compile examples/web-host/image_demo_mod.tess to wasm32"
+
     ;; Stage Slate's bundled Noto Sans font for optional runtime font-swap verification.
     bundled_font_src = local ctx.path "../slate/assets/fonts/IBMPlexSans-Regular.ttf"
     defer bundled_font_src.deinit ()
@@ -686,6 +777,20 @@ private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     ct2.arg (ui_mod_src.slice ())
     ct2.setCwd (ctx.rootDir ())
     ctx.runChecked @ct2 "native trusted-plugin ui_demo_mod parity test failed"
+
+    ctx.log "Running native trusted-plugin parity test directly on examples/web-host/image_demo_mod.tess"
+    im_mod_src = local ctx.path "examples/web-host/image_demo_mod.tess"
+    defer im_mod_src.deinit ()
+    ct3 = local ctx.tessCmd ()
+    defer ct3.deinit ()
+    ct3.arg "test"
+    ct3.arg "--target=native"
+    ct3.arg "--manifest"
+    ct3.arg (man_p.slice ())
+    ctx.addStdlibFlag @ct3
+    ct3.arg (im_mod_src.slice ())
+    ct3.setCwd (ctx.rootDir ())
+    ctx.runChecked @ct3 "native trusted-plugin image_demo_mod parity test failed"
 
     ctx.log "Running WebGPU host Node.js smoke tests (tess.abi + tess.shaders -> naga-wasm WGSL + EnvBuilder/Hooks)"
     test_p = local ctx.path "examples/web-host/web_host.test.mjs"
@@ -806,6 +911,7 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.arg "examples/web-host/demo_mod.tess"
     cmd.arg "examples/web-host/ui_demo_mod.tess"
     cmd.arg "examples/web-host/audio_demo_mod.tess"
+    cmd.arg "examples/web-host/image_demo_mod.tess"
     cmd.arg "examples/web-host/palette.asset.tess"
     cmd.arg "build.tess"
     cmd.arg "package.tess"

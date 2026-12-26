@@ -1,0 +1,466 @@
+;;; Pluggable image codec descriptor (`ImageCodec R`) and runtime registry (`CodecRegistry R`).
+;;;
+;;; Built-in BMP, PNG, JPEG, and KTX2 codecs register through the exact same `ImageCodec R`
+;;; contract exposed to user-defined codecs, supporting magic-byte auto-detection, header-only
+;;; metadata probing, extension/name dispatch, priority overrides, `AssetBytes`, and `/fs` I/O.
+
+it = ~/image/types
+bmp = ~/image/codec_bmp
+png = ~/image/codec_png
+jpeg = ~/image/codec_jpeg
+ktx2 = ~/image/codec_ktx2
+asset = ~/asset
+
+;;; Magic-byte sniffer callback returning `true` when `bytes` belongs to this codec.
+public ProbeFn = fun R: Region -> Type.
+    ptr 'Constant (fun bytes: str R, user_data: opt ptr R Opaque -> Bool with [/mem/Read R])
+
+;;; Fast header-only metadata reader callback.
+public DecodeInfoFn = fun R: Region -> Type.
+    ptr 'Constant (fun bytes: str R, user_data: opt ptr R Opaque -> it/ImageInfo with [
+        /mem/Read R
+        /ctrl/Err
+    ])
+
+;;; Full image decoder callback turning encoded bytes into an `Image R`.
+public DecodeFn = fun R: Region -> Type.
+    ptr 'Constant (fun bytes: str R, user_data: opt ptr R Opaque -> it/Image R with [
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ])
+
+;;; Full image encoder callback turning an `Image R` and `EncodeOptions` into encoded bytes.
+public EncodeFn = fun R: Region -> Type.
+    ptr 'Constant (fun (
+        img: ptr R (it/Image R)
+        opts: it/EncodeOptions
+        user_data: opt ptr R Opaque
+    ) -> /mem/ArrayList R U8 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err])
+
+;;; Descriptor for one built-in or user-defined image codec registered in `CodecRegistry R`.
+public ImageCodec = fun R: Region -> Type.
+    struct {
+        ;;; Unique lowercase codec identifier (e.g. `"png"`, `"jpeg"`, `"bmp"`, `"ktx2"`, `"qoi"`).
+        .name: str 'Constant = ""
+        ;;; Comma-separated lowercase file extensions without leading dots (e.g. `"jpg,jpeg"`).
+        .extensions: str 'Constant = ""
+        ;;; Auto-detection priority (higher probes earlier; built-ins use `0`).
+        .priority: I32 = 0
+        ;;; Optional magic-byte probe callback for format auto-detection.
+        .probe: opt (ProbeFn R) = null
+        ;;; Optional fast header-only metadata probe callback (falls back to `decode` when `null`).
+        .decode_info: opt (DecodeInfoFn R) = null
+        ;;; Optional image decoder callback.
+        .decode: opt (DecodeFn R) = null
+        ;;; Optional image encoder callback.
+        .encode: opt (EncodeFn R) = null
+        ;;; Optional opaque codec context pointer forwarded to all callbacks.
+        .user_data: opt ptr R Opaque = null
+    }
+
+private asciiLower = fun b: U8 -> U8.
+    if b >= U8 'A' and b <= U8 'Z'. b + 32 else b
+
+private eqlIgnoreCaseAscii = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
+    when a.len != b.len. return false
+    i = local USize 0
+    while i < a.len.
+        when asciiLower a[i] != asciiLower b[i]. return false
+        i <- i + 1
+    true
+
+private extractExt = fun path_or_ext: str $R -> str R with [/mem/Read R].
+    when path_or_ext.len == 0. return path_or_ext
+    ;; Find last '.' after any '/' or '\' path separator.
+    i = local path_or_ext.len
+    while i > 0.
+        i <- i - 1
+        ch = path_or_ext[i]
+        when ch == U8 '/' or ch == U8 '\\'. return /mem/emptySlice R U8
+        when ch == U8 '.'. return path_or_ext[i + 1 ..< path_or_ext.len]
+    path_or_ext
+
+private csvHasExt = fun csv: str 'Constant, ext: str $Re -> Bool with [/mem/Read Re].
+    when ext.len == 0 or csv.len == 0. return false
+    start = local USize 0
+    i = local USize 0
+    while i <= csv.len.
+        when i == csv.len or csv[i] == U8 ','.
+            seg = csv[start ..< i]
+            when eqlIgnoreCaseAscii seg ext. return true
+            start <- i + 1
+        i <- i + 1
+    false
+
+private bmpProbeWrap = fun R: Region -> ProbeFn R.
+    fun bytes, _ud. bmp/probeBmp bytes
+
+private bmpInfoWrap = fun R: Region -> DecodeInfoFn R.
+    fun bytes, _ud. bmp/probeBmpInfo bytes
+
+private bmpDecodeWrap = fun R: Region -> DecodeFn R.
+    fun bytes, _ud. bmp/decodeBmp R bytes
+
+private bmpEncodeWrap = fun R: Region -> EncodeFn R.
+    fun img, opts, _ud. bmp/encodeBmp R img opts
+
+;;; Construct the built-in Windows BMP `ImageCodec R`.
+public bmpCodec = fun R: Region -> ImageCodec R.
+    (ImageCodec R){
+        .name = "bmp"
+        .extensions = "bmp,dib"
+        .priority = 0
+        .probe = bmpProbeWrap R
+        .decode_info = bmpInfoWrap R
+        .decode = bmpDecodeWrap R
+        .encode = bmpEncodeWrap R
+    }
+
+private pngProbeWrap = fun R: Region -> ProbeFn R.
+    fun bytes, _ud. png/probePng bytes
+
+private pngInfoWrap = fun R: Region -> DecodeInfoFn R.
+    fun bytes, _ud. png/probePngInfo bytes
+
+private pngDecodeWrap = fun R: Region -> DecodeFn R.
+    fun bytes, _ud. png/decodePng R bytes
+
+private pngEncodeWrap = fun R: Region -> EncodeFn R.
+    fun img, opts, _ud. png/encodePng R img opts
+
+;;; Construct the built-in PNG `ImageCodec R`.
+public pngCodec = fun R: Region -> ImageCodec R.
+    (ImageCodec R){
+        .name = "png"
+        .extensions = "png"
+        .priority = 0
+        .probe = pngProbeWrap R
+        .decode_info = pngInfoWrap R
+        .decode = pngDecodeWrap R
+        .encode = pngEncodeWrap R
+    }
+
+private jpegProbeWrap = fun R: Region -> ProbeFn R.
+    fun bytes, _ud. jpeg/probeJpeg bytes
+
+private jpegInfoWrap = fun R: Region -> DecodeInfoFn R.
+    fun bytes, _ud. jpeg/probeJpegInfo bytes
+
+private jpegDecodeWrap = fun R: Region -> DecodeFn R.
+    fun bytes, _ud. jpeg/decodeJpeg R bytes
+
+private jpegEncodeWrap = fun R: Region -> EncodeFn R.
+    fun img, opts, _ud. jpeg/encodeJpeg R img opts
+
+;;; Construct the built-in JPEG `ImageCodec R`.
+public jpegCodec = fun R: Region -> ImageCodec R.
+    (ImageCodec R){
+        .name = "jpeg"
+        .extensions = "jpg,jpeg,jpe"
+        .priority = 0
+        .probe = jpegProbeWrap R
+        .decode_info = jpegInfoWrap R
+        .decode = jpegDecodeWrap R
+        .encode = jpegEncodeWrap R
+    }
+
+private ktx2ProbeWrap = fun R: Region -> ProbeFn R.
+    fun bytes, _ud. ktx2/probeKtx2 bytes
+
+private ktx2InfoWrap = fun R: Region -> DecodeInfoFn R.
+    fun bytes, _ud. ktx2/probeKtx2Info bytes
+
+private ktx2DecodeWrap = fun R: Region -> DecodeFn R.
+    fun bytes, _ud. ktx2/decodeKtx2 R bytes
+
+private ktx2EncodeWrap = fun R: Region -> EncodeFn R.
+    fun img, opts, _ud. ktx2/encodeKtx2 R img opts
+
+;;; Construct the built-in KTX2 `ImageCodec R`.
+public ktx2Codec = fun R: Region -> ImageCodec R.
+    (ImageCodec R){
+        .name = "ktx2"
+        .extensions = "ktx2"
+        .priority = 0
+        .probe = ktx2ProbeWrap R
+        .decode_info = ktx2InfoWrap R
+        .decode = ktx2DecodeWrap R
+        .encode = ktx2EncodeWrap R
+    }
+
+;;; Runtime registry of built-in and user-defined image codecs allocated in region `R`.
+public CodecRegistry = fun R: Region -> Type.
+    Codec = ImageCodec R
+    CodecList = /mem/ArrayList R Codec
+
+    newtype struct {
+        ;;; Registered codecs sorted by descending `.priority` (ties favor later registrations).
+        .codecs: CodecList = CodecList.empty
+    } with
+        ;;; Create an empty `CodecRegistry R` with no codecs registered.
+        empty = fun -> Self.
+            Self{}
+
+        ;;; Create a `CodecRegistry R` pre-populated with built-in PNG, JPEG, BMP, and KTX2 codecs.
+        withBuiltins = fun -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            reg = local Self{}
+            unwind defer reg.deinit ()
+            reg.register (pngCodec R)
+            reg.register (jpegCodec R)
+            reg.register (bmpCodec R)
+            reg.register (ktx2Codec R)
+            reg
+
+        ;;; Release codec table memory.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.codecs.deinit ()
+
+        ;;; Return the number of registered codecs.
+        count = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.codecs.len ()
+
+        ;;; Return the codec descriptor at sorted index `idx`.
+        codecAt = fun self: ptr $Rs Self, idx: USize -> Codec
+            with [/mem/Read Rs, /mem/Read R, /ctrl/Err].
+                /ctrl/assert 'OutOfBounds (idx < self.codecs.len ()). "codec index out of bounds"
+                self.codecs.get idx catch unreachable
+
+        ;;; Register or replace a codec by `.name`, maintaining descending `.priority` probe order.
+        register = fun self: ptr $Rs Self, codec: Codec -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                /ctrl/assert 'InvalidCodec (codec.name.len > 0). "ImageCodec.name must be non-empty"
+                _ = self.unregister codec.name
+                ;; Insert before the first existing entry with `<= codec.priority` so later ties probe first.
+                n = self.codecs.len ()
+                ins = local n
+                i = local USize 0
+                while i < n.
+                    cur = self.codecs.get i catch unreachable
+                    when codec.priority >= cur.priority.
+                        ins <- i
+                        break
+                    i <- i + 1
+                self.codecs.append codec
+                k = local n
+                while k > ins.
+                    prev = self.codecs.get (k - 1) catch unreachable
+                    self.codecs.set k prev catch unreachable
+                    k <- k - 1
+                self.codecs.set ins codec catch unreachable
+
+        ;;; Remove a registered codec matching `name` (case-insensitive), returning `true` if removed.
+        unregister = fun self: ptr $Rs Self, name: str $Rn -> Bool
+            with [/mem/ReadWrite Rs, /mem/Read Rn, /mem/ReadWrite R].
+                n = self.codecs.len ()
+                i = local USize 0
+                while i < n.
+                    cur = self.codecs.get i catch unreachable
+                    when eqlIgnoreCaseAscii cur.name name.
+                        j = local i
+                        while j + 1 < n.
+                            nxt = self.codecs.get (j + 1) catch unreachable
+                            self.codecs.set j nxt catch unreachable
+                            j <- j + 1
+                        _ = self.codecs.pop ()
+                        return true
+                    i <- i + 1
+                false
+
+        ;;; Look up a registered codec index by `.name` or extension (case-insensitive).
+        findByName = fun self: ptr $Rs Self, name: str $Rn -> opt USize
+            with [/mem/Read Rs, /mem/Read Rn, /mem/Read R].
+                n = self.codecs.len ()
+                i = local USize 0
+                while i < n.
+                    c = self.codecs.get i catch unreachable
+                    when eqlIgnoreCaseAscii c.name name. return i
+                    i <- i + 1
+                i <- 0
+                while i < n.
+                    c = self.codecs.get i catch unreachable
+                    when csvHasExt c.extensions name. return i
+                    i <- i + 1
+                null
+
+        ;;; Look up a registered codec index by file path or extension (e.g. `"tex.ktx2"` or `"jpg"`).
+        findByExtension = fun self: ptr $Rs Self, path_or_ext: str $Rp -> opt USize
+            with [/mem/Read Rs, /mem/Read Rp, /mem/Read R].
+                ext = extractExt path_or_ext
+                when ext.len == 0. return null
+                self.findByName ext
+
+        ;;; Auto-detect the highest-priority codec matching `bytes` (zero-copy when `bytes` is in `R`).
+        detectOwned = fun self: ptr $Rs Self, bytes: str R -> opt USize
+            with [/mem/Read Rs, /mem/Read R].
+                n = self.codecs.len ()
+                i = local USize 0
+                while i < n.
+                    c = self.codecs.get i catch unreachable
+                    when c.probe is val pf, pf bytes c.user_data. return i
+                    i <- i + 1
+                null
+
+        ;;; Auto-detect the highest-priority codec matching arbitrary-region `bytes`.
+        detect = fun self: ptr $Rs Self, bytes: str $Rb -> opt USize
+            with [/mem/Read Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                tmp = local (/mem/ArrayList R U8).empty
+                defer tmp.deinit ()
+                when bytes.len > 0.
+                    tmp.appendSlice bytes
+                self.detectOwned (tmp.slice ())
+
+        ;;; Probe image header metadata using auto-detected codec (zero-copy for `str R`).
+        probeInfoOwned = fun self: ptr $Rs Self, bytes: str R -> it/ImageInfo
+            with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                idx = self.detectOwned bytes orelse /ctrl/fail 'UnknownImageFormat "no registered codec matched image bytes"
+                c = self.codecs.get idx catch unreachable
+                if c.decode_info is val inf_fn.
+                    inf_fn bytes c.user_data
+                else if c.decode is val dec_fn.
+                    img = local dec_fn bytes c.user_data
+                    defer img.deinit ()
+                    img.info ()
+                else
+                    /ctrl/fail 'UnsupportedCodecOp "matched codec does not implement decode or decode_info"
+
+        ;;; Probe image header metadata from arbitrary-region `bytes`.
+        probeInfo = fun self: ptr $Rs Self, bytes: str $Rb -> it/ImageInfo
+            with [/mem/Read Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                tmp = local (/mem/ArrayList R U8).empty
+                defer tmp.deinit ()
+                when bytes.len > 0.
+                    tmp.appendSlice bytes
+                self.probeInfoOwned (tmp.slice ())
+
+        ;;; Decode `bytes` (`str R`, zero-copy) using magic-byte codec auto-detection.
+        decodeOwned = fun self: ptr $Rs Self, bytes: str R -> it/Image R
+            with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                idx = self.detectOwned bytes orelse /ctrl/fail 'UnknownImageFormat "no registered codec matched image bytes"
+                c = self.codecs.get idx catch unreachable
+                dec_fn = c.decode orelse /ctrl/fail 'UnsupportedCodecOp "matched codec does not support decoding"
+                dec_fn bytes c.user_data
+
+        ;;; Decode arbitrary-region `bytes` using magic-byte codec auto-detection.
+        decode = fun self: ptr $Rs Self, bytes: str $Rb -> it/Image R
+            with [/mem/Read Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                tmp = local (/mem/ArrayList R U8).empty
+                defer tmp.deinit ()
+                when bytes.len > 0.
+                    tmp.appendSlice bytes
+                self.decodeOwned (tmp.slice ())
+
+        ;;; Decode `bytes` (`str R`, zero-copy) explicitly with codec `name_or_ext`.
+        decodeAsOwned = fun self: ptr $Rs Self, name_or_ext: str $Rn, bytes: str R -> it/Image R
+            with [/mem/Read Rs, /mem/Read Rn, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                idx = self.findByName name_or_ext orelse /ctrl/fail 'UnknownImageFormat "no registered codec matches format name"
+                c = self.codecs.get idx catch unreachable
+                dec_fn = c.decode orelse /ctrl/fail 'UnsupportedCodecOp "selected codec does not support decoding"
+                dec_fn bytes c.user_data
+
+        ;;; Decode arbitrary-region `bytes` explicitly with codec `name_or_ext`.
+        decodeAs = fun self: ptr $Rs Self, name_or_ext: str $Rn, bytes: str $Rb -> it/Image R
+            with [
+                /mem/Read Rs
+                /mem/Read Rn
+                /mem/Read Rb
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                tmp = local (/mem/ArrayList R U8).empty
+                defer tmp.deinit ()
+                when bytes.len > 0.
+                    tmp.appendSlice bytes
+                self.decodeAsOwned name_or_ext (tmp.slice ())
+
+        ;;; Decode an `/grout/asset/AssetBytes` view using magic-byte auto-detection.
+        decodeAsset = fun self: ptr $Rs Self, view: asset/AssetBytes $Rm -> it/Image R
+            with [/mem/Read Rs, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                match view.
+                    .embedded s => self.decode s
+                    .owned s => self.decode s
+
+        ;;; Encode `img` using codec `name_or_ext` and `opts`.
+        encode = fun
+            self: ptr $Rs Self
+            name_or_ext: str $Rn
+            img: ptr $Ri (it/Image R)
+            opts: it/EncodeOptions = it/EncodeOptions{}
+        -> /mem/ArrayList R U8 with [
+            /mem/Read Rs
+            /mem/Read Rn
+            /mem/Read Ri
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            idx = self.findByName name_or_ext orelse /ctrl/fail 'UnknownImageFormat "no registered codec matches encode format"
+            c = self.codecs.get idx catch unreachable
+            enc_fn = c.encode orelse /ctrl/fail 'UnsupportedCodecOp "selected codec does not support encoding"
+            ;; Shallow-box the `Image R` header into `R` (zero pixel copies) to satisfy thin-fn-ptr region invariance.
+            box = /mem/alloc R (it/Image R) 1
+            defer /mem/free box
+            box[0] <- img.*
+            enc_fn (@box[0]) opts c.user_data
+
+        ;;; Encode `img` choosing the codec from `path`'s file extension (e.g. `"out.ktx2"`).
+        encodeForPath = fun
+            self: ptr $Rs Self
+            path: str $Rp
+            img: ptr $Ri (it/Image R)
+            opts: it/EncodeOptions = it/EncodeOptions{}
+        -> /mem/ArrayList R U8 with [
+            /mem/Read Rs
+            /mem/Read Rp
+            /mem/Read Ri
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            ext = extractExt path
+            when ext.len == 0.
+                /ctrl/fail 'UnknownImageFormat "cannot infer image codec: path has no extension"
+            self.encode ext img opts
+
+        ;;; Read an image file via `/fs/FsRead R`, auto-detecting by magic bytes with extension fallback.
+        readFile = fun self: ptr $Rs Self, path: str $Rp -> it/Image R
+            with [
+                /mem/Read Rs
+                /mem/Read Rp
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /fs/FsRead R
+                /ctrl/Err
+            ].
+                raw = /fs/readFile R path
+                defer when raw.len > 0. /mem/free raw
+                match self.detectOwned raw.
+                    val idx => do
+                        c = self.codecs.get idx catch unreachable
+                        dec_fn = c.decode orelse /ctrl/fail 'UnsupportedCodecOp "matched codec does not support decoding"
+                        dec_fn raw c.user_data
+                    null => do
+                        ext = extractExt path
+                        when ext.len == 0.
+                            /ctrl/fail 'UnknownImageFormat "could not detect image format from file bytes or extension"
+                        self.decodeAsOwned ext raw
+
+        ;;; Encode `img` by `path`'s extension and write it via `/fs/FsWrite R`.
+        writeFile = fun
+            self: ptr $Rs Self
+            path: str $Rp
+            img: ptr $Ri (it/Image R)
+            opts: it/EncodeOptions = it/EncodeOptions{}
+        -> () with [
+            /mem/Read Rs
+            /mem/Read Rp
+            /mem/Read Ri
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsWrite R
+            /ctrl/Err
+        ].
+            encoded = local self.encodeForPath path img opts
+            defer encoded.deinit ()
+            /fs/writeFile path (encoded.slice ())

@@ -1,0 +1,454 @@
+;;; Freestanding pure-Tess Windows BMP (`.bmp`) decoder and encoder for `/grout/image`.
+;;;
+;;; Supports `BITMAPINFOHEADER` (40B), `BITMAPV4HEADER` (108B), and `BITMAPV5HEADER` (124B)
+;;; headers across 1/4/8-bit paletted, 16/24/32-bit direct, `BI_RGB`, `BI_BITFIELDS`,
+;;; `BI_RLE8`, `BI_RLE4`, and both bottom-up and top-down scanline layouts.
+
+it = ~/image/types
+
+private bi_rgb : U32 = 0
+private bi_rle8 : U32 = 1
+private bi_rle4 : U32 = 2
+private bi_bitfields : U32 = 3
+
+;;; Fast magic-byte probe returning `true` when `bytes` begins with a valid BMP header.
+public probeBmp = fun bytes: str $R -> Bool with [/mem/Read R].
+    bytes.len >= 54 and bytes[0] == U8 'B' and bytes[1] == U8 'M'
+
+private extractMaskedChannel = fun px: U32, mask: U32 -> U8.
+    when mask == 0. return 0
+    shift = /bits/ctz mask
+    bits = /bits/popcnt mask
+    when bits == 0. return 0
+    raw = (px band mask) bshr shift
+    when bits >= 8.
+        return /instr/castWrap U8 (raw bshr (bits - 8))
+    max_v = (U32 1 bshl bits) - 1
+    /instr/castWrap U8 ((raw * 255 + (max_v bshr 1)) / max_v)
+
+;;; Parse BMP header metadata without decoding pixel data.
+public probeBmpInfo = fun bytes: str $R -> it/ImageInfo with [/mem/Read R, /ctrl/Err].
+    unless probeBmp bytes.
+        /ctrl/fail 'InvalidBmp "missing BM magic header or truncated BMP"
+    dib_size = /bits/readLeU32 bytes 14
+    when dib_size < 40 or 14 + USize dib_size > bytes.len.
+        /ctrl/fail 'InvalidBmp "unsupported or truncated BMP DIB header"
+    raw_w = /instr/castWrap I32 (/bits/readLeU32 bytes 18)
+    raw_h = /instr/castWrap I32 (/bits/readLeU32 bytes 22)
+    when raw_w <= 0 or raw_h == 0.
+        /ctrl/fail 'InvalidBmp "invalid BMP dimensions"
+    w = /instr/castWrap U32 raw_w
+    h = /instr/castWrap U32 (if raw_h < 0. -raw_h else raw_h)
+    when w > it/max_image_dim or h > it/max_image_dim.
+        /ctrl/fail 'InvalidBmp "BMP dimensions exceed safety limit"
+    bpp = /bits/readLeU16 bytes 28
+    has_alpha = bpp == 32
+    it/ImageInfo{
+        .width = w
+        .height = h
+        .depth = 1
+        .mip_levels = 1
+        .array_layers = 1
+        .face_count = 1
+        .kind = .tex_2d
+        .format = if has_alpha. .rgba8_unorm else .rgb8_unorm
+        .color_space = .srgb
+        .alpha_mode = if has_alpha. .straight else .opaque
+    }
+
+;;; Decode a BMP byte slice into an `Image R` (`.rgb8_unorm` for opaque or `.rgba8_unorm` for alpha).
+public decodeBmp = fun R: Region, bytes: str $Rb -> it/Image R with [
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless probeBmp bytes.
+        /ctrl/fail 'InvalidBmp "missing BM magic header or truncated BMP"
+
+    data_off = USize (/bits/readLeU32 bytes 10)
+    dib_size = /bits/readLeU32 bytes 14
+    when dib_size < 40 or 14 + USize dib_size > bytes.len.
+        /ctrl/fail 'InvalidBmp "unsupported or truncated BMP DIB header"
+    when data_off > bytes.len.
+        /ctrl/fail 'InvalidBmp "BMP pixel data offset out of range"
+
+    raw_w = /instr/castWrap I32 (/bits/readLeU32 bytes 18)
+    raw_h = /instr/castWrap I32 (/bits/readLeU32 bytes 22)
+    when raw_w <= 0 or raw_h == 0.
+        /ctrl/fail 'InvalidBmp "invalid BMP dimensions"
+    top_down = raw_h < 0
+    w = /instr/castWrap U32 raw_w
+    h = /instr/castWrap U32 (if top_down. -raw_h else raw_h)
+    when w > it/max_image_dim or h > it/max_image_dim.
+        /ctrl/fail 'InvalidBmp "BMP dimensions exceed safety limit"
+
+    planes = /bits/readLeU16 bytes 26
+    when planes != 1.
+        /ctrl/fail 'InvalidBmp "BMP planes field must be 1"
+    bpp = /bits/readLeU16 bytes 28
+    comp = /bits/readLeU32 bytes 30
+    colors_used = /bits/readLeU32 bytes 46
+
+    ;; Parse color masks for BI_BITFIELDS / V4 / V5 headers.
+    r_mask = local U32 (if bpp == 16. 0x7C00 else 0x00FF0000)
+    g_mask = local U32 (if bpp == 16. 0x03E0 else 0x0000FF00)
+    b_mask = local U32 (if bpp == 16. 0x001F else 0x000000FF)
+    a_mask = local U32 0
+    has_explicit_alpha_mask = local false
+
+    if comp == bi_bitfields.
+        if dib_size >= 56.
+            r_mask <- /bits/readLeU32 bytes 54
+            g_mask <- /bits/readLeU32 bytes 58
+            b_mask <- /bits/readLeU32 bytes 62
+            a_mask <- /bits/readLeU32 bytes 66
+            has_explicit_alpha_mask <- a_mask != 0
+        else if 14 + USize dib_size + 12 <= bytes.len.
+            moff = 14 + USize dib_size
+            r_mask <- /bits/readLeU32 bytes moff
+            g_mask <- /bits/readLeU32 bytes (moff + 4)
+            b_mask <- /bits/readLeU32 bytes (moff + 8)
+            a_mask <- 0
+        else
+            /ctrl/fail 'InvalidBmp "truncated BMP BI_BITFIELDS masks"
+    else when dib_size >= 108 and bpp == 32.
+        a_mask <- /bits/readLeU32 bytes 66
+        has_explicit_alpha_mask <- a_mask != 0
+
+    ;; Decode indexed palette when bpp <= 8.
+    palette = local [U8 0] ** 1024
+    pal_count = local USize 0
+    when bpp == 1 or bpp == 4 or bpp == 8.
+        pal_off = 14 + USize dib_size
+        default_cnt = USize 1 bshl USize bpp
+        cnt = if colors_used == 0. default_cnt else /math/min (USize colors_used) (USize 256)
+        avail = if data_off > pal_off. (data_off - pal_off) / 4 else USize 0
+        pal_count <- /math/min cnt avail
+        pi = local USize 0
+        while pi < pal_count.
+            po = pal_off + pi * 4
+            palette[pi * 4] <- bytes[po + 2]
+            palette[pi * 4 + 1] <- bytes[po + 1]
+            palette[pi * 4 + 2] <- bytes[po]
+            palette[pi * 4 + 3] <- 255
+            pi <- pi + 1
+
+    ;; Handle RLE8 / RLE4 compressed paletted BMPs.
+    when comp == bi_rle8 or comp == bi_rle4.
+        when (comp == bi_rle8 and bpp != 8) or (comp == bi_rle4 and bpp != 4).
+            /ctrl/fail 'InvalidBmp "BMP RLE compression mismatches bit depth"
+        img = local (it/Image R).init2D w h .rgb8_unorm .srgb .opaque
+        unwind defer img.deinit ()
+        dst = img.pixels ()
+        x = local USize 0
+        y = local USize 0
+        pos = local data_off
+        wu = USize w
+        hu = USize h
+
+        while pos + 1 < bytes.len.
+            b0 = bytes[pos]
+            b1 = bytes[pos + 1]
+            pos <- pos + 2
+            if b0 > 0.
+                cnt = USize b0
+                k = local USize 0
+                while k < cnt.
+                    idx = if comp == bi_rle8.
+                        USize b1
+                    else if k band 1 == 0.
+                        USize (b1 bshr 4)
+                    else
+                        USize (b1 band 0x0F)
+                    when x < wu and y < hu.
+                        dy = if top_down. y else hu - 1 - y
+                        doff = (dy * wu + x) * 3
+                        when idx < pal_count.
+                            dst[doff] <- palette[idx * 4]
+                            dst[doff + 1] <- palette[idx * 4 + 1]
+                            dst[doff + 2] <- palette[idx * 4 + 2]
+                    x <- x + 1
+                    k <- k + 1
+            else if b1 == 0.
+                ;; End of line.
+                x <- 0
+                y <- y + 1
+            else if b1 == 1.
+                ;; End of bitmap.
+                break
+            else if b1 == 2.
+                ;; Delta offset.
+                when pos + 1 >= bytes.len. break
+                x <- x + USize bytes[pos]
+                y <- y + USize bytes[pos + 1]
+                pos <- pos + 2
+            else
+                ;; Absolute run of `b1` pixels, word-aligned.
+                cnt = USize b1
+                if comp == bi_rle8.
+                    when pos + cnt > bytes.len.
+                        /ctrl/fail 'InvalidBmp "truncated BMP RLE8 absolute run"
+                    k = local USize 0
+                    while k < cnt.
+                        idx = USize bytes[pos + k]
+                        when x < wu and y < hu.
+                            dy = if top_down. y else hu - 1 - y
+                            doff = (dy * wu + x) * 3
+                            when idx < pal_count.
+                                dst[doff] <- palette[idx * 4]
+                                dst[doff + 1] <- palette[idx * 4 + 1]
+                                dst[doff + 2] <- palette[idx * 4 + 2]
+                        x <- x + 1
+                        k <- k + 1
+                    pos <- pos + cnt + (cnt band 1)
+                else
+                    run_bytes = (cnt + 1) / 2
+                    when pos + run_bytes > bytes.len.
+                        /ctrl/fail 'InvalidBmp "truncated BMP RLE4 absolute run"
+                    k = local USize 0
+                    while k < cnt.
+                        bv = bytes[pos + k / 2]
+                        idx = if k band 1 == 0. USize (bv bshr 4) else USize (bv band 0x0F)
+                        when x < wu and y < hu.
+                            dy = if top_down. y else hu - 1 - y
+                            doff = (dy * wu + x) * 3
+                            when idx < pal_count.
+                                dst[doff] <- palette[idx * 4]
+                                dst[doff + 1] <- palette[idx * 4 + 1]
+                                dst[doff + 2] <- palette[idx * 4 + 2]
+                        x <- x + 1
+                        k <- k + 1
+                    pos <- pos + run_bytes + (run_bytes band 1)
+        return img
+
+    unless comp == bi_rgb or comp == bi_bitfields.
+        /ctrl/fail 'UnsupportedBmp "unsupported BMP compression mode"
+
+    valid_bpp = bpp == 1 or bpp == 4 or bpp == 8 or bpp == 16 or bpp == 24 or bpp == 32
+    unless valid_bpp.
+        /ctrl/fail 'UnsupportedBmp "unsupported BMP bit depth"
+
+    row_stride = ((USize w * USize bpp + 31) / 32) * 4
+    when data_off + row_stride * USize h > bytes.len.
+        /ctrl/fail 'InvalidBmp "BMP pixel data truncated"
+
+    wu = USize w
+    hu = USize h
+
+    when bpp == 32.
+        img = local (it/Image R).init2D w h .rgba8_unorm .srgb .straight
+        unwind defer img.deinit ()
+        dst = img.pixels ()
+        any_alpha = local false
+
+        y = local USize 0
+        while y < hu.
+            src_row = data_off + y * row_stride
+            dy = if top_down. y else hu - 1 - y
+            dst_row = dy * wu * 4
+            x = local USize 0
+            while x < wu.
+                px = /bits/readLeU32 bytes (src_row + x * 4)
+                doff = dst_row + x * 4
+                if comp == bi_bitfields.
+                    dst[doff] <- extractMaskedChannel px r_mask
+                    dst[doff + 1] <- extractMaskedChannel px g_mask
+                    dst[doff + 2] <- extractMaskedChannel px b_mask
+                    av = if has_explicit_alpha_mask. extractMaskedChannel px a_mask else U8 255
+                    when av != 0. any_alpha <- true
+                    dst[doff + 3] <- av
+                else
+                    dst[doff] <- /instr/castWrap U8 ((px bshr 16) band 0xFF)
+                    dst[doff + 1] <- /instr/castWrap U8 ((px bshr 8) band 0xFF)
+                    dst[doff + 2] <- /instr/castWrap U8 (px band 0xFF)
+                    av = /instr/castWrap U8 ((px bshr 24) band 0xFF)
+                    when av != 0. any_alpha <- true
+                    dst[doff + 3] <- av
+                x <- x + 1
+            y <- y + 1
+
+        ;; Treat 32-bit V3 XRGB bitmaps with all-zero 4th byte as opaque (`alpha = 255`).
+        when not any_alpha and not has_explicit_alpha_mask.
+            i = local USize 0
+            total = wu * hu
+            while i < total.
+                dst[i * 4 + 3] <- 255
+                i <- i + 1
+            img.alpha_mode <- .opaque
+        return img
+
+    img = local (it/Image R).init2D w h .rgb8_unorm .srgb .opaque
+    unwind defer img.deinit ()
+    dst = img.pixels ()
+
+    y = local USize 0
+    while y < hu.
+        src_row = data_off + y * row_stride
+        dy = if top_down. y else hu - 1 - y
+        dst_row = dy * wu * 3
+        x = local USize 0
+        while x < wu.
+            doff = dst_row + x * 3
+            if bpp == 24.
+                so = src_row + x * 3
+                dst[doff] <- bytes[so + 2]
+                dst[doff + 1] <- bytes[so + 1]
+                dst[doff + 2] <- bytes[so]
+            else if bpp == 16.
+                px16 = U32 (/bits/readLeU16 bytes (src_row + x * 2))
+                dst[doff] <- extractMaskedChannel px16 r_mask
+                dst[doff + 1] <- extractMaskedChannel px16 g_mask
+                dst[doff + 2] <- extractMaskedChannel px16 b_mask
+            else if bpp == 8.
+                idx = USize bytes[src_row + x]
+                when idx < pal_count.
+                    dst[doff] <- palette[idx * 4]
+                    dst[doff + 1] <- palette[idx * 4 + 1]
+                    dst[doff + 2] <- palette[idx * 4 + 2]
+            else if bpp == 4.
+                bv = bytes[src_row + x / 2]
+                idx = if x band 1 == 0. USize (bv bshr 4) else USize (bv band 0x0F)
+                when idx < pal_count.
+                    dst[doff] <- palette[idx * 4]
+                    dst[doff + 1] <- palette[idx * 4 + 1]
+                    dst[doff + 2] <- palette[idx * 4 + 2]
+            else
+                bv = bytes[src_row + x / 8]
+                shift = 7 - (x band 7)
+                idx = USize ((bv bshr /instr/castWrap U8 shift) band 1)
+                when idx < pal_count.
+                    dst[doff] <- palette[idx * 4]
+                    dst[doff + 1] <- palette[idx * 4 + 1]
+                    dst[doff + 2] <- palette[idx * 4 + 2]
+            x <- x + 1
+        y <- y + 1
+    img
+
+;;; Encode mip level `0` of `img` into a Windows BMP byte buffer (24-bit BGR or 32-bit V4 BGRA).
+public encodeBmp = fun
+    R: Region
+    img: ptr $Ri (it/Image $Rimg)
+    _opts: it/EncodeOptions = it/EncodeOptions{}
+-> /mem/ArrayList R U8 with [
+    /mem/Read Ri
+    /mem/Read Rimg
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when img.isCompressed ().
+        /ctrl/fail 'UnsupportedFormat "BMP encoder does not support block-compressed formats"
+    when img.width == 0 or img.height == 0.
+        /ctrl/fail 'InvalidImage "cannot encode empty image as BMP"
+
+    px = img.pixels ()
+    w = USize img.width
+    h = USize img.height
+    has_alpha = (img.format == .rgba8_unorm or img.format == .bgra8_unorm) and img.alpha_mode != .opaque
+
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+
+    when has_alpha.
+        ;; Emit 32-bit BGRA with BITMAPV4HEADER (108B) and explicit RGBA BI_BITFIELDS masks.
+        dib_size : U32 = 108
+        hdr_size : U32 = 14 + dib_size
+        pixel_bytes = w * h * 4
+        file_size = hdr_size + /instr/castWrap U32 pixel_bytes
+        out.ensureCapacity (USize hdr_size + pixel_bytes)
+
+        out.append (U8 'B')
+        out.append (U8 'M')
+        /bits/appendLeU32 @out file_size
+        /bits/appendLeU32 @out 0
+        /bits/appendLeU32 @out hdr_size
+
+        /bits/appendLeU32 @out dib_size
+        /bits/appendLeU32 @out img.width
+        /bits/appendLeU32 @out img.height
+        /bits/appendLeU16 @out 1
+        /bits/appendLeU16 @out 32
+        /bits/appendLeU32 @out bi_bitfields
+        /bits/appendLeU32 @out (/instr/castWrap U32 pixel_bytes)
+        /bits/appendLeU32 @out 2835
+        /bits/appendLeU32 @out 2835
+        /bits/appendLeU32 @out 0
+        /bits/appendLeU32 @out 0
+        ;; Explicit BGRA channel masks (R, G, B, A).
+        /bits/appendLeU32 @out 0x00FF0000
+        /bits/appendLeU32 @out 0x0000FF00
+        /bits/appendLeU32 @out 0x000000FF
+        /bits/appendLeU32 @out 0xFF000000
+        ;; LCS_sRGB ("sRGB" in little-endian = 0x73524742).
+        /bits/appendLeU32 @out 0x73524742
+        ;; 48 bytes of CIEXYZTRIPLE + gamma fields (zeroed for sRGB).
+        z = local USize 0
+        while z < 48.
+            out.append 0
+            z <- z + 1
+
+        ;; Bottom-up scanlines.
+        y = local USize 0
+        while y < h.
+            sy = h - 1 - y
+            x = local USize 0
+            while x < w.
+                o = (sy * w + x) * 4
+                if img.format == .bgra8_unorm.
+                    out.append px[o]
+                    out.append px[o + 1]
+                    out.append px[o + 2]
+                    out.append px[o + 3]
+                else
+                    out.append px[o + 2]
+                    out.append px[o + 1]
+                    out.append px[o]
+                    out.append px[o + 3]
+                x <- x + 1
+            y <- y + 1
+        return out
+
+    ;; Emit 24-bit BGR with standard 40-byte BITMAPINFOHEADER and 4-byte row padding.
+    row_raw = w * 3
+    row_stride = (row_raw + 3) band bnot USize 3
+    pad = row_stride - row_raw
+    pixel_bytes = row_stride * h
+    hdr_size : U32 = 54
+    file_size = hdr_size + /instr/castWrap U32 pixel_bytes
+    out.ensureCapacity (USize hdr_size + pixel_bytes)
+
+    out.append (U8 'B')
+    out.append (U8 'M')
+    /bits/appendLeU32 @out file_size
+    /bits/appendLeU32 @out 0
+    /bits/appendLeU32 @out hdr_size
+
+    /bits/appendLeU32 @out 40
+    /bits/appendLeU32 @out img.width
+    /bits/appendLeU32 @out img.height
+    /bits/appendLeU16 @out 1
+    /bits/appendLeU16 @out 24
+    /bits/appendLeU32 @out bi_rgb
+    /bits/appendLeU32 @out (/instr/castWrap U32 pixel_bytes)
+    /bits/appendLeU32 @out 2835
+    /bits/appendLeU32 @out 2835
+    /bits/appendLeU32 @out 0
+    /bits/appendLeU32 @out 0
+
+    y = local USize 0
+    while y < h.
+        sy = h - 1 - y
+        x = local USize 0
+        while x < w.
+            rgba = img.getPixelRgba8 (/instr/castWrap U32 x) (/instr/castWrap U32 sy)
+            out.append rgba[2]
+            out.append rgba[1]
+            out.append rgba[0]
+            x <- x + 1
+        p = local USize 0
+        while p < pad.
+            out.append 0
+            p <- p + 1
+        y <- y + 1
+    out

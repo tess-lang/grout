@@ -1,0 +1,500 @@
+;;; Freestanding pure-Tess KTX2 (Khronos Texture 2.0) decoder and encoder for `/grout/image`.
+;;;
+;;; Supports uncompressed (`R8`, `RG8`, `RGB8`, `RGBA8`, `BGRA8`, `R16`, `RGBA16`, `RGBA16F`,
+;;; `RGBA32F`) and block-compressed passthrough (`BC1`, `BC3`, `BC4`, `BC5`, `BC6H`, `BC7`,
+;;; `ETC2`, `ASTC 4x4`) `VkFormat` payloads, full mipmap chains, array layers, cubemaps,
+;;; 3D textures, Data Format Descriptor (DFD) color-space/alpha metadata, and `None` (`0`)
+;;; or `Zlib` (`3`, via `/compress`) supercompression.
+
+it = ~/image/types
+
+private ktx2_magic : array 12 U8 = [
+    0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A
+]
+
+private ktx2_super_none : U32 = 0
+private ktx2_super_zlib : U32 = 3
+
+;;; Fast magic-byte probe returning `true` when `bytes` begins with the 12-byte KTX2 identifier.
+public probeKtx2 = fun bytes: str $R -> Bool with [/mem/Read R].
+    when bytes.len < 80. return false
+    i = local USize 0
+    while i < 12.
+        when bytes[i] != ktx2_magic[i]. return false
+        i <- i + 1
+    true
+
+private Ktx2Header = struct {
+    .vk_format: U32 = 0
+    .type_size: U32 = 1
+    .width: U32 = 0
+    .height: U32 = 0
+    .depth: U32 = 1
+    .array_layers: U32 = 1
+    .face_count: U32 = 1
+    .level_count: U32 = 1
+    .supercompression: U32 = 0
+    .dfd_offset: U32 = 0
+    .dfd_len: U32 = 0
+    .kvd_offset: U32 = 0
+    .kvd_len: U32 = 0
+    .kind: it/ImageKind = .tex_2d
+    .format: it/PixelFormat = .rgba8_unorm
+    .color_space: it/ColorSpace = .linear
+    .alpha_mode: it/AlphaMode = .straight
+}
+
+private parseKtx2Header = fun bytes: str $R -> Ktx2Header with [/mem/Read R, /ctrl/Err].
+    unless probeKtx2 bytes.
+        /ctrl/fail 'InvalidKtx2 "missing 12-byte KTX2 identifier or header shorter than 80 bytes"
+
+    vk_fmt = /bits/readLeU32 bytes 12
+    type_size = /bits/readLeU32 bytes 16
+    pw = /bits/readLeU32 bytes 20
+    ph_raw = /bits/readLeU32 bytes 24
+    pd_raw = /bits/readLeU32 bytes 28
+    layers_raw = /bits/readLeU32 bytes 32
+    faces = /bits/readLeU32 bytes 36
+    levels_raw = /bits/readLeU32 bytes 40
+    super_scheme = /bits/readLeU32 bytes 44
+    dfd_off = /bits/readLeU32 bytes 48
+    dfd_len = /bits/readLeU32 bytes 52
+    kvd_off = /bits/readLeU32 bytes 56
+    kvd_len = /bits/readLeU32 bytes 60
+
+    mapped = it/pixelFormatFromVk vk_fmt orelse /ctrl/fail 'UnsupportedKtx2Format "unsupported KTX2 VkFormat"
+    when pw == 0 or pw > it/max_image_dim.
+        /ctrl/fail 'InvalidKtx2 "invalid KTX2 pixelWidth"
+    ph = if ph_raw == 0. U32 1 else ph_raw
+    pd = if pd_raw == 0. U32 1 else pd_raw
+    when ph > it/max_image_dim or pd > it/max_image_dim.
+        /ctrl/fail 'InvalidKtx2 "KTX2 dimensions exceed safety limit"
+    layers = if layers_raw == 0. U32 1 else layers_raw
+    when faces != 1 and faces != 6.
+        /ctrl/fail 'InvalidKtx2 "KTX2 faceCount must be 1 or 6"
+    levels = if levels_raw == 0. U32 1 else levels_raw
+    when levels > 32.
+        /ctrl/fail 'InvalidKtx2 "KTX2 levelCount exceeds maximum"
+
+    kind: it/ImageKind = if pd_raw > 0. .tex_3d
+        else if faces == 6. .cubemap
+        else if layers_raw > 0. .tex_2d_array
+        else .tex_2d
+
+    cs = local mapped.color_space
+    alpha_m0: it/AlphaMode = if it/pixelFormatChannels mapped.format == 4. .straight else .opaque
+    alpha_m = local alpha_m0
+
+    ;; Parse Khronos Basic Data Format Descriptor (DFD) block if present.
+    when dfd_off > 0 and dfd_len >= 28 and USize dfd_off + USize dfd_len <= bytes.len.
+        blk_off = USize dfd_off + 4
+        ;; Basic DFD block starts with vendorId(17b)/descriptorType(15b), versionNumber(16b)/blockSize(16b),
+        ;; then colorModel(8b), colorPrimaries(8b), transferFunction(8b), flags(8b).
+        tf = bytes[blk_off + 10]
+        flags = bytes[blk_off + 11]
+        when tf == 1. cs <- .linear
+        when tf == 2. cs <- .srgb
+        when flags band 1 != 0. alpha_m <- .premultiplied
+
+    Ktx2Header{
+        .vk_format = vk_fmt
+        .type_size = type_size
+        .width = pw
+        .height = ph
+        .depth = pd
+        .array_layers = layers
+        .face_count = faces
+        .level_count = levels
+        .supercompression = super_scheme
+        .dfd_offset = dfd_off
+        .dfd_len = dfd_len
+        .kvd_offset = kvd_off
+        .kvd_len = kvd_len
+        .kind = kind
+        .format = mapped.format
+        .color_space = cs
+        .alpha_mode = alpha_m
+    }
+
+;;; Parse KTX2 header and Data Format Descriptor metadata without decompressing mip levels.
+public probeKtx2Info = fun bytes: str $R -> it/ImageInfo with [/mem/Read R, /ctrl/Err].
+    h = parseKtx2Header bytes
+    it/ImageInfo{
+        .width = h.width
+        .height = h.height
+        .depth = h.depth
+        .mip_levels = h.level_count
+        .array_layers = h.array_layers
+        .face_count = h.face_count
+        .kind = h.kind
+        .format = h.format
+        .color_space = h.color_space
+        .alpha_mode = h.alpha_mode
+    }
+
+;;; Decode a KTX2 container (including all mip levels, layers, faces, and zlib supercompression) into `Image R`.
+public decodeKtx2 = fun R: Region, bytes: str $Rb -> it/Image R with [
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    h = parseKtx2Header bytes
+    unless h.supercompression == ktx2_super_none or h.supercompression == ktx2_super_zlib.
+        /ctrl/fail 'UnsupportedKtx2Supercompression "KTX2 supercompression scheme not supported (expected None=0 or Zlib=3)"
+
+    level_idx_end = USize 80 + USize h.level_count * 24
+    when level_idx_end > bytes.len.
+        /ctrl/fail 'InvalidKtx2 "KTX2 level index truncated"
+
+    img = local (it/Image R).initWithLayout
+        h.width
+        h.height
+        h.depth
+        h.level_count
+        h.array_layers
+        h.face_count
+        h.kind
+        h.format
+        h.color_space
+        h.alpha_mode
+    unwind defer img.deinit ()
+
+    scratch = local (/mem/ArrayList R U8).empty
+    defer scratch.deinit ()
+
+    lvl = local U32 0
+    while lvl < h.level_count.
+        entry_off = USize 80 + USize lvl * 24
+        byte_off64 = /bits/readLeU64 bytes entry_off
+        byte_len64 = /bits/readLeU64 bytes (entry_off + 8)
+        uncomp_len64 = /bits/readLeU64 bytes (entry_off + 16)
+        when byte_off64 > U64 bytes.len or byte_len64 > U64 bytes.len - byte_off64.
+            /ctrl/fail 'InvalidKtx2 "KTX2 mip level byte range out of bounds"
+        byte_off = /instr/castWrap USize byte_off64
+        byte_len = /instr/castWrap USize byte_len64
+        uncomp_len = /instr/castWrap USize uncomp_len64
+
+        mw = it/mipDimension h.width lvl
+        mh = it/mipDimension h.height lvl
+        md = if h.kind == .tex_3d. it/mipDimension h.depth lvl else U32 1
+        sub_bytes = it/pixelFormatSurfaceBytes h.format mw mh * USize md
+        expected_lvl_bytes = sub_bytes * USize h.array_layers * USize h.face_count
+
+        if h.supercompression == ktx2_super_none.
+            when byte_len < expected_lvl_bytes.
+                /ctrl/fail 'InvalidKtx2 "KTX2 uncompressed mip level shorter than expected"
+            lvl_src = bytes[byte_off ..< byte_off + expected_lvl_bytes]
+            off = local USize 0
+            layer = local U32 0
+            while layer < h.array_layers.
+                face = local U32 0
+                while face < h.face_count.
+                    dst = img.subresourceSlice lvl layer face
+                    /mem/move dst lvl_src[off ..< off + sub_bytes]
+                    off <- off + sub_bytes
+                    face <- face + 1
+                layer <- layer + 1
+        else
+            scratch.clear ()
+            /compress/inflateZlibInto bytes[byte_off ..< byte_off + byte_len] @scratch /compress/default_max_inflate_bytes true
+            when uncomp_len != 0 and scratch.len () != uncomp_len.
+                /ctrl/fail 'InvalidKtx2 "KTX2 inflated mip level length disagrees with header"
+            when scratch.len () < expected_lvl_bytes.
+                /ctrl/fail 'InvalidKtx2 "KTX2 inflated mip level shorter than expected"
+            lvl_src = (scratch.slice ())[0 ..< expected_lvl_bytes]
+            off = local USize 0
+            layer = local U32 0
+            while layer < h.array_layers.
+                face = local U32 0
+                while face < h.face_count.
+                    dst = img.subresourceSlice lvl layer face
+                    /mem/move dst lvl_src[off ..< off + sub_bytes]
+                    off <- off + sub_bytes
+                    face <- face + 1
+                layer <- layer + 1
+        lvl <- lvl + 1
+    img
+
+private ktx2TypeSize = fun fmt: it/PixelFormat -> U32.
+    match fmt.
+        .r16_unorm | .rgba16_unorm | .rgba16_float => 2
+        .rgba32_float => 4
+        _ => 1
+
+private ktx2ColorModel = fun fmt: it/PixelFormat -> U8.
+    match fmt.
+        .bc1_rgba_unorm => 129
+        .bc3_rgba_unorm => 131
+        .bc4_r_unorm => 132
+        .bc5_rg_unorm => 133
+        .bc6h_rgb_ufloat => 134
+        .bc7_rgba_unorm => 135
+        .etc2_rgba8_unorm => 137
+        .astc_4x4_unorm => 138
+        _ => 1
+
+private appendDfdSample = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    bit_offset: U16
+    bit_len_minus1: U8
+    channel_type: U8
+    lower: U32
+    upper: U32
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    /bits/appendLeU16 out bit_offset
+    out.append bit_len_minus1
+    out.append channel_type
+    ;; samplePosition[0..3] = 0
+    /bits/appendLeU32 out 0
+    /bits/appendLeU32 out lower
+    /bits/appendLeU32 out upper
+
+private buildKtx2Dfd = fun
+    R: Region
+    fmt: it/PixelFormat
+    cs: it/ColorSpace
+    alpha_mode: it/AlphaMode
+-> /mem/ArrayList R U8 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+
+    is_comp = it/pixelFormatIsCompressed fmt
+    n_samples: U32 = if is_comp. 1 else it/pixelFormatChannels fmt
+    blk_bytes = 24 + n_samples * 16
+    total_size = 4 + blk_bytes
+
+    /bits/appendLeU32 @out total_size
+    ;; vendorId = 0, descriptorType = 0
+    /bits/appendLeU32 @out 0
+    ;; versionNumber = 2, descriptorBlockSize = blk_bytes
+    /bits/appendLeU16 @out 2
+    /bits/appendLeU16 @out (/instr/castWrap U16 blk_bytes)
+
+    out.append (ktx2ColorModel fmt)
+    ;; colorPrimaries = 1 (BT.709 / sRGB)
+    out.append 1
+    ;; transferFunction: 1 = linear, 2 = sRGB
+    out.append (if cs == .srgb. U8 2 else U8 1)
+    ;; flags: bit 0 = alpha premultiplied
+    out.append (if alpha_mode == .premultiplied. U8 1 else U8 0)
+
+    ;; texelBlockDimension[0..3] stored as (dim - 1).
+    bw = it/pixelFormatBlockWidth fmt
+    bh = it/pixelFormatBlockHeight fmt
+    out.append (/instr/castWrap U8 (bw - 1))
+    out.append (/instr/castWrap U8 (bh - 1))
+    out.append 0
+    out.append 0
+
+    ;; bytesPlane[0..7]
+    bpb = /instr/castWrap U8 (it/pixelFormatBytesPerBlock fmt)
+    out.append bpb
+    k = local USize 0
+    while k < 7.
+        out.append 0
+        k <- k + 1
+
+    if is_comp.
+        bit_len_m1 = /instr/castWrap U8 (it/pixelFormatBytesPerBlock fmt * 8 - 1)
+        upper: U32 = if fmt == .bc6h_rgb_ufloat. 0x3F800000 else 0xFFFFFFFF
+        ch_type: U8 = if fmt == .bc6h_rgb_ufloat. 0x80 else 0x00
+        appendDfdSample @out 0 bit_len_m1 ch_type 0 upper
+    else
+        match fmt.
+            .r8_unorm => do
+                appendDfdSample @out 0 7 0 0 255
+            .rg8_unorm => do
+                appendDfdSample @out 0 7 0 0 255
+                appendDfdSample @out 8 7 1 0 255
+            .rgb8_unorm => do
+                appendDfdSample @out 0 7 0 0 255
+                appendDfdSample @out 8 7 1 0 255
+                appendDfdSample @out 16 7 2 0 255
+            .rgba8_unorm => do
+                appendDfdSample @out 0 7 0 0 255
+                appendDfdSample @out 8 7 1 0 255
+                appendDfdSample @out 16 7 2 0 255
+                appendDfdSample @out 24 7 15 0 255
+            .bgra8_unorm => do
+                appendDfdSample @out 0 7 2 0 255
+                appendDfdSample @out 8 7 1 0 255
+                appendDfdSample @out 16 7 0 0 255
+                appendDfdSample @out 24 7 15 0 255
+            .r16_unorm => do
+                appendDfdSample @out 0 15 0 0 65535
+            .rgba16_unorm => do
+                appendDfdSample @out 0 15 0 0 65535
+                appendDfdSample @out 16 15 1 0 65535
+                appendDfdSample @out 32 15 2 0 65535
+                appendDfdSample @out 48 15 15 0 65535
+            .rgba16_float => do
+                ;; Float (0x80) | Signed (0x40) | channel (0,1,2,15).
+                appendDfdSample @out 0 15 0xC0 0xBF800000 0x3F800000
+                appendDfdSample @out 16 15 0xC1 0xBF800000 0x3F800000
+                appendDfdSample @out 32 15 0xC2 0xBF800000 0x3F800000
+                appendDfdSample @out 48 15 0xCF 0xBF800000 0x3F800000
+            .rgba32_float => do
+                appendDfdSample @out 0 31 0xC0 0xBF800000 0x3F800000
+                appendDfdSample @out 32 31 0xC1 0xBF800000 0x3F800000
+                appendDfdSample @out 64 31 0xC2 0xBF800000 0x3F800000
+                appendDfdSample @out 96 31 0xCF 0xBF800000 0x3F800000
+            _ => ()
+    out
+
+private gcdU32 = fun a_in: U32, b_in: U32 -> U32.
+    a = local a_in
+    b = local b_in
+    while b != 0.
+        t = a % b
+        a <- b
+        b <- t
+    if a == 0. 1 else a
+
+private lcmU32 = fun a: U32, b: U32 -> U32.
+    (a / gcdU32 a b) * b
+
+;;; Encode `img` (including all mip levels when `opts.include_mipmaps == true`, array layers,
+;;; cubemap faces, and optional Zlib supercompression) into a spec-compliant KTX2 v2.0 buffer.
+public encodeKtx2 = fun
+    R: Region
+    img: ptr $Ri (it/Image $Rimg)
+    opts: it/EncodeOptions = it/EncodeOptions{}
+-> /mem/ArrayList R U8 with [
+    /mem/Read Ri
+    /mem/Read Rimg
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when img.width == 0 or img.height == 0 or img.mip_levels == 0.
+        /ctrl/fail 'InvalidImage "cannot encode empty image as KTX2"
+
+    level_count = if opts.include_mipmaps. img.mip_levels else U32 1
+    use_zlib = opts.ktx2_supercompression == .zlib
+    super_scheme = if use_zlib. ktx2_super_zlib else ktx2_super_none
+
+    dfd = local buildKtx2Dfd R img.format img.color_space img.alpha_mode
+    defer dfd.deinit ()
+
+    ;; Build KVD entry ("KTXwriter\0grout/image\0"), 4-byte padded.
+    kvd = local (/mem/ArrayList R U8).empty
+    defer kvd.deinit ()
+    kvd_key = "KTXwriter"
+    kvd_val = "grout/image"
+    kv_len = U32 (kvd_key.len + 1 + kvd_val.len + 1)
+    /bits/appendLeU32 @kvd kv_len
+    kvd.appendSlice kvd_key
+    kvd.append 0
+    kvd.appendSlice kvd_val
+    kvd.append 0
+    while kvd.len () % 4 != 0.
+        kvd.append 0
+
+    ;; Gather and optionally zlib-compress each mip level payload.
+    lvl_payloads = local (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    defer do
+        i = local USize 0
+        while i < lvl_payloads.len ().
+            lp = lvl_payloads.getPtr i catch unreachable
+            lp.deinit ()
+            i <- i + 1
+        lvl_payloads.deinit ()
+
+    lvl_uncomp = local (/mem/ArrayList R U64).empty
+    defer lvl_uncomp.deinit ()
+
+    raw_lvl = local (/mem/ArrayList R U8).empty
+    defer raw_lvl.deinit ()
+
+    lvl = local U32 0
+    while lvl < level_count.
+        raw_lvl.clear ()
+        layer = local U32 0
+        while layer < img.array_layers.
+            face = local U32 0
+            while face < img.face_count.
+                raw_lvl.appendSlice (img.subresourceSlice lvl layer face)
+                face <- face + 1
+            layer <- layer + 1
+        lvl_uncomp.append (U64 (raw_lvl.len ()))
+        if use_zlib.
+            z = /compress/deflateZlib R (raw_lvl.slice ()) opts.png_compression
+            lvl_payloads.append z
+        else
+            c = local (/mem/ArrayList R U8).empty
+            unwind defer c.deinit ()
+            c.appendSlice (raw_lvl.slice ())
+            lvl_payloads.append c
+        lvl <- lvl + 1
+
+    dfd_offset : U32 = 80 + level_count * 24
+    dfd_len : U32 = /instr/castWrap U32 (dfd.len ())
+    kvd_offset : U32 = dfd_offset + dfd_len
+    kvd_len : U32 = /instr/castWrap U32 (kvd.len ())
+
+    ;; Per KTX2 v2.0 spec: level data is laid out from smallest mip (level_count - 1) to mip 0.
+    align_req : USize = if use_zlib. 1 else USize (lcmU32 (it/pixelFormatBytesPerBlock img.format) 4)
+    lvl_offsets = local (/mem/ArrayList R U64).empty
+    defer lvl_offsets.deinit ()
+    lvl_offsets.resizeFill (USize level_count) 0
+
+    cur_off = local USize kvd_offset + USize kvd_len
+    rev = local U32 level_count
+    while rev > 0.
+        rev <- rev - 1
+        when align_req > 1.
+            rem = cur_off % align_req
+            when rem != 0. cur_off <- cur_off + (align_req - rem)
+        lp = lvl_payloads.getPtr (USize rev) catch unreachable
+        lvl_offsets.set (USize rev) (U64 cur_off) catch unreachable
+        cur_off <- cur_off + lp.len ()
+
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity cur_off
+
+    ;; 80-byte KTX2 header.
+    out.appendSlice (@ktx2_magic)[..]
+    /bits/appendLeU32 @out (it/pixelFormatToVk img.format img.color_space)
+    /bits/appendLeU32 @out (ktx2TypeSize img.format)
+    /bits/appendLeU32 @out img.width
+    /bits/appendLeU32 @out img.height
+    /bits/appendLeU32 @out (if img.kind == .tex_3d. img.depth else U32 0)
+    /bits/appendLeU32 @out (if img.kind == .tex_2d_array. img.array_layers else U32 0)
+    /bits/appendLeU32 @out img.face_count
+    /bits/appendLeU32 @out level_count
+    /bits/appendLeU32 @out super_scheme
+    /bits/appendLeU32 @out dfd_offset
+    /bits/appendLeU32 @out dfd_len
+    /bits/appendLeU32 @out kvd_offset
+    /bits/appendLeU32 @out kvd_len
+    ;; sgdByteOffset = 0, sgdByteLength = 0
+    /bits/appendLeU64 @out 0
+    /bits/appendLeU64 @out 0
+
+    ;; Level Index table (levels 0 ..< level_count).
+    lvl <- 0
+    while lvl < level_count.
+        lp = lvl_payloads.getPtr (USize lvl) catch unreachable
+        off64 = lvl_offsets.get (USize lvl) catch unreachable
+        u64_len = lvl_uncomp.get (USize lvl) catch unreachable
+        /bits/appendLeU64 @out off64
+        /bits/appendLeU64 @out (U64 (lp.len ()))
+        /bits/appendLeU64 @out u64_len
+        lvl <- lvl + 1
+
+    ;; DFD + KVD.
+    out.appendSlice (dfd.slice ())
+    out.appendSlice (kvd.slice ())
+
+    ;; Level payloads (smallest mip first).
+    rev <- level_count
+    while rev > 0.
+        rev <- rev - 1
+        target_off = /instr/castWrap USize (lvl_offsets.get (USize rev) catch unreachable)
+        while out.len () < target_off.
+            out.append 0
+        lp = lvl_payloads.getPtr (USize rev) catch unreachable
+        out.appendSlice (lp.slice ())
+    out

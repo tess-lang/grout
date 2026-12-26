@@ -1,0 +1,614 @@
+;;; Core value types, pixel/block formats, mipmap descriptors, generational handles, and
+;;; unified multi-mip `Image R` container for `/grout/image`.
+
+;;; Maximum number of concurrently resident images in an `ImageStore`.
+public max_images : USize = 256
+
+;;; Maximum accepted image dimension on decode (guards against corrupted header OOMs).
+public max_image_dim : U32 = 32768
+
+;;; Pixel or GPU block-compressed surface format stored in an `Image R`.
+public PixelFormat = enum [/attr/backing U8] {
+    ;;; Single-channel 8-bit unsigned normalized red / grayscale (`1` byte/pixel).
+    .r8_unorm = 0
+    ;;; Two-channel 8-bit unsigned normalized RG / gray+alpha (`2` bytes/pixel).
+    .rg8_unorm = 1
+    ;;; Three-channel 8-bit unsigned normalized RGB (`3` bytes/pixel).
+    .rgb8_unorm = 2
+    ;;; Four-channel 8-bit unsigned normalized RGBA (`4` bytes/pixel).
+    .rgba8_unorm = 3
+    ;;; Four-channel 8-bit unsigned normalized BGRA (`4` bytes/pixel).
+    .bgra8_unorm = 4
+    ;;; Single-channel 16-bit unsigned normalized red / grayscale (`2` bytes/pixel, native endian).
+    .r16_unorm = 5
+    ;;; Four-channel 16-bit unsigned normalized RGBA (`8` bytes/pixel, native endian).
+    .rgba16_unorm = 6
+    ;;; Four-channel 16-bit IEEE 754 half-float RGBA (`8` bytes/pixel).
+    .rgba16_float = 7
+    ;;; Four-channel 32-bit IEEE 754 float RGBA (`16` bytes/pixel).
+    .rgba32_float = 8
+    ;;; Block-compressed BC1 / DXT1 4x4 RGBA (`8` bytes per 4x4 block).
+    .bc1_rgba_unorm = 9
+    ;;; Block-compressed BC3 / DXT5 4x4 RGBA (`16` bytes per 4x4 block).
+    .bc3_rgba_unorm = 10
+    ;;; Block-compressed BC4 / RGTC1 4x4 single-channel red (`8` bytes per 4x4 block).
+    .bc4_r_unorm = 11
+    ;;; Block-compressed BC5 / RGTC2 4x4 two-channel RG (`16` bytes per 4x4 block).
+    .bc5_rg_unorm = 12
+    ;;; Block-compressed BC6H / BPTC 4x4 unsigned HDR RGB (`16` bytes per 4x4 block).
+    .bc6h_rgb_ufloat = 13
+    ;;; Block-compressed BC7 / BPTC 4x4 RGBA (`16` bytes per 4x4 block).
+    .bc7_rgba_unorm = 14
+    ;;; Block-compressed ETC2 4x4 RGBA8 (`16` bytes per 4x4 block).
+    .etc2_rgba8_unorm = 15
+    ;;; Block-compressed ASTC 4x4 RGBA (`16` bytes per 4x4 block).
+    .astc_4x4_unorm = 16
+}
+
+;;; Transfer function / color space interpretation of color channels.
+public ColorSpace = enum [/attr/backing U8] {
+    ;;; IEC 61966-2-1 sRGB transfer function (alpha remains linear).
+    .srgb = 0
+    ;;; Linear light intensity (used for normal maps, masks, HDR, data textures).
+    .linear = 1
+}
+
+;;; Alpha channel premultiplication convention.
+public AlphaMode = enum [/attr/backing U8] {
+    ;;; Unassociated (straight) alpha where RGB is independent of alpha.
+    .straight = 0
+    ;;; Associated (premultiplied) alpha where RGB is already multiplied by alpha.
+    .premultiplied = 1
+    ;;; Fully opaque image (no meaningful transparency).
+    .opaque = 2
+}
+
+;;; Texture dimensionality and layering classification.
+public ImageKind = enum [/attr/backing U8] {
+    ;;; Standard 2D image or mipmapped 2D texture.
+    .tex_2d = 0
+    ;;; Array of 2D textures (`array_layers >= 1`).
+    .tex_2d_array = 1
+    ;;; Six-face cubemap (`face_count == 6`).
+    .cubemap = 2
+    ;;; Volumetric 3D texture (`depth >= 1`).
+    .tex_3d = 3
+}
+
+;;; Resampling filter kernel used for CPU mipmap generation.
+public MipFilter = enum [/attr/backing U8] {
+    ;;; Box average filter (exact 2x2 average for power-of-two sizes; polyphase box for NPOT).
+    .box = 0
+    ;;; Bilinear tent / triangle filter.
+    .triangle = 1
+    ;;; 3-lobe Lanczos windowed sinc filter (sharp default).
+    .lanczos3 = 2
+    ;;; Kaiser windowed sinc filter (`beta = 4.0`, radius `3.0`, low ringing).
+    .kaiser = 3
+    ;;; Nearest-neighbor point sampling (ideal for pixel art or integer masks).
+    .nearest = 4
+}
+
+;;; Chroma subsampling mode for JPEG encoding.
+public JpegSubsampling = enum [/attr/backing U8] {
+    ;;; 4:4:4 full-resolution chroma (highest quality, no color bleeding).
+    .yuv444 = 0
+    ;;; 4:2:0 2x2 chroma subsampling (smaller files, standard photographic default).
+    .yuv420 = 1
+}
+
+;;; Supercompression scheme applied to mip payloads when encoding KTX2 containers.
+public Ktx2Supercompression = enum [/attr/backing U8] {
+    ;;; Uncompressed raw mip level payloads (`supercompressionScheme = 0`).
+    .none = 0
+    ;;; RFC 1950 zlib-compressed mip level payloads (`supercompressionScheme = 3`).
+    .zlib = 1
+}
+
+;;; Format-agnostic encoding configuration passed to codecs and `CodecRegistry.encode`.
+public EncodeOptions = struct {
+    ;;; JPEG quality level in `1..=100` (`85` by default).
+    .jpeg_quality: U8 = 85
+    ;;; JPEG chroma subsampling mode (`.yuv420` by default).
+    .jpeg_subsampling: JpegSubsampling = .yuv420
+    ;;; PNG DEFLATE compression level in `0..=9` (`0` = stored, `6` = default).
+    .png_compression: U8 = 6
+    ;;; KTX2 supercompression scheme (`.zlib` by default).
+    .ktx2_supercompression: Ktx2Supercompression = .zlib
+    ;;; When `true`, write all mip levels in formats that support mipmaps (KTX2).
+    .include_mipmaps: Bool = true
+}
+
+;;; Lightweight header metadata returned by fast `probeInfo` or `Image.info`.
+public ImageInfo = struct {
+    ;;; Base mip-level width in texels.
+    .width: U32 = 0
+    ;;; Base mip-level height in texels.
+    .height: U32 = 0
+    ;;; Base mip-level depth in texels (`1` for 2D / cubemaps).
+    .depth: U32 = 1
+    ;;; Number of mipmap levels stored in the image (`>= 1`).
+    .mip_levels: U32 = 1
+    ;;; Number of array layers (`>= 1`).
+    .array_layers: U32 = 1
+    ;;; Number of cubemap faces (`1` normally, `6` for cubemaps).
+    .face_count: U32 = 1
+    ;;; Dimensionality classification.
+    .kind: ImageKind = .tex_2d
+    ;;; Surface pixel or block-compressed format.
+    .format: PixelFormat = .rgba8_unorm
+    ;;; Color transfer space.
+    .color_space: ColorSpace = .srgb
+    ;;; Alpha premultiplication mode.
+    .alpha_mode: AlphaMode = .straight
+}
+
+;;; Descriptor locating one subresource `(level, layer, face)` inside `Image.data`.
+public MipLevel = struct {
+    ;;; Zero-based mipmap level (`0` is full resolution).
+    .level: U32 = 0
+    ;;; Zero-based array layer index.
+    .layer: U32 = 0
+    ;;; Zero-based cubemap face index (`0..5`).
+    .face: U32 = 0
+    ;;; Width in texels at this mip level (`>= 1`).
+    .width: U32 = 0
+    ;;; Height in texels at this mip level (`>= 1`).
+    .height: U32 = 0
+    ;;; Depth in texels at this mip level (`>= 1`).
+    .depth: U32 = 1
+    ;;; Starting byte offset inside `Image.data`.
+    .offset: USize = 0
+    ;;; Total byte length of this subresource inside `Image.data`.
+    .byte_len: USize = 0
+    ;;; Row stride in bytes (for block-compressed formats, bytes per row of blocks).
+    .row_stride: U32 = 0
+}
+
+;;; Generational 32-bit handle identifying a host-resident image inside `ImageStore` (`0` is invalid).
+public ImageId = newtype U32 with
+    ;;; Sentinel invalid image identifier (`0`).
+    invalid = Self 0
+
+    ;;; Pack a zero-based `slot` and 16-bit `generation` into a valid `ImageId`.
+    make = fun slot: U32, generation: U32 -> Self.
+        s = (slot + 1) band 0xFFFF
+        g = (if generation == 0. U32 1 else generation) band 0xFFFF
+        Self ((g bshl 16) bor s)
+
+    ;;; Return the raw 32-bit integer value.
+    raw = fun self: Self -> U32.
+        U32 self
+
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool.
+        U32 self != 0
+
+    ;;; Return the zero-based slot index (undefined for `invalid`).
+    slot = fun self: Self -> USize.
+        raw_slot = U32 self band 0xFFFF
+        if raw_slot == 0. 0 else USize (raw_slot - 1)
+
+    ;;; Return the 16-bit generation tag.
+    generation = fun self: Self -> U32.
+        (U32 self bshr 16) band 0xFFFF
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; Return `true` when `fmt` is a GPU block-compressed format rather than raw uncompressed pixels.
+public pixelFormatIsCompressed = fun fmt: PixelFormat -> Bool.
+    match fmt.
+        .bc1_rgba_unorm
+            | .bc3_rgba_unorm
+            | .bc4_r_unorm
+            | .bc5_rg_unorm
+            | .bc6h_rgb_ufloat
+            | .bc7_rgba_unorm
+            | .etc2_rgba8_unorm
+            | .astc_4x4_unorm => true
+        _ => false
+
+;;; Return block width in texels (`1` for uncompressed formats, `4` for 4x4 block-compressed formats).
+public pixelFormatBlockWidth = fun fmt: PixelFormat -> U32.
+    if pixelFormatIsCompressed fmt. 4 else 1
+
+;;; Return block height in texels (`1` for uncompressed formats, `4` for 4x4 block-compressed formats).
+public pixelFormatBlockHeight = fun fmt: PixelFormat -> U32.
+    if pixelFormatIsCompressed fmt. 4 else 1
+
+;;; Return bytes per texel (uncompressed) or bytes per block (block-compressed).
+public pixelFormatBytesPerBlock = fun fmt: PixelFormat -> U32.
+    match fmt.
+        .r8_unorm => 1
+        .rg8_unorm => 2
+        .rgb8_unorm => 3
+        .rgba8_unorm | .bgra8_unorm => 4
+        .r16_unorm => 2
+        .rgba16_unorm | .rgba16_float => 8
+        .rgba32_float => 16
+        .bc1_rgba_unorm | .bc4_r_unorm => 8
+        .bc3_rgba_unorm
+            | .bc5_rg_unorm
+            | .bc6h_rgb_ufloat
+            | .bc7_rgba_unorm
+            | .etc2_rgba8_unorm
+            | .astc_4x4_unorm => 16
+
+;;; Return channel count (`1..4`) of `fmt`.
+public pixelFormatChannels = fun fmt: PixelFormat -> U32.
+    match fmt.
+        .r8_unorm | .r16_unorm | .bc4_r_unorm => 1
+        .rg8_unorm | .bc5_rg_unorm => 2
+        .rgb8_unorm | .bc6h_rgb_ufloat => 3
+        _ => 4
+
+;;; Compute tightly packed byte row stride for `width` texels in `fmt`.
+public pixelFormatRowStride = fun fmt: PixelFormat, width: U32 -> U32.
+    bw = pixelFormatBlockWidth fmt
+    blocks_x = (width + bw - 1) / bw
+    blocks_x * pixelFormatBytesPerBlock fmt
+
+;;; Compute total tightly packed byte size of one 2D slice `(width, height)` in `fmt`.
+public pixelFormatSurfaceBytes = fun fmt: PixelFormat, width: U32, height: U32 -> USize.
+    bh = pixelFormatBlockHeight fmt
+    blocks_y = USize ((height + bh - 1) / bh)
+    USize (pixelFormatRowStride fmt width) * blocks_y
+
+;;; Compute the dimension at mip level `level` (`max(1, base >> level)`).
+public mipDimension = fun base: U32, level: U32 -> U32.
+    when base == 0. return 1
+    when level >= 32. return 1
+    d = base bshr level
+    if d == 0. 1 else d
+
+;;; Compute the full mipmap chain length for dimensions `(width, height, depth)`.
+public maxMipLevels = fun width: U32, height: U32, depth: U32 = 1 -> U32.
+    m = local /math/max (/math/max width height) depth
+    when m <= 1. return 1
+    levels = local U32 1
+    while m > 1.
+        m <- m bshr 1
+        levels <- levels + 1
+    levels
+
+;;; Map `(PixelFormat, ColorSpace)` to its canonical Vulkan `VkFormat` discriminant (for KTX2).
+public pixelFormatToVk = fun fmt: PixelFormat, cs: ColorSpace -> U32.
+    is_srgb = cs == .srgb
+    match fmt.
+        .r8_unorm => if is_srgb. 15 else 9
+        .rg8_unorm => if is_srgb. 22 else 16
+        .rgb8_unorm => if is_srgb. 29 else 23
+        .rgba8_unorm => if is_srgb. 43 else 37
+        .bgra8_unorm => if is_srgb. 50 else 44
+        .r16_unorm => 70
+        .rgba16_unorm => 91
+        .rgba16_float => 97
+        .rgba32_float => 109
+        .bc1_rgba_unorm => if is_srgb. 134 else 133
+        .bc3_rgba_unorm => if is_srgb. 138 else 137
+        .bc4_r_unorm => 139
+        .bc5_rg_unorm => 141
+        .bc6h_rgb_ufloat => 143
+        .bc7_rgba_unorm => if is_srgb. 146 else 145
+        .etc2_rgba8_unorm => if is_srgb. 152 else 151
+        .astc_4x4_unorm => if is_srgb. 158 else 157
+
+;;; Decoded `(PixelFormat, ColorSpace)` pair mapped from a Vulkan `VkFormat` discriminant.
+public VkFormatMapping = struct {
+    ;;; Mapped `PixelFormat`.
+    .format: PixelFormat = .rgba8_unorm
+    ;;; Inferred `ColorSpace`.
+    .color_space: ColorSpace = .linear
+}
+
+;;; Map a Vulkan `VkFormat` integer discriminant to `(PixelFormat, ColorSpace)`, or `null` if unsupported.
+public pixelFormatFromVk = fun vk_fmt: U32 -> opt VkFormatMapping.
+    if vk_fmt == 9. VkFormatMapping{ .format = .r8_unorm, .color_space = .linear }
+    else if vk_fmt == 15. VkFormatMapping{ .format = .r8_unorm, .color_space = .srgb }
+    else if vk_fmt == 16. VkFormatMapping{ .format = .rg8_unorm, .color_space = .linear }
+    else if vk_fmt == 22. VkFormatMapping{ .format = .rg8_unorm, .color_space = .srgb }
+    else if vk_fmt == 23. VkFormatMapping{ .format = .rgb8_unorm, .color_space = .linear }
+    else if vk_fmt == 29. VkFormatMapping{ .format = .rgb8_unorm, .color_space = .srgb }
+    else if vk_fmt == 37. VkFormatMapping{ .format = .rgba8_unorm, .color_space = .linear }
+    else if vk_fmt == 43. VkFormatMapping{ .format = .rgba8_unorm, .color_space = .srgb }
+    else if vk_fmt == 44. VkFormatMapping{ .format = .bgra8_unorm, .color_space = .linear }
+    else if vk_fmt == 50. VkFormatMapping{ .format = .bgra8_unorm, .color_space = .srgb }
+    else if vk_fmt == 70. VkFormatMapping{ .format = .r16_unorm, .color_space = .linear }
+    else if vk_fmt == 91. VkFormatMapping{ .format = .rgba16_unorm, .color_space = .linear }
+    else if vk_fmt == 97. VkFormatMapping{ .format = .rgba16_float, .color_space = .linear }
+    else if vk_fmt == 109. VkFormatMapping{ .format = .rgba32_float, .color_space = .linear }
+    else if vk_fmt == 131 or vk_fmt == 133. VkFormatMapping{ .format = .bc1_rgba_unorm, .color_space = .linear }
+    else if vk_fmt == 132 or vk_fmt == 134. VkFormatMapping{ .format = .bc1_rgba_unorm, .color_space = .srgb }
+    else if vk_fmt == 137. VkFormatMapping{ .format = .bc3_rgba_unorm, .color_space = .linear }
+    else if vk_fmt == 138. VkFormatMapping{ .format = .bc3_rgba_unorm, .color_space = .srgb }
+    else if vk_fmt == 139. VkFormatMapping{ .format = .bc4_r_unorm, .color_space = .linear }
+    else if vk_fmt == 141. VkFormatMapping{ .format = .bc5_rg_unorm, .color_space = .linear }
+    else if vk_fmt == 143. VkFormatMapping{ .format = .bc6h_rgb_ufloat, .color_space = .linear }
+    else if vk_fmt == 145. VkFormatMapping{ .format = .bc7_rgba_unorm, .color_space = .linear }
+    else if vk_fmt == 146. VkFormatMapping{ .format = .bc7_rgba_unorm, .color_space = .srgb }
+    else if vk_fmt == 151. VkFormatMapping{ .format = .etc2_rgba8_unorm, .color_space = .linear }
+    else if vk_fmt == 152. VkFormatMapping{ .format = .etc2_rgba8_unorm, .color_space = .srgb }
+    else if vk_fmt == 157. VkFormatMapping{ .format = .astc_4x4_unorm, .color_space = .linear }
+    else if vk_fmt == 158. VkFormatMapping{ .format = .astc_4x4_unorm, .color_space = .srgb }
+    else null
+
+;;; Unified CPU-side image and mipmap container owned by allocator region `R`.
+;;;
+;;; Stores all mip levels, array layers, and cubemap faces in a single contiguous byte buffer
+;;; indexed by `.mips`, ordered `(level, layer, face)` from largest mip (`0`) to smallest.
+public Image = fun R: Region -> Type.
+    MipList = /mem/ArrayList R MipLevel
+    ByteBuf = /mem/ArrayList R U8
+
+    newtype struct {
+        ;;; Base mip-level width in texels.
+        .width: U32 = 0
+        ;;; Base mip-level height in texels.
+        .height: U32 = 0
+        ;;; Base mip-level depth in texels (`1` for 2D / cubemap images).
+        .depth: U32 = 1
+        ;;; Number of mipmap levels stored (`>= 1`).
+        .mip_levels: U32 = 1
+        ;;; Number of array layers (`>= 1`).
+        .array_layers: U32 = 1
+        ;;; Number of cubemap faces (`1` normally, `6` for cubemaps).
+        .face_count: U32 = 1
+        ;;; Dimensionality classification.
+        .kind: ImageKind = .tex_2d
+        ;;; Pixel or block-compressed surface format.
+        .format: PixelFormat = .rgba8_unorm
+        ;;; Color transfer space.
+        .color_space: ColorSpace = .srgb
+        ;;; Alpha premultiplication mode.
+        .alpha_mode: AlphaMode = .straight
+        ;;; Subresource descriptors ordered `(level, layer, face)`.
+        .mips: MipList = MipList.empty
+        ;;; Contiguous raw pixel / block payload bytes across all subresources.
+        .data: ByteBuf = ByteBuf.empty
+    } with
+        ;;; Empty zero-dimension image.
+        empty = Self{}
+
+        ;;; Allocate a zero-initialized single-mip 2D image with the given dimensions and format.
+        init2D = fun
+            width: U32
+            height: U32
+            format: PixelFormat = .rgba8_unorm
+            color_space: ColorSpace = .srgb
+            alpha_mode: AlphaMode = .straight
+        -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            initWithLayout width height 1 1 1 1 .tex_2d format color_space alpha_mode
+
+        ;;; Allocate a zero-initialized multi-mip / multi-layer / cubemap / 3D image layout.
+        initWithLayout = fun
+            width: U32
+            height: U32
+            depth: U32
+            mip_levels: U32
+            array_layers: U32
+            face_count: U32
+            kind: ImageKind
+            format: PixelFormat
+            color_space: ColorSpace = .srgb
+            alpha_mode: AlphaMode = .straight
+        -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            /ctrl/assert 'InvalidImage (width > 0 and height > 0 and depth > 0).
+                "image dimensions must be non-zero"
+            /ctrl/assert 'InvalidImage (width <= max_image_dim and height <= max_image_dim and depth <= max_image_dim).
+                "image dimensions exceed safety limit"
+            /ctrl/assert 'InvalidImage (mip_levels > 0 and array_layers > 0 and face_count > 0).
+                "mip_levels, array_layers, and face_count must be >= 1"
+
+            mips = local MipList.empty
+            unwind defer mips.deinit ()
+            total_sub = USize mip_levels * USize array_layers * USize face_count
+            mips.ensureCapacity total_sub
+
+            total_bytes = local USize 0
+            lvl = local U32 0
+            while lvl < mip_levels.
+                mw = mipDimension width lvl
+                mh = mipDimension height lvl
+                md = if kind == .tex_3d. mipDimension depth lvl else U32 1
+                row_stride = pixelFormatRowStride format mw
+                slice_bytes = pixelFormatSurfaceBytes format mw mh * USize md
+                layer = local U32 0
+                while layer < array_layers.
+                    face = local U32 0
+                    while face < face_count.
+                        mips.append MipLevel{
+                            .level = lvl
+                            .layer = layer
+                            .face = face
+                            .width = mw
+                            .height = mh
+                            .depth = md
+                            .offset = total_bytes
+                            .byte_len = slice_bytes
+                            .row_stride = row_stride
+                        }
+                        total_bytes <- total_bytes + slice_bytes
+                        face <- face + 1
+                    layer <- layer + 1
+                lvl <- lvl + 1
+
+            data = local ByteBuf.empty
+            unwind defer data.deinit ()
+            data.resizeFill total_bytes 0
+
+            Self{
+                .width = width
+                .height = height
+                .depth = depth
+                .mip_levels = mip_levels
+                .array_layers = array_layers
+                .face_count = face_count
+                .kind = kind
+                .format = format
+                .color_space = color_space
+                .alpha_mode = alpha_mode
+                .mips = mips
+                .data = data
+            }
+
+        ;;; Construct a 2D image by copying tightly packed `src_pixels` into mip level `0`.
+        fromPixels2D = fun
+            width: U32
+            height: U32
+            format: PixelFormat
+            src_pixels: str $Rs
+            color_space: ColorSpace = .srgb
+            alpha_mode: AlphaMode = .straight
+        -> Self with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            expected = pixelFormatSurfaceBytes format width height
+            /ctrl/assert 'InvalidImage (src_pixels.len == expected).
+                "source pixel byte length does not match image dimensions and format"
+            img = local init2D width height format color_space alpha_mode
+            unwind defer img.deinit ()
+            when expected > 0.
+                /mem/move (img.data.slice ())[0 ..< expected] src_pixels
+            img
+
+        ;;; Release owned mip metadata and pixel buffers.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.mips.deinit ()
+            self.data.deinit ()
+
+        ;;; Return `true` when the image has non-zero dimensions and allocated subresources.
+        isValid = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs].
+            self.width > 0 and self.height > 0 and self.mips.len () > 0
+
+        ;;; Return `true` when this image stores block-compressed GPU texel blocks.
+        isCompressed = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs].
+            pixelFormatIsCompressed self.format
+
+        ;;; Return a lightweight `ImageInfo` summary of this image.
+        info = fun self: ptr $Rs Self -> ImageInfo with [/mem/Read Rs].
+            ImageInfo{
+                .width = self.width
+                .height = self.height
+                .depth = self.depth
+                .mip_levels = self.mip_levels
+                .array_layers = self.array_layers
+                .face_count = self.face_count
+                .kind = self.kind
+                .format = self.format
+                .color_space = self.color_space
+                .alpha_mode = self.alpha_mode
+            }
+
+        ;;; Compute flat index inside `.mips` for `(level, layer, face)`.
+        subresourceIndex = fun
+            self: ptr $Rs Self
+            level: U32
+            layer: U32
+            face: U32
+        -> opt USize with [/mem/Read Rs].
+            when level >= self.mip_levels or layer >= self.array_layers or face >= self.face_count.
+                return null
+            idx = (USize level * USize self.array_layers + USize layer) * USize self.face_count + USize face
+            if idx < self.mips.len (). idx else null
+
+        ;;; Return the `MipLevel` metadata for `(level, layer, face)`.
+        subresourceInfo = fun
+            self: ptr $Rs Self
+            level: U32
+            layer: U32 = 0
+            face: U32 = 0
+        -> MipLevel with [/mem/Read Rs, /mem/Read R, /ctrl/Err].
+            idx = self.subresourceIndex level layer face orelse /ctrl/fail 'OutOfBounds "subresource index out of range"
+            self.mips.get idx catch unreachable
+
+        ;;; Return the `MipLevel` metadata for `(level, layer = 0, face = 0)`.
+        mipInfo = fun self: ptr $Rs Self, level: U32 -> MipLevel
+            with [/mem/Read Rs, /mem/Read R, /ctrl/Err].
+                self.subresourceInfo level 0 0
+
+        ;;; Borrow the raw byte slice of subresource `(level, layer, face)`.
+        subresourceSlice = fun
+            self: ptr $Rs Self
+            level: U32
+            layer: U32 = 0
+            face: U32 = 0
+        -> str R with [/mem/Read Rs, /mem/Read R, /ctrl/Err].
+            ml = self.subresourceInfo level layer face
+            sl = self.data.slice ()
+            /ctrl/assert 'OutOfBounds (ml.offset + ml.byte_len <= sl.len). "mip slice out of bounds"
+            sl[ml.offset ..< ml.offset + ml.byte_len]
+
+        ;;; Borrow the raw byte slice of mip level `level` (`layer = 0, face = 0`).
+        mipSlice = fun self: ptr $Rs Self, level: U32 -> str R
+            with [/mem/Read Rs, /mem/Read R, /ctrl/Err].
+                self.subresourceSlice level 0 0
+
+        ;;; Borrow the raw byte slice of base mip level `0` (`layer = 0, face = 0`).
+        pixels = fun self: ptr $Rs Self -> str R with [/mem/Read Rs, /mem/Read R, /ctrl/Err].
+            self.subresourceSlice 0 0 0
+
+        ;;; Read one pixel at `(x, y)` from mip level `0` as `[R, G, B, A]` `U8` values (uncompressed 8-bit formats).
+        getPixelRgba8 = fun self: ptr $Rs Self, x: U32, y: U32 -> array 4 U8
+            with [/mem/Read Rs, /mem/Read R, /ctrl/Err].
+                /ctrl/assert 'OutOfBounds (x < self.width and y < self.height). "pixel coordinates out of bounds"
+                px = self.pixels ()
+                w = USize self.width
+                ix = USize x
+                iy = USize y
+                match self.format.
+                    .r8_unorm => do
+                        v = px[iy * w + ix]
+                        [v, v, v, U8 255]
+                    .rg8_unorm => do
+                        o = (iy * w + ix) * 2
+                        [px[o], px[o + 1], U8 0, U8 255]
+                    .rgb8_unorm => do
+                        o = (iy * w + ix) * 3
+                        [px[o], px[o + 1], px[o + 2], U8 255]
+                    .rgba8_unorm => do
+                        o = (iy * w + ix) * 4
+                        [px[o], px[o + 1], px[o + 2], px[o + 3]]
+                    .bgra8_unorm => do
+                        o = (iy * w + ix) * 4
+                        [px[o + 2], px[o + 1], px[o], px[o + 3]]
+                    _ => /ctrl/fail 'UnsupportedFormat "getPixelRgba8 only supports 8-bit uncompressed formats"
+
+        ;;; Write one `[R, G, B, A]` `U8` pixel at `(x, y)` in mip level `0` (uncompressed 8-bit formats).
+        setPixelRgba8 = fun self: ptr $Rs Self, x: U32, y: U32, rgba: array 4 U8 -> ()
+            with [/mem/Read Rs, /mem/ReadWrite R, /ctrl/Err].
+                /ctrl/assert 'OutOfBounds (x < self.width and y < self.height). "pixel coordinates out of bounds"
+                px = self.pixels ()
+                w = USize self.width
+                ix = USize x
+                iy = USize y
+                match self.format.
+                    .r8_unorm => do
+                        px[iy * w + ix] <- rgba[0]
+                    .rg8_unorm => do
+                        o = (iy * w + ix) * 2
+                        px[o] <- rgba[0]
+                        px[o + 1] <- rgba[1]
+                    .rgb8_unorm => do
+                        o = (iy * w + ix) * 3
+                        px[o] <- rgba[0]
+                        px[o + 1] <- rgba[1]
+                        px[o + 2] <- rgba[2]
+                    .rgba8_unorm => do
+                        o = (iy * w + ix) * 4
+                        px[o] <- rgba[0]
+                        px[o + 1] <- rgba[1]
+                        px[o + 2] <- rgba[2]
+                        px[o + 3] <- rgba[3]
+                    .bgra8_unorm => do
+                        o = (iy * w + ix) * 4
+                        px[o] <- rgba[2]
+                        px[o + 1] <- rgba[1]
+                        px[o + 2] <- rgba[0]
+                        px[o + 3] <- rgba[3]
+                    _ => /ctrl/fail 'UnsupportedFormat "setPixelRgba8 only supports 8-bit uncompressed formats"

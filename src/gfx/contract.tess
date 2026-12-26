@@ -128,6 +128,24 @@ public TextureFormat = enum [/attr/backing U8] {
     .depth24_plus_stencil8 = 8
     ;;; Backend-preferred presentation swapchain format (resolved by host at pipeline creation).
     .surface_preferred = 9
+    ;;; Two-channel 8-bit unsigned normalized red-green (`rg8unorm`).
+    .rg8_unorm = 10
+    ;;; Block-compressed BC1 / DXT1 4x4 RGBA unsigned normalized (`bc1-rgba-unorm`).
+    .bc1_rgba_unorm = 11
+    ;;; Block-compressed BC1 / DXT1 4x4 RGBA sRGB (`bc1-rgba-unorm-srgb`).
+    .bc1_rgba_srgb = 12
+    ;;; Block-compressed BC3 / DXT5 4x4 RGBA unsigned normalized (`bc3-rgba-unorm`).
+    .bc3_rgba_unorm = 13
+    ;;; Block-compressed BC3 / DXT5 4x4 RGBA sRGB (`bc3-rgba-unorm-srgb`).
+    .bc3_rgba_srgb = 14
+    ;;; Block-compressed BC4 / RGTC1 4x4 red unsigned normalized (`bc4-r-unorm`).
+    .bc4_r_unorm = 15
+    ;;; Block-compressed BC5 / RGTC2 4x4 red-green unsigned normalized (`bc5-rg-unorm`).
+    .bc5_rg_unorm = 16
+    ;;; Block-compressed BC7 / BPTC 4x4 RGBA unsigned normalized (`bc7-rgba-unorm`).
+    .bc7_rgba_unorm = 17
+    ;;; Block-compressed BC7 / BPTC 4x4 RGBA sRGB (`bc7-rgba-unorm-srgb`).
+    .bc7_rgba_srgb = 18
 }
 
 ;;; Buffer usage flag: vertex attribute input buffer.
@@ -367,6 +385,15 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
         bytes_per_row: U32
         pixels: str $R
     -> () with [/mem/Read R]
+    ;;; Upload a full mipmap level `mip_level` (`width`, `height`, row stride `bytes_per_row`) into `handle`.
+    writeTextureMip : fun
+        handle: TextureHandle
+        mip_level: U32
+        width: U32
+        height: U32
+        bytes_per_row: U32
+        pixels: str $R
+    -> () with [/mem/Read R]
     ;;; Release a GPU texture handle.
     destroyTexture : fun handle: TextureHandle -> ()
     ;;; Create a GPU texture sampler matching `desc`.
@@ -581,7 +608,9 @@ public GfxRecorder = fun RM: Region -> Type.
         .next_bind_group_id: U32 = 1
         ;;; Aggregate resource and pass counters.
         .textures_created: U32 = 0
+        .last_texture_mip_levels: U32 = 0
         .texture_region_writes: U32 = 0
+        .texture_mip_writes: U32 = 0
         .texture_bytes_written: U64 = 0
         .samplers_created: U32 = 0
         .bind_groups_created: U32 = 0
@@ -613,6 +642,7 @@ public GfxRecorder = fun RM: Region -> Type.
             self.dispatch_count <- 0
             self.scissor_count <- 0
             self.texture_region_writes <- 0
+            self.texture_mip_writes <- 0
 
         ;;; Look up a recorded shader by `handle`.
         findShaderPtr = fun self: ptr $Rs Self, handle: ShaderHandle -> opt ptr RM RecordedShader
@@ -726,15 +756,19 @@ public runWithGfxRecorder = fun
         GroutGfx.destroyBuffer handle => do
             when rec.findBufferPtr handle is val bp.
                 bp.alive <- false
-        GroutGfx.createTexture _desc => do
+        GroutGfx.createTexture desc => do
             h = TextureHandle rec.next_texture_id
             rec.next_texture_id <- rec.next_texture_id + 1
             rec.textures_created <- rec.textures_created + 1
+            rec.last_texture_mip_levels <- if desc.mip_levels == 0. 1 else desc.mip_levels
             h
         GroutGfx.writeTexture _handle _w _h pixels => do
             rec.texture_bytes_written <- rec.texture_bytes_written + U64 pixels.len
         GroutGfx.writeTextureRegion _handle _x _y _w _h _bpr pixels => do
             rec.texture_region_writes <- rec.texture_region_writes + 1
+            rec.texture_bytes_written <- rec.texture_bytes_written + U64 pixels.len
+        GroutGfx.writeTextureMip _handle _lvl _w _h _bpr pixels => do
+            rec.texture_mip_writes <- rec.texture_mip_writes + 1
             rec.texture_bytes_written <- rec.texture_bytes_written + U64 pixels.len
         GroutGfx.destroyTexture _handle => ()
         GroutGfx.createSampler _desc => do
