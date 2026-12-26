@@ -810,3 +810,29 @@ test("gltf_demo_mod.wasm drives grout_gltf_host.wasm + grout_image_host.wasm + d
   assert.ok(mockDraws >= 1, "Expected WebGL2 glDrawArraysInstanced to succeed with all active UBO blocks bound");
   glHost.unload();
 });
+
+test("net_demo_mod.wasm declares grout.net capability and enforces host policy in TessWebHost", async () => {
+  const netWasmPath = path.join(webOutDir, "net_demo_mod.wasm");
+  assert.ok(fs.existsSync(netWasmPath), `Expected ${netWasmPath} to exist`);
+  const modBytes = fs.readFileSync(netWasmPath);
+  const abi = readAbiManifest(modBytes);
+  const capNames = new Set((abi.capabilities ?? []).map((c) => c.abi_name));
+  assert.ok(capNames.has("grout.net"), "Expected net_demo_mod.wasm to declare 'grout.net'");
+
+  const nagaBytes = fs.readFileSync(nagaWasmPath);
+  const host = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    headlessAudio: true,
+  });
+  // Verify policy denial when host denies 'grout.net'.
+  await assert.rejects(
+    async () => {
+      await host.loadMod(modBytes, { ownerId: 701, envOptions: { denyCaps: ["grout.net"] } });
+    },
+    /denied/i,
+  );
+  // Verify instantiation succeeds when 'grout.net' is granted.
+  await host.loadMod(modBytes, { ownerId: 702 });
+  assert.equal(typeof host.guest.exports.net_start_ping, "function");
+  host.unload();
+});

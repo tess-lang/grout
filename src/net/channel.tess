@@ -1,0 +1,988 @@
+;;; Freestanding game-oriented reliable/unreliable UDP channel protocol (`/grout/net/channel`).
+;;;
+;;; Features a 16-byte wire header (`"GRNT"`), 3-way stateless-cookie handshake, 4 delivery modes
+;;; (`.unreliable`, `.unreliable_sequenced`, `.reliable_ordered`, `.reliable_unordered`), 32-bit
+;;; ack bitfield, MTU-aware fragmentation/reassembly, RFC 6298 SRTT/RTTVAR/RTO estimation,
+;;; heartbeats, idle timeouts, and token-bucket pacing — transport-agnostic over `/net/UdpSocket`
+;;; and `/net/MemoryNet`.
+
+net = /net
+ty = ~/net/types
+
+private MAGIC : U32 = 0x4752_4E54
+private HDR_LEN : USize = 16
+private FRAG_SUBHDR_LEN : USize = 4
+
+private PKT_HELLO : U8 = 0
+private PKT_CHALLENGE : U8 = 1
+private PKT_COOKIE_ECHO : U8 = 2
+private PKT_ACCEPT : U8 = 3
+private PKT_DATA : U8 = 4
+private PKT_HEARTBEAT : U8 = 5
+private PKT_DISCONNECT : U8 = 6
+
+private FLAG_FRAG : U8 = 0x01
+private MAX_CHANNELS : USize = 16
+private MAX_FRAGS : USize = 64
+
+private seqGt = fun a: U16, b: U16 -> Bool.
+    (a > b and a - b <= 32768) or (a < b and b - a > 32768)
+
+private seqDiff = fun newer: U16, older: U16 -> U16.
+    /instr/castWrap U16 (U32 newer + 65536 - U32 older)
+
+private computeCookie = fun secret: U64, peer: net/SocketAddr -> U64.
+    raw = peer.toRaw ()
+    prime : U64 = 0x0000_0100_0000_01B3
+    h = local secret bxor 0xCBF2_9CE4_8422_2325
+    h <- /instr/mulWrap U64 (h bxor U64 raw.family) prime
+    h <- /instr/mulWrap U64 (h bxor U64 raw.port) prime
+    i = local USize 0
+    while i < 16.
+        h <- /instr/mulWrap U64 (h bxor U64 raw.addr[i]) prime
+        i <- i + 1
+    h
+
+private writeHeader = fun
+    dst: str $Rd
+    kind: U8
+    flags: U8
+    channel: U8
+    frag_idx: U8
+    seq: U16
+    ack: U16
+    ack_bits: U32
+-> () with [/mem/Write Rd].
+    /bits/writeBeU32 dst 0 MAGIC
+    dst[4] <- kind
+    dst[5] <- flags
+    dst[6] <- channel
+    dst[7] <- frag_idx
+    /bits/writeBeU16 dst 8 seq
+    /bits/writeBeU16 dst 10 ack
+    /bits/writeBeU32 dst 12 ack_bits
+
+private PendingPacket = fun R: Region -> Type.
+    struct {
+        .active: Bool = false
+        .seq: U16 = 0
+        .channel: U8 = 0
+        .mode: ty/DeliveryMode = .reliable_ordered
+        .is_frag: Bool = false
+        .frag_idx: U8 = 0
+        .sent_ms: U64 = 0
+        .first_sent_ms: U64 = 0
+        .retransmits: U32 = 0
+        .wire: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    }
+
+private ReorderEntry = fun R: Region -> Type.
+    struct {
+        .seq: U16 = 0
+        .payload: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    }
+
+private ReassemblySlot = fun R: Region -> Type.
+    struct {
+        .active: Bool = false
+        .msg_id: U16 = 0
+        .channel: U8 = 0
+        .mode: ty/DeliveryMode = .reliable_ordered
+        .frag_count: U8 = 0
+        .got_count: U8 = 0
+        .created_ms: U64 = 0
+        .frags: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        .present: array 64 Bool = [false] ** 64
+    }
+
+private ChannelRxState = fun R: Region -> Type.
+    struct {
+        .has_unrel_seq: Bool = false
+        .last_unrel_seq: U16 = 0
+        .next_ordered_seq: U16 = 0
+        .ordered_queue: /mem/ArrayList R (ReorderEntry R) = (/mem/ArrayList R (ReorderEntry R)).empty
+    }
+
+;;; Per-peer reliable/unreliable protocol state machine (shared by client peer and server peer table).
+public PeerSession = fun R: Region -> Type.
+    newtype struct {
+        .id: ty/PeerId = ty/PeerId.invalid
+        .addr: net/SocketAddr = {}
+        .state: ty/PeerState = .disconnected
+        .cfg: ty/ChannelConfig = {}
+        .cookie: U64 = 0
+        .next_pkt_seq: U16 = 1
+        .next_msg_id: U16 = 1
+        .next_chan_seq: array 16 U16 = [0] ** 16
+        .has_remote_seq: Bool = false
+        .remote_seq: U16 = 0
+        .remote_ack_bits: U32 = 0
+        .last_tx_ms: U64 = 0
+        .last_rx_ms: U64 = 0
+        .last_hs_ms: U64 = 0
+        .tokens: U64 = 16384
+        .last_token_ms: U64 = 0
+        .stats: ty/PeerStats = {}
+        .pending: /mem/ArrayList R (PendingPacket R) = (/mem/ArrayList R (PendingPacket R)).empty
+        .channels: /mem/ArrayList R (ChannelRxState R) = (/mem/ArrayList R (ChannelRxState R)).empty
+        .reassembly: /mem/ArrayList R (ReassemblySlot R) = (/mem/ArrayList R (ReassemblySlot R)).empty
+        .inbox: /mem/ArrayList R (ty/ChannelMessage R) = (/mem/ArrayList R (ty/ChannelMessage R)).empty
+        .acked_count: U64 = 0
+        .lost_count: U64 = 0
+    } with
+        ;;; Initialize a fresh session targeting `addr` with `cfg`.
+        init = fun id: ty/PeerId, addr: net/SocketAddr, cfg: ty/ChannelConfig, now_ms: U64 -> Self with [
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            chans = local (/mem/ArrayList R (ChannelRxState R)).empty
+            unwind defer chans.deinit ()
+            i = local USize 0
+            while i < MAX_CHANNELS.
+                chans.append (ChannelRxState R){}
+                i <- i + 1
+            Self{
+                .id = id
+                .addr = addr
+                .state = .connecting
+                .cfg = cfg
+                .last_tx_ms = now_ms
+                .last_rx_ms = now_ms
+                .last_hs_ms = 0
+                .tokens = U64 cfg.burst_bytes
+                .last_token_ms = now_ms
+                .channels = chans
+            }
+
+        ;;; Free all queued reliable buffers, reorder queues, reassembly slots, and unread messages.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            psl = self.pending.slice ()
+            pi = local USize 0
+            while pi < psl.len.
+                psl[pi].wire.deinit ()
+                pi <- pi + 1
+            self.pending.deinit ()
+
+            csl = self.channels.slice ()
+            ci = local USize 0
+            while ci < csl.len.
+                qsl = csl[ci].ordered_queue.slice ()
+                qi = local USize 0
+                while qi < qsl.len.
+                    qsl[qi].payload.deinit ()
+                    qi <- qi + 1
+                csl[ci].ordered_queue.deinit ()
+                ci <- ci + 1
+            self.channels.deinit ()
+
+            rsl = self.reassembly.slice ()
+            ri = local USize 0
+            while ri < rsl.len.
+                fsl = rsl[ri].frags.slice ()
+                fi = local USize 0
+                while fi < fsl.len.
+                    fsl[fi].deinit ()
+                    fi <- fi + 1
+                rsl[ri].frags.deinit ()
+                ri <- ri + 1
+            self.reassembly.deinit ()
+
+            isl = self.inbox.slice ()
+            ii = local USize 0
+            while ii < isl.len.
+                isl[ii].deinit ()
+                ii <- ii + 1
+            self.inbox.deinit ()
+
+        private refillTokens = fun self: ptr $Rs Self, now_ms: U64 -> () with [/mem/ReadWrite Rs].
+            when self.cfg.rate_bytes_per_sec == 0. return
+            when now_ms > self.last_token_ms.
+                dt = now_ms - self.last_token_ms
+                add = (dt * U64 self.cfg.rate_bytes_per_sec) / 1000
+                nt = self.tokens + add
+                cap = U64 self.cfg.burst_bytes
+                self.tokens <- if nt > cap. cap else nt
+                self.last_token_ms <- now_ms
+
+        private trySpendTokens = fun self: ptr $Rs Self, bytes: USize, now_ms: U64 -> Bool with [
+            /mem/ReadWrite Rs
+        ].
+            when self.cfg.rate_bytes_per_sec == 0. return true
+            self.refillTokens now_ms
+            cost = U64 bytes
+            when self.tokens >= cost.
+                self.tokens <- self.tokens - cost
+                return true
+            false
+
+        private updateRtt = fun self: ptr $Rs Self, sample_ms: U32 -> () with [/mem/ReadWrite Rs].
+            s = if sample_ms == 0. U32 1 else sample_ms
+            self.stats.rtt_ms <- s
+            if self.acked_count <= 1.
+                self.stats.srtt_ms <- s
+                self.stats.rttvar_ms <- s / 2
+            else
+                diff = if self.stats.srtt_ms >= s. self.stats.srtt_ms - s else s - self.stats.srtt_ms
+                self.stats.rttvar_ms <- (3 * self.stats.rttvar_ms + diff) / 4
+                self.stats.srtt_ms <- (7 * self.stats.srtt_ms + s) / 8
+            rto = self.stats.srtt_ms + /math/max (U32 25) (4 * self.stats.rttvar_ms)
+            self.stats.rto_ms <- /math/min (U32 4000) (/math/max (U32 50) rto)
+
+        private updateLossStat = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs].
+            tot = self.acked_count + self.lost_count
+            when tot > 0.
+                self.stats.loss_permille <- /instr/castWrap U32 ((self.lost_count * 1000) / tot)
+
+        private sendRawDgram = fun
+            self: ptr $Rs Self
+            sock: ptr $Ru (net/UdpSocket R)
+            data: str $Rd
+            now_ms: U64
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            buf = /mem/alloc R U8 data.len catch return
+            defer /mem/free buf
+            /mem/move buf data
+            _ = (sock.trySendTo buf self.addr) catch null
+            self.last_tx_ms <- now_ms
+            self.stats.tx_packets <- self.stats.tx_packets + 1
+            self.stats.tx_bytes <- self.stats.tx_bytes + U64 data.len
+
+        private recordRemoteSeq = fun self: ptr $Rs Self, seq: U16 -> Bool with [/mem/ReadWrite Rs].
+            unless self.has_remote_seq.
+                self.has_remote_seq <- true
+                self.remote_seq <- seq
+                self.remote_ack_bits <- 0
+                return true
+            when seq == self.remote_seq. return false
+            if seqGt seq self.remote_seq.
+                shift = seqDiff seq self.remote_seq
+                if shift <= 32.
+                    self.remote_ack_bits <- (self.remote_ack_bits bshl /instr/castWrap U32 shift) bor (U32 1 bshl /instr/castWrap U32 (shift - 1))
+                else
+                    self.remote_ack_bits <- 0
+                self.remote_seq <- seq
+                true
+            else
+                diff = seqDiff self.remote_seq seq
+                when diff == 0 or diff > 32. return false
+                bit = U32 1 bshl /instr/castWrap U32 (diff - 1)
+                when self.remote_ack_bits band bit != 0. return false
+                self.remote_ack_bits <- self.remote_ack_bits bor bit
+                true
+
+        private processAck = fun self: ptr $Rs Self, ack: U16, ack_bits: U32, now_ms: U64 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            psl = self.pending.slice ()
+            i = local USize 0
+            while i < psl.len.
+                when psl[i].active.
+                    pseq = psl[i].seq
+                    matched = local pseq == ack
+                    when not matched and seqGt ack pseq.
+                        d = seqDiff ack pseq
+                        when d >= 1 and d <= 32.
+                            when ack_bits band (U32 1 bshl /instr/castWrap U32 (d - 1)) != 0.
+                                matched <- true
+                    when matched.
+                        self.acked_count <- self.acked_count + 1
+                        when psl[i].retransmits == 0 and now_ms >= psl[i].first_sent_ms.
+                            self.updateRtt (/instr/castWrap U32 (now_ms - psl[i].first_sent_ms))
+                        psl[i].active <- false
+                        psl[i].wire.deinit ()
+                        psl[i].wire <- (/mem/ArrayList R U8).empty
+                        self.updateLossStat ()
+                i <- i + 1
+
+        private deliverPayload = fun
+            self: ptr $Rs Self
+            channel: U8
+            mode: ty/DeliveryMode
+            chan_seq: U16
+            payload: str $Rp
+        -> () with [/mem/ReadWrite Rs, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            ch_idx = USize (channel band 0x0F)
+            csl = self.channels.slice ()
+            if mode == .unreliable_sequenced.
+                when csl[ch_idx].has_unrel_seq and not seqGt chan_seq csl[ch_idx].last_unrel_seq.
+                    return
+                csl[ch_idx].has_unrel_seq <- true
+                csl[ch_idx].last_unrel_seq <- chan_seq
+                msg_p = local (/mem/ArrayList R U8).empty
+                unwind defer msg_p.deinit ()
+                msg_p.appendSlice payload
+                self.inbox.append (ty/ChannelMessage R){
+                    .peer = self.id
+                    .channel = channel
+                    .mode = mode
+                    .payload = msg_p
+                }
+            else if mode == .reliable_ordered.
+                expected = csl[ch_idx].next_ordered_seq
+                when seqGt expected chan_seq. return
+                if chan_seq == expected.
+                    msg_p = local (/mem/ArrayList R U8).empty
+                    unwind defer msg_p.deinit ()
+                    msg_p.appendSlice payload
+                    self.inbox.append (ty/ChannelMessage R){
+                        .peer = self.id
+                        .channel = channel
+                        .mode = mode
+                        .payload = msg_p
+                    }
+                    csl[ch_idx].next_ordered_seq <- /instr/castWrap U16 (U32 expected + 1)
+                    ;; Drain any buffered consecutive ordered messages.
+                    loop do
+                        want = csl[ch_idx].next_ordered_seq
+                        qsl = csl[ch_idx].ordered_queue.slice ()
+                        found_idx = local USize qsl.len
+                        qi = local USize 0
+                        while qi < qsl.len.
+                            when qsl[qi].seq == want.
+                                found_idx <- qi
+                                break
+                            qi <- qi + 1
+                        when found_idx == qsl.len. break
+                        taken = qsl[found_idx].payload
+                        qsl[found_idx].payload <- (/mem/ArrayList R U8).empty
+                        last_i = qsl.len - 1
+                        when found_idx != last_i. qsl[found_idx] <- qsl[last_i]
+                        _ = csl[ch_idx].ordered_queue.pop ()
+                        self.inbox.append (ty/ChannelMessage R){
+                            .peer = self.id
+                            .channel = channel
+                            .mode = mode
+                            .payload = taken
+                        }
+                        csl[ch_idx].next_ordered_seq <- /instr/castWrap U16 (U32 want + 1)
+                else
+                    ;; Buffer out-of-order reliable message if not already buffered.
+                    qsl = csl[ch_idx].ordered_queue.slice ()
+                    qi = local USize 0
+                    while qi < qsl.len.
+                        when qsl[qi].seq == chan_seq. return
+                        qi <- qi + 1
+                    cp = local (/mem/ArrayList R U8).empty
+                    unwind defer cp.deinit ()
+                    cp.appendSlice payload
+                    csl[ch_idx].ordered_queue.append (ReorderEntry R){ .seq = chan_seq, .payload = cp }
+            else
+                msg_p = local (/mem/ArrayList R U8).empty
+                unwind defer msg_p.deinit ()
+                msg_p.appendSlice payload
+                self.inbox.append (ty/ChannelMessage R){
+                    .peer = self.id
+                    .channel = channel
+                    .mode = mode
+                    .payload = msg_p
+                }
+
+        private handleFragment = fun
+            self: ptr $Rs Self
+            channel: U8
+            mode: ty/DeliveryMode
+            frag_idx: U8
+            body: str $Rb
+            now_ms: U64
+        -> () with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            when body.len < FRAG_SUBHDR_LEN. return
+            msg_id = /bits/readBeU16 body 0
+            frag_count = body[2]
+            when frag_count == 0 or USize frag_count > MAX_FRAGS or frag_idx >= frag_count. return
+            chunk = body[FRAG_SUBHDR_LEN ..< body.len]
+
+            ;; Locate existing reassembly slot for `msg_id`, or allocate one.
+            rsl = self.reassembly.slice ()
+            slot_i = local USize rsl.len
+            ri = local USize 0
+            while ri < rsl.len.
+                when rsl[ri].active and rsl[ri].msg_id == msg_id and rsl[ri].channel == channel.
+                    slot_i <- ri
+                    break
+                ri <- ri + 1
+            when slot_i == rsl.len.
+                ;; Reuse inactive slot if available.
+                ri2 = local USize 0
+                while ri2 < rsl.len.
+                    unless rsl[ri2].active.
+                        slot_i <- ri2
+                        break
+                    ri2 <- ri2 + 1
+                when slot_i == rsl.len.
+                    when rsl.len >= 32. return
+                    self.reassembly.append (ReassemblySlot R){}
+                    slot_i <- self.reassembly.len () - 1
+                rsl2 = self.reassembly.slice ()
+                rsl2[slot_i].active <- true
+                rsl2[slot_i].msg_id <- msg_id
+                rsl2[slot_i].channel <- channel
+                rsl2[slot_i].mode <- mode
+                rsl2[slot_i].frag_count <- frag_count
+                rsl2[slot_i].got_count <- 0
+                rsl2[slot_i].created_ms <- now_ms
+                fi = local USize 0
+                while fi < MAX_FRAGS.
+                    rsl2[slot_i].present[fi] <- false
+                    fi <- fi + 1
+                while rsl2[slot_i].frags.len () < USize frag_count.
+                    rsl2[slot_i].frags.append (/mem/ArrayList R U8).empty
+
+            rsl3 = self.reassembly.slice ()
+            sl = @rsl3[slot_i]
+            fidx = USize frag_idx
+            when sl.present[fidx]. return
+            farr = sl.frags.slice ()
+            farr[fidx].clear ()
+            farr[fidx].appendSlice chunk
+            sl.present[fidx] <- true
+            sl.got_count <- sl.got_count + 1
+
+            when sl.got_count == sl.frag_count.
+                full = local (/mem/ArrayList R U8).empty
+                defer full.deinit ()
+                fk = local USize 0
+                while fk < USize sl.frag_count.
+                    when full.len () + farr[fk].len () > self.cfg.max_reassembly_bytes.
+                        sl.active <- false
+                        return
+                    full.appendSlice (farr[fk].slice ())
+                    farr[fk].clear ()
+                    fk <- fk + 1
+                sl.active <- false
+                ;; First 2 bytes of reassembled buffer carry the logical channel sequence number.
+                when full.len () >= 2.
+                    cseq = /bits/readBeU16 (full.slice ()) 0
+                    self.deliverPayload channel mode cseq (full.slice ())[2 ..< full.len ()]
+
+        ;;; Queue and transmit an application payload on `channel` with delivery semantics `mode`.
+        send = fun
+            self: ptr $Rs Self
+            sock: ptr $Ru (net/UdpSocket R)
+            channel: U8
+            mode: ty/DeliveryMode
+            payload: str $Rp
+            now_ms: U64
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /ctrl/Err
+        ].
+            when self.state != .connected. /ctrl/fail 'NotConnected "UDP channel peer is not connected"
+            when payload.len > self.cfg.max_reassembly_bytes.
+                /ctrl/fail 'MessageTooLarge "UDP channel message exceeds max_reassembly_bytes"
+
+            ch = channel band 0x0F
+            cseq = self.next_chan_seq[USize ch]
+            when mode == .reliable_ordered or mode == .unreliable_sequenced.
+                self.next_chan_seq[USize ch] <- /instr/castWrap U16 (U32 cseq + 1)
+
+            is_reliable = mode == .reliable_ordered or mode == .reliable_unordered
+            ;; Prepend 2-byte logical channel sequence so receiver can order/dedup independently of packet seq.
+            max_single = USize self.cfg.mtu - HDR_LEN - 2
+            if payload.len <= max_single.
+                pkt_seq = self.next_pkt_seq
+                self.next_pkt_seq <- /instr/castWrap U16 (U32 pkt_seq + 1)
+                wire = local (/mem/ArrayList R U8).empty
+                unwind defer wire.deinit ()
+                i = local USize 0
+                while i < HDR_LEN + 2.
+                    wire.append 0
+                    i <- i + 1
+                wire.appendSlice payload
+                flags : U8 = mode.toU8 () bshl 1
+                writeHeader (wire.slice ()) PKT_DATA flags ch 0 pkt_seq self.remote_seq self.remote_ack_bits
+                /bits/writeBeU16 (wire.slice ()) HDR_LEN cseq
+                self.sendRawDgram sock (wire.slice ()) now_ms
+                if is_reliable.
+                    self.storePending pkt_seq ch mode false 0 now_ms wire
+                else
+                    wire.deinit ()
+            else
+                ;; Fragment `(cseq || payload)` into MTU-sized datagrams.
+                full = local (/mem/ArrayList R U8).empty
+                defer full.deinit ()
+                full.append (/instr/castWrap U8 (cseq bshr 8))
+                full.append (/instr/castWrap U8 cseq)
+                full.appendSlice payload
+                chunk_cap = USize self.cfg.mtu - HDR_LEN - FRAG_SUBHDR_LEN
+                fcount = (full.len () + chunk_cap - 1) / chunk_cap
+                when fcount > MAX_FRAGS.
+                    /ctrl/fail 'MessageTooLarge "UDP channel message requires too many fragments"
+                mid = self.next_msg_id
+                self.next_msg_id <- /instr/castWrap U16 (U32 mid + 1)
+                fi = local USize 0
+                while fi < fcount.
+                    off = fi * chunk_cap
+                    end = /math/min (off + chunk_cap) (full.len ())
+                    pkt_seq = self.next_pkt_seq
+                    self.next_pkt_seq <- /instr/castWrap U16 (U32 pkt_seq + 1)
+                    wire = local (/mem/ArrayList R U8).empty
+                    unwind defer wire.deinit ()
+                    zi = local USize 0
+                    while zi < HDR_LEN + FRAG_SUBHDR_LEN.
+                        wire.append 0
+                        zi <- zi + 1
+                    wire.appendSlice (full.slice ())[off ..< end]
+                    flags : U8 = FLAG_FRAG bor (mode.toU8 () bshl 1)
+                    writeHeader (wire.slice ()) PKT_DATA flags ch (/instr/castWrap U8 fi) pkt_seq self.remote_seq self.remote_ack_bits
+                    /bits/writeBeU16 (wire.slice ()) HDR_LEN mid
+                    (wire.slice ())[HDR_LEN + 2] <- /instr/castWrap U8 fcount
+                    (wire.slice ())[HDR_LEN + 3] <- 0
+                    self.sendRawDgram sock (wire.slice ()) now_ms
+                    if is_reliable.
+                        self.storePending pkt_seq ch mode true (/instr/castWrap U8 fi) now_ms wire
+                    else
+                        wire.deinit ()
+                    fi <- fi + 1
+
+        private storePending = fun
+            self: ptr $Rs Self
+            seq: U16
+            ch: U8
+            mode: ty/DeliveryMode
+            is_frag: Bool
+            frag_idx: U8
+            now_ms: U64
+            wire: /mem/ArrayList R U8
+        -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            psl = self.pending.slice ()
+            i = local USize 0
+            while i < psl.len.
+                unless psl[i].active.
+                    psl[i] <- (PendingPacket R){
+                        .active = true
+                        .seq = seq
+                        .channel = ch
+                        .mode = mode
+                        .is_frag = is_frag
+                        .frag_idx = frag_idx
+                        .sent_ms = now_ms
+                        .first_sent_ms = now_ms
+                        .retransmits = 0
+                        .wire = wire
+                    }
+                    return
+                i <- i + 1
+            when psl.len >= self.cfg.max_pending_reliable.
+                w_drop = local wire
+                w_drop.deinit ()
+                /ctrl/fail 'SendQueueFull "UDP reliable send window full"
+            self.pending.append (PendingPacket R){
+                .active = true
+                .seq = seq
+                .channel = ch
+                .mode = mode
+                .is_frag = is_frag
+                .frag_idx = frag_idx
+                .sent_ms = now_ms
+                .first_sent_ms = now_ms
+                .retransmits = 0
+                .wire = wire
+            }
+
+        ;;; Process an incoming UDP datagram belonging to this peer session.
+        onPacket = fun
+            self: ptr $Rs Self
+            sock: ptr $Ru (net/UdpSocket R)
+            pkt: str $Rp
+            now_ms: U64
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /ctrl/Err
+        ].
+            when pkt.len < HDR_LEN. return
+            when /bits/readBeU32 pkt 0 != MAGIC. return
+            kind = pkt[4]
+            flags = pkt[5]
+            ch = pkt[6]
+            fidx = pkt[7]
+            seq = /bits/readBeU16 pkt 8
+            ack = /bits/readBeU16 pkt 10
+            ack_bits = /bits/readBeU32 pkt 12
+
+            self.last_rx_ms <- now_ms
+            self.stats.rx_packets <- self.stats.rx_packets + 1
+            self.stats.rx_bytes <- self.stats.rx_bytes + U64 pkt.len
+
+            when kind == PKT_DISCONNECT.
+                self.state <- .disconnected
+                return
+            when kind == PKT_CHALLENGE and self.state == .connecting.
+                when pkt.len >= HDR_LEN + 8.
+                    self.cookie <- /bits/readBeU64 pkt HDR_LEN
+                    resp = local [U8 0] ** 24
+                    writeHeader resp[..] PKT_COOKIE_ECHO 0 0 0 0 0 0
+                    /bits/writeBeU64 resp[..] HDR_LEN self.cookie
+                    self.sendRawDgram sock resp[..] now_ms
+                return
+            when kind == PKT_ACCEPT and self.state == .connecting.
+                self.state <- .connected
+                return
+
+            when self.state != .connected. return
+            self.processAck ack ack_bits now_ms
+
+            when kind == PKT_HEARTBEAT. return
+            when kind != PKT_DATA. return
+
+            is_new = self.recordRemoteSeq seq
+            mode = ty/DeliveryMode.fromU8 ((flags bshr 1) band 0x03)
+            is_reliable = mode == .reliable_ordered or mode == .reliable_unordered
+            when is_reliable and not is_new. return
+
+            body = pkt[HDR_LEN ..< pkt.len]
+            if flags band FLAG_FRAG != 0.
+                self.handleFragment ch mode fidx body now_ms
+            else
+                when body.len < 2. return
+                cseq = /bits/readBeU16 body 0
+                self.deliverPayload ch mode cseq body[2 ..< body.len]
+
+        ;;; Drive handshake retries, RTO retransmissions, heartbeats, and idle timeout at timestamp `now_ms`.
+        tick = fun
+            self: ptr $Rs Self
+            sock: ptr $Ru (net/UdpSocket R)
+            is_client: Bool
+            now_ms: U64
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            when self.state == .disconnected. return
+            when now_ms > self.last_rx_ms and now_ms - self.last_rx_ms >= self.cfg.idle_timeout_ms.
+                self.state <- .disconnected
+                return
+
+            when self.state == .connecting and is_client.
+                when self.last_hs_ms == 0 or now_ms - self.last_hs_ms >= 200.
+                    hdr = local [U8 0] ** 16
+                    writeHeader hdr[..] PKT_HELLO 0 0 0 0 0 0
+                    self.sendRawDgram sock hdr[..] now_ms
+                    self.last_hs_ms <- now_ms
+                return
+
+            when self.state != .connected. return
+
+            ;; Retransmit any unacknowledged reliable packets past current RTO.
+            rto = U64 self.stats.rto_ms
+            psl = self.pending.slice ()
+            i = local USize 0
+            while i < psl.len.
+                when psl[i].active and now_ms >= psl[i].sent_ms and now_ms - psl[i].sent_ms >= rto.
+                    wlen = psl[i].wire.len ()
+                    when self.trySpendTokens wlen now_ms.
+                        ;; Refresh piggybacked ack header before resending.
+                        wsl = psl[i].wire.slice ()
+                        /bits/writeBeU16 wsl 10 self.remote_seq
+                        /bits/writeBeU32 wsl 12 self.remote_ack_bits
+                        self.sendRawDgram sock wsl now_ms
+                        psl[i].sent_ms <- now_ms
+                        psl[i].retransmits <- psl[i].retransmits + 1
+                        self.stats.retransmits <- self.stats.retransmits + 1
+                        self.lost_count <- self.lost_count + 1
+                        self.updateLossStat ()
+                i <- i + 1
+
+            ;; Send periodic heartbeat (also flushes pure ACKs when remote sent reliable packets).
+            hb_iv = if self.has_remote_seq. /math/min self.cfg.heartbeat_ms (U64 50) else self.cfg.heartbeat_ms
+            when now_ms >= self.last_tx_ms and now_ms - self.last_tx_ms >= hb_iv.
+                hdr = local [U8 0] ** 16
+                writeHeader hdr[..] PKT_HEARTBEAT 0 0 0 0 self.remote_seq self.remote_ack_bits
+                self.sendRawDgram sock hdr[..] now_ms
+
+        ;;; Pop the next received message from this peer's inbox, or `null` if empty.
+        pollMessage = fun self: ptr $Rs Self -> opt (ty/ChannelMessage R) with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+        ].
+            when self.inbox.len () == 0. return null
+            sl = self.inbox.slice ()
+            m = sl[0]
+            i = local USize 1
+            while i < sl.len.
+                sl[i - 1] <- sl[i]
+                i <- i + 1
+            _ = self.inbox.pop ()
+            m
+
+        ;;; Send a polite disconnect notification and mark the session `.disconnected`.
+        disconnect = fun
+            self: ptr $Rs Self
+            sock: ptr $Ru (net/UdpSocket R)
+            now_ms: U64
+        -> () with [/mem/ReadWrite Rs, /mem/Read Ru, /mem/ReadWrite R, /mem/Alloc R, net/Net R].
+            when self.state != .disconnected.
+                hdr = local [U8 0] ** 16
+                writeHeader hdr[..] PKT_DISCONNECT 0 0 0 0 self.remote_seq self.remote_ack_bits
+                self.sendRawDgram sock hdr[..] now_ms
+                self.state <- .disconnected
+
+;;; Client-side reliable/unreliable UDP peer bound to an ephemeral local `/net/UdpSocket R`.
+public UdpChannelPeer = fun R: Region -> Type.
+    newtype struct {
+        .sock: net/UdpSocket R
+        .session: PeerSession R
+    } with
+        ;;; Bind an ephemeral UDP socket and initiate a 3-way cookie handshake with `remote`.
+        connect = fun
+            remote: net/SocketAddr
+            cfg: ty/ChannelConfig = ty/ChannelConfig{}
+            now_ms: U64 = 0
+        -> Self with [/mem/ReadWrite R, /mem/Alloc R, net/Net R, /ctrl/Err].
+            bind_addr = if remote.ip.isV4 ().
+                net/SocketAddr{ .ip = .v4 net/IpV4.unspecified, .port = 0 }
+            else
+                net/SocketAddr{ .ip = .v6 net/IpV6.unspecified, .port = 0 }
+            sock = (net/UdpSocket R).bind bind_addr
+            unwind defer do
+                sl = local sock
+                sl.close ()
+            sess = (PeerSession R).init (ty/PeerId 1) remote cfg now_ms
+            Self{ .sock = sock, .session = sess }
+
+        ;;; Close the UDP socket and release all session queues.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            self.session.deinit ()
+            self.sock.close ()
+
+        ;;; Return current handshake / connection state.
+        state = fun self: ptr $Rs Self -> ty/PeerState with [/mem/Read Rs]. self.session.state
+
+        ;;; Return live RTT / packet-loss statistics.
+        stats = fun self: ptr $Rs Self -> ty/PeerStats with [/mem/Read Rs]. self.session.stats
+
+        ;;; Send a message on `channel` with `mode`.
+        send = fun
+            self: ptr $Rs Self
+            channel: U8
+            mode: ty/DeliveryMode
+            payload: str $Rp
+            now_ms: U64
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /ctrl/Err
+        ].
+            self.session.send (@self.sock) channel mode payload now_ms
+
+        ;;; Drain incoming UDP packets and advance retransmission/heartbeat timers at `now_ms`.
+        tick = fun self: ptr $Rs Self, now_ms: U64 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /ctrl/Err
+        ].
+            buf = /mem/alloc R U8 2048
+            defer /mem/free buf
+            loop do
+                r_opt = self.sock.tryRecvFrom buf
+                r = r_opt orelse break
+                when r.peer == self.session.addr.
+                    self.session.onPacket (@self.sock) buf[0 ..< r.len] now_ms
+            self.session.tick (@self.sock) true now_ms
+
+        ;;; Pop the next received message, or `null` if none are queued.
+        pollMessage = fun self: ptr $Rs Self -> opt (ty/ChannelMessage R) with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+        ].
+            self.session.pollMessage ()
+
+        ;;; Send a disconnect packet and close the session.
+        disconnect = fun self: ptr $Rs Self, now_ms: U64 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            self.session.disconnect (@self.sock) now_ms
+
+;;; Multi-peer UDP channel server multiplexing `PeerId` sessions on a single `/net/UdpSocket R`.
+public UdpChannelServer = fun R: Region -> Type.
+    newtype struct {
+        .sock: net/UdpSocket R
+        .cfg: ty/ChannelConfig = {}
+        .peers: /mem/ArrayList R (PeerSession R) = (/mem/ArrayList R (PeerSession R)).empty
+        .next_peer_id: U32 = 1
+    } with
+        ;;; Bind a new UDP channel server on `bind_addr`.
+        bind = fun bind_addr: net/SocketAddr, cfg: ty/ChannelConfig = ty/ChannelConfig{} -> Self with [
+            net/Net R
+            /ctrl/Err
+        ].
+            sock = (net/UdpSocket R).bind bind_addr
+            Self{ .sock = sock, .cfg = cfg }
+
+        ;;; Return the server's bound local socket address.
+        localAddr = fun self: ptr $Rs Self -> net/SocketAddr with [
+            /mem/Read Rs
+            net/Net R
+            /ctrl/Err
+        ].
+            self.sock.localAddr ()
+
+        ;;; Release all peer sessions and close the UDP socket.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            sl = self.peers.slice ()
+            i = local USize 0
+            while i < sl.len.
+                sl[i].deinit ()
+                i <- i + 1
+            self.peers.deinit ()
+            self.sock.close ()
+
+        ;;; Return the number of currently connected peers.
+        connectedCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs, /mem/Read R].
+            sl = self.peers.slice ()
+            cnt = local USize 0
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].state == .connected. cnt <- cnt + 1
+                i <- i + 1
+            cnt
+
+        ;;; Send a message to a specific connected `peer_id`.
+        sendTo = fun
+            self: ptr $Rs Self
+            peer_id: ty/PeerId
+            channel: U8
+            mode: ty/DeliveryMode
+            payload: str $Rp
+            now_ms: U64
+        -> () with [
+            /mem/Read Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /ctrl/Err
+        ].
+            sl = self.peers.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].id == peer_id and sl[i].state == .connected.
+                    sl[i].send (@self.sock) channel mode payload now_ms
+                    return
+                i <- i + 1
+            /ctrl/fail 'PeerNotFound "unknown or disconnected UDP peer"
+
+        ;;; Drain incoming UDP packets, complete stateless-cookie handshakes, and tick all active peers.
+        tick = fun self: ptr $Rs Self, now_ms: U64 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /ctrl/Err
+        ].
+            buf = /mem/alloc R U8 2048
+            defer /mem/free buf
+            loop do
+                r_opt = self.sock.tryRecvFrom buf
+                r = r_opt orelse break
+                pkt = buf[0 ..< r.len]
+                when pkt.len < HDR_LEN or /bits/readBeU32 pkt 0 != MAGIC. continue
+                kind = pkt[4]
+
+                when kind == PKT_HELLO.
+                    cookie = computeCookie self.cfg.cookie_secret r.peer
+                    ch_buf = /mem/alloc R U8 24
+                    defer /mem/free ch_buf
+                    writeHeader ch_buf PKT_CHALLENGE 0 0 0 0 0 0
+                    /bits/writeBeU64 ch_buf HDR_LEN cookie
+                    _ = (self.sock.trySendTo ch_buf r.peer) catch null
+                    continue
+
+                when kind == PKT_COOKIE_ECHO.
+                    when pkt.len < HDR_LEN + 8. continue
+                    got_cookie = /bits/readBeU64 pkt HDR_LEN
+                    want_cookie = computeCookie self.cfg.cookie_secret r.peer
+                    when got_cookie != want_cookie. continue
+                    ;; Check if peer already exists for `r.peer`.
+                    sl = self.peers.slice ()
+                    found = local false
+                    fi = local USize 0
+                    while fi < sl.len.
+                        when sl[fi].addr == r.peer and sl[fi].state != .disconnected.
+                            sl[fi].state <- .connected
+                            sl[fi].last_rx_ms <- now_ms
+                            found <- true
+                            break
+                        fi <- fi + 1
+                    unless found.
+                        pid = ty/PeerId self.next_peer_id
+                        self.next_peer_id <- self.next_peer_id + 1
+                        sess = local (PeerSession R).init pid r.peer self.cfg now_ms
+                        sess.state <- .connected
+                        self.peers.append sess
+                    acc_buf = /mem/alloc R U8 16
+                    defer /mem/free acc_buf
+                    writeHeader acc_buf PKT_ACCEPT 0 0 0 0 0 0
+                    _ = (self.sock.trySendTo acc_buf r.peer) catch null
+                    continue
+
+                ;; Route normal packets to the matching peer session.
+                sl2 = self.peers.slice ()
+                pi = local USize 0
+                while pi < sl2.len.
+                    when sl2[pi].addr == r.peer and sl2[pi].state != .disconnected.
+                        sl2[pi].onPacket (@self.sock) pkt now_ms
+                        break
+                    pi <- pi + 1
+
+            sl3 = self.peers.slice ()
+            ti = local USize 0
+            while ti < sl3.len.
+                sl3[ti].tick (@self.sock) false now_ms
+                ti <- ti + 1
+
+        ;;; Pop the next received message from any connected peer, or `null` if none are queued.
+        pollMessage = fun self: ptr $Rs Self -> opt (ty/ChannelMessage R) with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+        ].
+            sl = self.peers.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].pollMessage () is val msg. return msg
+                i <- i + 1
+            null

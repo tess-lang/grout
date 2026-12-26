@@ -1,0 +1,129 @@
+;;; Compiler-lowered boundary effect (`"grout.net"`), ergonomic wrappers, and
+;;; `NetEngine` discharge handler for desktop and browser Wasm32 mods (`/grout/net/contract`).
+
+ty = ~/net/types
+eng = ~/net/engine
+net = /net
+crypto = /crypto
+
+;;; Compiler-lowered boundary effect (`"grout.net"`) exposing capability-sandboxed asynchronous HTTP/HTTPS,
+;;; WebSocket, and reliable/unreliable UDP game channels across native Wasmtime and browser WebGPU hosts.
+public GroutNet = effect [/attr/abi "grout.net"].
+    ;;; Submit an HTTP/HTTPS request (`method`: `0=GET, 1=POST, 2=PUT, 3=DELETE, 4=HEAD, 5=PATCH`).
+    httpRequest : fun method: U32, url: str $Ru, headers_kv: str $Rh, body: str $Rb -> ty/HttpReqId with [
+        /mem/Read Ru
+        /mem/Read Rh
+        /mem/Read Rb
+    ]
+    ;;; Poll request completion (`0=pending, 1=done, -1=failed, -2=denied`).
+    httpPoll : fun req: ty/HttpReqId -> I32
+    ;;; Return HTTP status code of a completed request (or `0`).
+    httpStatus : fun req: ty/HttpReqId -> U32
+    ;;; Return response body byte length of a completed request.
+    httpBodyLen : fun req: ty/HttpReqId -> U32
+    ;;; Copy response body bytes starting at `offset` into `dst`, returning bytes written.
+    httpReadBody : fun req: ty/HttpReqId, offset: U32, dst: str $Rd -> U32 with [/mem/Write Rd]
+    ;;; Release an HTTP request handle and its buffered response.
+    httpClose : fun req: ty/HttpReqId -> ()
+
+    ;;; Open a WebSocket connection to `url` (`ws://` or `wss://`), returning `WsId.invalid` if denied.
+    wsConnect : fun url: str $Ru -> ty/WsId with [/mem/Read Ru]
+    ;;; Return the current connection state (`WsState.toU32`) of `ws_id`.
+    wsState : fun ws_id: ty/WsId -> U32
+    ;;; Send a UTF-8 text message on `ws_id`.
+    wsSendText : fun ws_id: ty/WsId, text: str $Rt -> Bool with [/mem/Read Rt]
+    ;;; Send a binary message on `ws_id`.
+    wsSendBinary : fun ws_id: ty/WsId, data: str $Rd -> Bool with [/mem/Read Rd]
+    ;;; Return the byte length of the next queued WebSocket message, or `-1` if none.
+    wsPeekLen : fun ws_id: ty/WsId -> I32
+    ;;; Return `true` when the next queued WebSocket message is a UTF-8 text message.
+    wsPeekIsText : fun ws_id: ty/WsId -> Bool
+    ;;; Pop the next queued WebSocket message into `dst`, returning bytes copied.
+    wsPop : fun ws_id: ty/WsId, dst: str $Rd -> U32 with [/mem/Write Rd]
+    ;;; Close `ws_id` with RFC 6455 close code and reason.
+    wsClose : fun ws_id: ty/WsId, code: U32, reason: str $Rr -> () with [/mem/Read Rr]
+
+    ;;; Initiate a reliable/unreliable UDP game channel connection to `(host, port)`.
+    udpConnect : fun host: str $Rh, port: U32 -> ty/PeerId with [/mem/Read Rh]
+    ;;; Return peer connection state (`PeerState.toU32`).
+    udpState : fun peer: ty/PeerId -> U32
+    ;;; Send a payload on `channel` (`0..15`) with delivery mode (`0..3`).
+    udpSend : fun peer: ty/PeerId, channel: U32, mode: U32, data: str $Rd -> Bool with [/mem/Read Rd]
+    ;;; Return the byte length of the next queued UDP message, or `-1` if none.
+    udpPeekLen : fun peer: ty/PeerId -> I32
+    ;;; Return the channel index of the next queued UDP message.
+    udpPeekChannel : fun peer: ty/PeerId -> U32
+    ;;; Pop the next queued UDP message into `dst`, returning bytes copied.
+    udpPop : fun peer: ty/PeerId, dst: str $Rd -> U32 with [/mem/Write Rd]
+    ;;; Return latest smoothed RTT in milliseconds for `peer`.
+    udpRttMs : fun peer: ty/PeerId -> U32
+    ;;; Return estimated packet loss rate in per-mille (`0..1000`) for `peer`.
+    udpLossPermille : fun peer: ty/PeerId -> U32
+    ;;; Disconnect and release `peer`.
+    udpClose : fun peer: ty/PeerId -> ()
+
+;;; Ergonomic helper starting an HTTP `GET` request via `GroutNet`.
+public httpGet = fun url: str $Ru -> ty/HttpReqId with [GroutNet, /mem/Read Ru].
+    GroutNet.httpRequest 0 url "" ""
+
+;;; Ergonomic helper starting an HTTP `POST` request with raw `body` via `GroutNet`.
+public httpPost = fun url: str $Ru, headers_kv: str $Rh, body: str $Rb -> ty/HttpReqId with [
+    GroutNet
+    /mem/Read Ru
+    /mem/Read Rh
+    /mem/Read Rb
+].
+    GroutNet.httpRequest 1 url headers_kv body
+
+;;; Ergonomic helper sending a typed `DeliveryMode` message over a UDP game peer via `GroutNet`.
+public sendChannel = fun
+    peer: ty/PeerId
+    channel: U8
+    mode: ty/DeliveryMode
+    data: str $Rd
+-> Bool with [GroutNet, /mem/Read Rd].
+    GroutNet.udpSend peer (U32 channel) (U32 (mode.toU8 ())) data
+
+;;; Discharge `GroutNet` directly against a host `NetEngine R`.
+public runWithNetEngine = fun
+    engine: ptr $Re (eng/NetEngine $Rm)
+    body: fun -> $Out with [GroutNet, ...$Rest]
+-> Out with [
+    /mem/ReadWrite Re
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    net/Net Rm
+    net/Dns
+    crypto/Random
+    /fs/FsRead Rm
+    /time/WallClock
+    /host/Interop
+    ...Rest
+].
+    do body () where
+        GroutNet.httpRequest method url hdrs payload => do
+            engine.httpRequest method url hdrs payload catch ty/HttpReqId.invalid
+        GroutNet.httpPoll req => engine.httpPoll req
+        GroutNet.httpStatus req => engine.httpStatus req
+        GroutNet.httpBodyLen req => engine.httpBodyLen req
+        GroutNet.httpReadBody req off dst => engine.httpReadBody req off dst
+        GroutNet.httpClose req => engine.httpClose req
+        GroutNet.wsConnect url => do
+            engine.wsConnect url catch ty/WsId.invalid
+        GroutNet.wsState ws_id => engine.wsState ws_id
+        GroutNet.wsSendText ws_id text => engine.wsSendText ws_id text
+        GroutNet.wsSendBinary ws_id data => engine.wsSendBinary ws_id data
+        GroutNet.wsPeekLen ws_id => engine.wsPeekLen ws_id
+        GroutNet.wsPeekIsText ws_id => engine.wsPeekIsText ws_id
+        GroutNet.wsPop ws_id dst => engine.wsPop ws_id dst
+        GroutNet.wsClose ws_id code reason => engine.wsClose ws_id code reason
+        GroutNet.udpConnect host port => do
+            engine.udpConnect host port catch ty/PeerId.invalid
+        GroutNet.udpState peer => engine.udpState peer
+        GroutNet.udpSend peer ch_id mode data => engine.udpSend peer ch_id mode data
+        GroutNet.udpPeekLen peer => engine.udpPeekLen peer
+        GroutNet.udpPeekChannel peer => engine.udpPeekChannel peer
+        GroutNet.udpPop peer dst => engine.udpPop peer dst
+        GroutNet.udpRttMs peer => engine.udpRttMs peer
+        GroutNet.udpLossPermille peer => engine.udpLossPermille peer
+        GroutNet.udpClose peer => engine.udpClose peer

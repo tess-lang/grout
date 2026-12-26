@@ -834,6 +834,67 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
         cmd_gm.setCwd (ctx.rootDir ())
         ctx.runChecked @cmd_gm "failed to compile examples/web-host/gltf_demo_mod.tess to wasm32"
 
+    ;; Compile portable `"grout.net"` demo mod (`net_demo_mod.tess` -> `net_demo_mod.wasm`).
+    nmod_src = local ctx.path "examples/web-host/net_demo_mod.tess"
+    defer nmod_src.deinit ()
+    ncon_src = local ctx.path "src/net/contract.tess"
+    defer ncon_src.deinit ()
+    nmod_out = local ctx.outPath "web-host/net_demo_mod.wasm"
+    defer nmod_out.deinit ()
+    nmod_abi = local ctx.outPath "web-host/net_demo_mod.tess-abi.json"
+    defer nmod_abi.deinit ()
+    nmod_ins = local [nmod_src.slice (), ncon_src.slice (), ctx.compiler ()]
+    when not /fs/exists R (nmod_abi.slice ()) or ctx.isStaleOne (nmod_out.slice ()) nmod_ins[0 ..< 3].
+        efn = local (OwnedStr R).empty
+        defer efn.deinit ()
+        efn.appendSlice "--emit-abi="
+        efn.appendSlice (nmod_abi.slice ())
+
+        cmd_nm = local ctx.tessCmd ()
+        defer cmd_nm.deinit ()
+        cmd_nm.arg "build"
+        cmd_nm.arg "--no-build-script"
+        cmd_nm.arg "--atomic"
+        cmd_nm.arg "--target=wasm32"
+        cmd_nm.arg "--mode"
+        if ctx.option "mode" is val m.
+            cmd_nm.arg m
+        else
+            cmd_nm.arg "release-safe"
+        cmd_nm.arg "--manifest"
+        cmd_nm.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd_nm
+        cmd_nm.arg (efn.slice ())
+        cmd_nm.arg "-o"
+        cmd_nm.arg (nmod_out.slice ())
+        cmd_nm.arg (nmod_src.slice ())
+        cmd_nm.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd_nm "failed to compile examples/web-host/net_demo_mod.tess to wasm32"
+
+    ;; Compile pure-Tess HTTP/1.1 + WebSocket dev server (`serve.tess` -> `bin/grout-web-serve`).
+    bin_dir = local ctx.outPath "bin"
+    defer bin_dir.deinit ()
+    /fs/mkdir R (bin_dir.slice ())
+    srv_src = local ctx.path "examples/web-host/serve.tess"
+    defer srv_src.deinit ()
+    srv_bin = local ctx.outPath (if /host/os () == .windows. "bin/grout-web-serve.exe" else "bin/grout-web-serve")
+    defer srv_bin.deinit ()
+    srv_ins = local [srv_src.slice (), ctx.compiler ()]
+    when ctx.isStaleOne (srv_bin.slice ()) srv_ins[0 ..< 2].
+        cmd_sv = local ctx.tessCmd ()
+        defer cmd_sv.deinit ()
+        cmd_sv.arg "build"
+        cmd_sv.arg "--no-build-script"
+        cmd_sv.arg "--target=native"
+        cmd_sv.arg "--manifest"
+        cmd_sv.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd_sv
+        cmd_sv.arg "-o"
+        cmd_sv.arg (srv_bin.slice ())
+        cmd_sv.arg (srv_src.slice ())
+        cmd_sv.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd_sv "failed to compile examples/web-host/serve.tess"
+
 private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
     ctx.log "Running native trusted-plugin parity test directly on examples/web-host/demo_mod.tess"
     man_p = local ctx.path "package.tess"
@@ -1015,6 +1076,8 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.arg "examples/web-host/audio_demo_mod.tess"
     cmd.arg "examples/web-host/image_demo_mod.tess"
     cmd.arg "examples/web-host/gltf_demo_mod.tess"
+    cmd.arg "examples/web-host/net_demo_mod.tess"
+    cmd.arg "examples/web-host/serve.tess"
     cmd.arg "examples/web-host/palette.asset.tess"
     cmd.arg "build.tess"
     cmd.arg "package.tess"

@@ -1,0 +1,211 @@
+;;; Host-enforced capability & SSRF policy (`NetPolicy`) for sandboxed `"grout.net"` Wasm32 mods (`/grout/net/policy`).
+
+net = /net
+http = /http
+
+private asciiLower = fun b: U8 -> U8.
+    if b >= 'A' and b <= 'Z'. b + 32 else b
+
+private eqFold = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
+    when a.len != b.len. return false
+    i = local USize 0
+    while i < a.len.
+        when asciiLower a[i] != asciiLower b[i]. return false
+        i <- i + 1
+    true
+
+private endsWithFold = fun s: str $Rs, suf: str $Rp -> Bool with [/mem/Read Rs, /mem/Read Rp].
+    when suf.len > s.len. return false
+    eqFold s[s.len - suf.len ..< s.len] suf
+
+;;; Match a hostname `host` against an allowlist pattern (`"*"`, `"*.example.com"`, or exact `"api.example.com"`).
+public hostMatchesPattern = fun host: str $Rh, pattern: str $Rp -> Bool with [
+    /mem/Read Rh
+    /mem/Read Rp
+].
+    when pattern.len == 0 or host.len == 0. return false
+    when pattern.len == 1 and pattern[0] == '*'. return true
+    if pattern.len >= 2 and pattern[0] == '*' and pattern[1] == '.'.
+        suffix = pattern[1 ..< pattern.len]
+        when host.len <= suffix.len. return false
+        endsWithFold host suffix
+    else
+        eqFold host pattern
+
+;;; Host-side networking policy controlling allowed schemes, host patterns, ports, SSRF IP filtering, and quotas.
+public NetPolicy = fun R: Region -> Type.
+    newtype struct {
+        ;;; Allowed host patterns (`"api.example.com"`, `"*.example.com"`, or `"*"`). Empty list denies all hosts.
+        .allowed_hosts: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+        ;;; Allowed destination TCP/UDP ports (empty list permits standard `80`/`443` for HTTP/WS).
+        .allowed_ports: /mem/ArrayList R U16 = (/mem/ArrayList R U16).empty
+        ;;; Allow plaintext `http://` requests (disabled by default; require `https://`).
+        .allow_http: Bool = false
+        ;;; Allow TLS 1.3 `https://` requests.
+        .allow_https: Bool = true
+        ;;; Allow plaintext `ws://` connections (disabled by default; require `wss://`).
+        .allow_ws: Bool = false
+        ;;; Allow TLS 1.3 `wss://` connections.
+        .allow_wss: Bool = true
+        ;;; Allow UDP game channel connections.
+        .allow_udp: Bool = false
+        ;;; Allow connecting to loopback/private/link-local/metadata IPs (SSRF defense: `false` by default).
+        .allow_private_ips: Bool = false
+        ;;; Maximum concurrent in-flight HTTP requests per mod.
+        .max_inflight_http: U32 = 8
+        ;;; Maximum simultaneously open WebSocket connections per mod.
+        .max_open_ws: U32 = 4
+        ;;; Maximum simultaneously connected UDP peers per mod.
+        .max_udp_peers: U32 = 16
+        ;;; Maximum buffered HTTP response size in bytes (`8 MiB`).
+        .max_response_bytes: USize = 8388608
+        ;;; Maximum single WebSocket or UDP message size in bytes (`1 MiB`).
+        .max_message_bytes: USize = 1048576
+    } with
+        ;;; Create a strict deny-all policy (zero hosts, zero plaintext, zero private IPs).
+        denyAll = fun -> Self.
+            Self{
+                .allow_http = false
+                .allow_https = false
+                .allow_ws = false
+                .allow_wss = false
+                .allow_udp = false
+                .allow_private_ips = false
+            }
+
+        ;;; Create a secure default HTTPS/WSS policy with an empty host allowlist (caller adds allowed hosts).
+        init = fun -> Self. Self{}
+
+        ;;; Create a local-development policy allowing `127.0.0.1`, `::1`, and `localhost` over HTTP/WS/UDP.
+        localhostDev = fun -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            p = local Self{
+                .allow_http = true
+                .allow_https = true
+                .allow_ws = true
+                .allow_wss = true
+                .allow_udp = true
+                .allow_private_ips = true
+            }
+            unwind defer p.deinit ()
+            p.allowHost "127.0.0.1"
+            p.allowHost "::1"
+            p.allowHost "localhost"
+            p
+
+        ;;; Release allowlist storage.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            sl = self.allowed_hosts.slice ()
+            i = local USize 0
+            while i < sl.len.
+                sl[i].deinit ()
+                i <- i + 1
+            self.allowed_hosts.deinit ()
+            self.allowed_ports.deinit ()
+
+        ;;; Add a host allowlist pattern (e.g. `"api.example.com"`, `"*.example.com"`, or `"*"`).
+        allowHost = fun self: ptr $Rs Self, pattern: str $Rp -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            s = local (/mem/ArrayList R U8).empty
+            unwind defer s.deinit ()
+            s.appendSlice pattern
+            self.allowed_hosts.append s
+
+        ;;; Explicitly permit connecting to destination `port`.
+        allowPort = fun self: ptr $Rs Self, port: U16 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.allowed_ports.append port
+
+        ;;; Return `true` when `host` matches at least one entry in `.allowed_hosts`.
+        isHostAllowed = fun self: ptr $Rs Self, host: str $Rh -> Bool with [
+            /mem/Read Rs
+            /mem/Read Rh
+            /mem/Read R
+        ].
+            sl = self.allowed_hosts.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when hostMatchesPattern host (sl[i].slice ()). return true
+                i <- i + 1
+            false
+
+        ;;; Return `true` when `port` is permitted by `.allowed_ports` (or is a default port when list is empty).
+        isPortAllowed = fun self: ptr $Rs Self, port: U16, default_port: U16 -> Bool with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            ps = self.allowed_ports.slice ()
+            when ps.len == 0.
+                return port == default_port or (self.allow_private_ips and port > 0)
+            i = local USize 0
+            while i < ps.len.
+                when ps[i] == port. return true
+                i <- i + 1
+            false
+
+        ;;; Validate a post-DNS resolved IP address against SSRF rules (blocks loopback/private/link-local/metadata by default).
+        checkResolvedIp = fun self: ptr $Rs Self, ip: net/IpAddr -> Bool with [/mem/Read Rs].
+            when self.allow_private_ips. return true
+            ip.isGlobalUnicast ()
+
+        ;;; Validate an HTTP/HTTPS URL against scheme, host allowlist, port, and literal-IP SSRF rules.
+        checkHttpUrl = fun self: ptr $Rs Self, url: str $Ru -> Bool with [
+            /mem/Read Rs
+            /mem/Read Ru
+            /mem/Read R
+        ].
+            parsed = local (http/parseUri url) catch return false
+            scheme_ok = if eqFold parsed.scheme "https". self.allow_https
+                else if eqFold parsed.scheme "http". self.allow_http
+                else false
+            unless scheme_ok. return false
+            unless self.isHostAllowed parsed.host. return false
+            def_p : U16 = if parsed.isTls (). 443 else 80
+            unless self.isPortAllowed (parsed.effectivePort ()) def_p. return false
+            when net/IpAddr.parse parsed.host is val ip.
+                unless self.checkResolvedIp ip. return false
+            true
+
+        ;;; Validate a WebSocket `ws://`/`wss://` URL against scheme, host allowlist, port, and literal-IP SSRF rules.
+        checkWsUrl = fun self: ptr $Rs Self, url: str $Ru -> Bool with [
+            /mem/Read Rs
+            /mem/Read Ru
+            /mem/Read R
+        ].
+            parsed = local (http/parseUri url) catch return false
+            scheme_ok = if eqFold parsed.scheme "wss". self.allow_wss
+                else if eqFold parsed.scheme "ws". self.allow_ws
+                else false
+            unless scheme_ok. return false
+            unless self.isHostAllowed parsed.host. return false
+            def_p : U16 = if parsed.isTls (). 443 else 80
+            unless self.isPortAllowed (parsed.effectivePort ()) def_p. return false
+            when net/IpAddr.parse parsed.host is val ip.
+                unless self.checkResolvedIp ip. return false
+            true
+
+        ;;; Validate a UDP endpoint `(host, port)` against `.allow_udp`, host allowlist, port, and literal-IP SSRF rules.
+        checkUdpEndpoint = fun self: ptr $Rs Self, host: str $Rh, port: U16 -> Bool with [
+            /mem/Read Rs
+            /mem/Read Rh
+            /mem/Read R
+        ].
+            unless self.allow_udp. return false
+            when port == 0. return false
+            unless self.isHostAllowed host. return false
+            unless self.isPortAllowed port port. return false
+            when net/IpAddr.parse host is val ip.
+                unless self.checkResolvedIp ip. return false
+            true

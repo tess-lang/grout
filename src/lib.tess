@@ -17,3 +17,4 @@ public ui = ~/ui
 public audio = ~/audio
 public image = ~/image
 public gltf = ~/gltf
+public net = ~/net

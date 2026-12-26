@@ -20,6 +20,7 @@ Win = ~/window
 Audio = ~/audio
 Img = ~/image
 Gltf = ~/gltf
+NetMod = ~/net
 
 EntityId = Ecs/EntityId
 WorldId = Ecs/WorldId
@@ -86,6 +87,7 @@ public baseModPolicy = fun -> /ext/PolicySpec 'C with [
     p.denyCap "grout.audio" "mod lacks audio capability"
     p.denyCap "grout.image" "mod lacks image capability"
     p.denyCap "grout.gltf" "mod lacks gltf capability"
+    p.denyCap "grout.net" "mod lacks net capability"
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting core ECS/events/time plus `"grout.input"` while denying GPU access.
@@ -108,6 +110,7 @@ public inputModPolicy = fun -> /ext/PolicySpec 'C with [
     p.denyCap "grout.audio" "mod lacks audio capability"
     p.denyCap "grout.image" "mod lacks image capability"
     p.denyCap "grout.gltf" "mod lacks gltf capability"
+    p.denyCap "grout.net" "mod lacks net capability"
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting all standard Layer 2 capabilities (ECS, events, time, input, window, gfx, mod).
@@ -128,6 +131,7 @@ public fullHostPolicy = fun -> /ext/PolicySpec 'C with [
     p.allowCap "grout.audio"
     p.allowCap "grout.image"
     p.allowCap "grout.gltf"
+    p.allowCap "grout.net"
     p.allowCap "grout.mod"
     p.allow_tess_hook <- true
     p.allowMemory "grout" "ecs" .read_write null
@@ -214,6 +218,8 @@ public WasmHostContext = newtype struct {
     .images: opt ptr 'C (Img/ImageStore 'C) = null
     ;;; Optional host-owned glTF store bridged onto `"grout.gltf"` when permitted by policy.
     .gltfs: opt ptr 'C (Gltf/GltfStore 'C) = null
+    ;;; Optional host-owned networking engine bridged onto `"grout.net"` when permitted by policy.
+    .net: opt ptr 'C (NetMod/NetEngine 'C) = null
     ;;; Optional Layer 3 hook to attach custom capabilities during `EnvBuilder` setup.
     .extra_env_fn: opt ExtraEnvConfigFn = null
     ;;; Opaque user pointer forwarded to `extra_env_fn`.
@@ -1656,6 +1662,210 @@ private cbGltfReadSkinnedVertices : WT/TessHostCallback = fun env, caller, args,
             null => U32 0
         setResAt res 0 (WRT/valU32 copied)
 
+;; "grout.net" host callbacks
+
+private cbNetHttpRequest : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        rid = match hctx.net.
+            val ne => do
+                method = argU32 args 0
+                url = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                hdrs = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                body = readCallerMem0 caller (argU32 args 5) (argU32 args 6)
+                do
+                    /net/hostNet 'C fun.
+                        /net/hostDns fun.
+                            /crypto/hostRandom fun.
+                                ne.httpRequest method url hdrs body catch NetMod/HttpReqId.invalid
+                where
+                    /fs/hostFsRead 'C
+                    /time/host_wall_clock
+            null => NetMod/HttpReqId.invalid
+        setResAt res 0 (WRT/valU32 (rid.raw ()))
+
+private cbNetHttpPoll : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        st = match hctx.net.
+            val ne => ne.httpPoll (NetMod/HttpReqId (argU32 args 0))
+            null => (NetMod/HttpPollStatus .denied).toI32 ()
+        setResAt res 0 (WRT/valI32 st)
+
+private cbNetHttpStatus : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        st = match hctx.net.
+            val ne => ne.httpStatus (NetMod/HttpReqId (argU32 args 0))
+            null => U32 0
+        setResAt res 0 (WRT/valU32 st)
+
+private cbNetHttpBodyLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => ne.httpBodyLen (NetMod/HttpReqId (argU32 args 0))
+            null => U32 0
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetHttpReadBody : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.net.
+            val ne => do
+                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                ne.httpReadBody (NetMod/HttpReqId (argU32 args 0)) (argU32 args 1) dst
+            null => U32 0
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbNetHttpClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.net is val ne.
+            ne.httpClose (NetMod/HttpReqId (argU32 args 0))
+
+private cbNetWsConnect : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        wid = match hctx.net.
+            val ne => do
+                url = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                do
+                    /net/hostNet 'C fun.
+                        /net/hostDns fun.
+                            /crypto/hostRandom fun.
+                                ne.wsConnect url catch NetMod/WsId.invalid
+                where
+                    /fs/hostFsRead 'C
+                    /time/host_wall_clock
+            null => NetMod/WsId.invalid
+        setResAt res 0 (WRT/valU32 (wid.raw ()))
+
+private cbNetWsState : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        st = match hctx.net.
+            val ne => ne.wsState (NetMod/WsId (argU32 args 0))
+            null => (NetMod/WsState .closed).toU32 ()
+        setResAt res 0 (WRT/valU32 st)
+
+private cbNetWsSendText : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                text = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                /net/hostNet 'C fun.
+                    /crypto/hostRandom fun.
+                        ne.wsSendText (NetMod/WsId (argU32 args 0)) text
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetWsSendBinary : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                data = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                /net/hostNet 'C fun.
+                    /crypto/hostRandom fun.
+                        ne.wsSendBinary (NetMod/WsId (argU32 args 0)) data
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetWsPeekLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => ne.wsPeekLen (NetMod/WsId (argU32 args 0))
+            null => I32 (-1)
+        setResAt res 0 (WRT/valI32 n)
+
+private cbNetWsPeekIsText : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.net.
+            val ne => ne.wsPeekIsText (NetMod/WsId (argU32 args 0))
+            null => false
+        setResAt res 0 (WRT/valU32 (if v. 1 else 0))
+
+private cbNetWsPop : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => do
+                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                ne.wsPop (NetMod/WsId (argU32 args 0)) dst
+            null => U32 0
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetWsClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.net is val ne.
+            reason = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+            /net/hostNet 'C fun.
+                /crypto/hostRandom fun.
+                    ne.wsClose (NetMod/WsId (argU32 args 0)) (argU32 args 1) reason
+
+private cbNetUdpConnect : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        pid = match hctx.net.
+            val ne => do
+                host = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                port = argU32 args 2
+                /net/hostNet 'C fun.
+                    /net/hostDns fun.
+                        ne.udpConnect host port 0 catch NetMod/PeerId.invalid
+            null => NetMod/PeerId.invalid
+        setResAt res 0 (WRT/valU32 (pid.raw ()))
+
+private cbNetUdpState : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        st = match hctx.net.
+            val ne => ne.udpState (NetMod/PeerId (argU32 args 0))
+            null => (NetMod/PeerState .disconnected).toU32 ()
+        setResAt res 0 (WRT/valU32 st)
+
+private cbNetUdpSend : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                data = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                /net/hostNet 'C fun.
+                    ne.udpSend (NetMod/PeerId (argU32 args 0)) (argU32 args 1) (argU32 args 2) data 0
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetUdpPeekLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => ne.udpPeekLen (NetMod/PeerId (argU32 args 0))
+            null => I32 (-1)
+        setResAt res 0 (WRT/valI32 n)
+
+private cbNetUdpPeekChannel : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        c = match hctx.net.
+            val ne => ne.udpPeekChannel (NetMod/PeerId (argU32 args 0))
+            null => U32 0
+        setResAt res 0 (WRT/valU32 c)
+
+private cbNetUdpPop : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => do
+                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                ne.udpPop (NetMod/PeerId (argU32 args 0)) dst
+            null => U32 0
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetUdpRttMs : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.net.
+            val ne => ne.udpRttMs (NetMod/PeerId (argU32 args 0))
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbNetUdpLossPermille : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.net.
+            val ne => ne.udpLossPermille (NetMod/PeerId (argU32 args 0))
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbNetUdpClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.net is val ne.
+            /net/hostNet 'C fun.
+                ne.udpClose (NetMod/PeerId (argU32 args 0)) 0
+
 private resolvePolicySpec = fun
     hctx: ptr 'C WasmHostContext
     mod_id: str $Rm
@@ -1900,6 +2110,39 @@ public configureGroutEnv = fun
         env.provideFunc "grout.gltf" "nodeSkin" g_2[..] g_1[..] cbGltfNodeSkin env_p
         env.provideFunc "grout.gltf" "readNodeWorldMatrix" g_4[..] g_1[..] cbGltfReadNodeWorldMatrix env_p
         env.provideFunc "grout.gltf" "readSkinnedPrimitiveVertices" g_5[..] g_1[..] cbGltfReadSkinnedVertices env_p
+
+    ;; "grout.net"
+    when isCapPermitted policy "grout.net".
+        n_1 = local [k_i32]
+        n_2 = local [k_i32, k_i32]
+        n_3 = local [k_i32, k_i32, k_i32]
+        n_4 = local [k_i32, k_i32, k_i32, k_i32]
+        n_5 = local [k_i32, k_i32, k_i32, k_i32, k_i32]
+        n_7 = local [k_i32, k_i32, k_i32, k_i32, k_i32, k_i32, k_i32]
+
+        env.provideFunc "grout.net" "httpRequest" n_7[..] n_1[..] cbNetHttpRequest env_p
+        env.provideFunc "grout.net" "httpPoll" n_1[..] n_1[..] cbNetHttpPoll env_p
+        env.provideFunc "grout.net" "httpStatus" n_1[..] n_1[..] cbNetHttpStatus env_p
+        env.provideFunc "grout.net" "httpBodyLen" n_1[..] n_1[..] cbNetHttpBodyLen env_p
+        env.provideFunc "grout.net" "httpReadBody" n_4[..] n_1[..] cbNetHttpReadBody env_p
+        env.provideFunc "grout.net" "httpClose" n_1[..] ek cbNetHttpClose env_p
+        env.provideFunc "grout.net" "wsConnect" n_2[..] n_1[..] cbNetWsConnect env_p
+        env.provideFunc "grout.net" "wsState" n_1[..] n_1[..] cbNetWsState env_p
+        env.provideFunc "grout.net" "wsSendText" n_3[..] n_1[..] cbNetWsSendText env_p
+        env.provideFunc "grout.net" "wsSendBinary" n_3[..] n_1[..] cbNetWsSendBinary env_p
+        env.provideFunc "grout.net" "wsPeekLen" n_1[..] n_1[..] cbNetWsPeekLen env_p
+        env.provideFunc "grout.net" "wsPeekIsText" n_1[..] n_1[..] cbNetWsPeekIsText env_p
+        env.provideFunc "grout.net" "wsPop" n_3[..] n_1[..] cbNetWsPop env_p
+        env.provideFunc "grout.net" "wsClose" n_4[..] ek cbNetWsClose env_p
+        env.provideFunc "grout.net" "udpConnect" n_3[..] n_1[..] cbNetUdpConnect env_p
+        env.provideFunc "grout.net" "udpState" n_1[..] n_1[..] cbNetUdpState env_p
+        env.provideFunc "grout.net" "udpSend" n_5[..] n_1[..] cbNetUdpSend env_p
+        env.provideFunc "grout.net" "udpPeekLen" n_1[..] n_1[..] cbNetUdpPeekLen env_p
+        env.provideFunc "grout.net" "udpPeekChannel" n_1[..] n_1[..] cbNetUdpPeekChannel env_p
+        env.provideFunc "grout.net" "udpPop" n_3[..] n_1[..] cbNetUdpPop env_p
+        env.provideFunc "grout.net" "udpRttMs" n_1[..] n_1[..] cbNetUdpRttMs env_p
+        env.provideFunc "grout.net" "udpLossPermille" n_1[..] n_1[..] cbNetUdpLossPermille env_p
+        env.provideFunc "grout.net" "udpClose" n_1[..] ek cbNetUdpClose env_p
 
     ;; Optional Layer 3 engine capabilities (e.g. Mosaic's `"mosaic.render"`).
     when hctx.extra_env_fn is val hook_fn.
@@ -2513,6 +2756,13 @@ public WasmHost = newtype struct {
         user_data: opt ptr 'C Opaque
     -> () with [/mem/Read R, /mem/ReadWrite 'C, /ctrl/Err].
         (self.hostContext ()).setExtraEnvHook hook_fn user_data
+
+    ;;; Attach a host-owned `NetEngine 'C` to back `"grout.net"` for permitted Wasm mods.
+    setNetEngine = fun
+        self: ptr $R Self
+        net_engine: opt ptr 'C (NetMod/NetEngine 'C)
+    -> () with [/mem/Read R, /mem/ReadWrite 'C, /ctrl/Err].
+        (self.hostContext ()).net <- net_engine
 
     ;;; Ensure the shared `("grout", "ecs")` linear memory has at least `min_free_bytes` free.
     ensureEcsHeadroom = fun self: ptr $R Self, min_free_bytes: U32 -> ()

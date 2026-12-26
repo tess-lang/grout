@@ -1,0 +1,216 @@
+;;; Portable Layer 2 networking handles, delivery modes, peer telemetry, and configuration types (`/grout/net/types`).
+
+;;; Generational handle for an in-flight asynchronous HTTP/HTTPS request (`0` is invalid).
+public HttpReqId = newtype U32 with
+    ;;; Invalid sentinel request handle.
+    invalid = Self 0
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    ;;; Return the raw 32-bit integer value.
+    raw = fun self: Self -> U32. U32 self
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+;;; Generational handle for an active WebSocket connection (`0` is invalid).
+public WsId = newtype U32 with
+    ;;; Invalid sentinel WebSocket handle.
+    invalid = Self 0
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    ;;; Return the raw 32-bit integer value.
+    raw = fun self: Self -> U32. U32 self
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+;;; Generational handle for a connected reliable/unreliable UDP game peer (`0` is invalid).
+public PeerId = newtype U32 with
+    ;;; Invalid sentinel peer handle.
+    invalid = Self 0
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    ;;; Return the raw 32-bit integer value.
+    raw = fun self: Self -> U32. U32 self
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+;;; Delivery semantics for a message sent over a `/grout/net` UDP channel.
+public DeliveryMode = newtype enum {
+    ;;; Fire-and-forget datagram; may be dropped or reordered.
+    .unreliable
+    ;;; Fire-and-forget datagram; packets older than the latest received sequence on the channel are dropped.
+    .unreliable_sequenced
+    ;;; Retransmitted until acknowledged and delivered strictly in send order on the channel.
+    .reliable_ordered
+    ;;; Retransmitted until acknowledged with duplicate suppression, delivered as soon as received.
+    .reliable_unordered
+} with
+    ;;; Encode as its 2-bit wire integer (`0..3`).
+    toU8 = fun self: Self -> U8.
+        match self.
+            .unreliable => 0
+            .unreliable_sequenced => 1
+            .reliable_ordered => 2
+            .reliable_unordered => 3
+
+    ;;; Decode from a 2-bit wire integer (`0..3`).
+    fromU8 = fun v: U8 -> Self.
+        if v == 1. Self .unreliable_sequenced
+        else if v == 2. Self .reliable_ordered
+        else if v == 3. Self .reliable_unordered
+        else Self .unreliable
+
+    instance /ops/Eq Self.
+        eq = fun a, b. a.toU8 () == b.toU8 ()
+
+;;; Status code returned by `GroutNet.httpPoll`.
+public HttpPollStatus = newtype enum {
+    ;;; Request is still in flight.
+    .pending
+    ;;; Response completed and is ready to read via `httpStatus` / `httpReadBody`.
+    .done
+    ;;; Request failed due to transport, TLS, timeout, or HTTP error.
+    .failed
+    ;;; Request was rejected by `NetPolicy` (host, scheme, port, SSRF, or quota).
+    .denied
+} with
+    ;;; Convert to boundary ABI `I32` (`0=pending`, `1=done`, `-1=failed`, `-2=denied`).
+    toI32 = fun self: Self -> I32.
+        match self.
+            .pending => 0
+            .done => 1
+            .failed => -1
+            .denied => -2
+
+    ;;; Decode from boundary ABI `I32`.
+    fromI32 = fun code: I32 -> Self.
+        if code == 1. Self .done
+        else if code == -2. Self .denied
+        else if code < 0. Self .failed
+        else Self .pending
+
+    instance /ops/Eq Self.
+        eq = fun a, b. a.toI32 () == b.toI32 ()
+
+;;; Connection lifecycle state for a managed WebSocket (`WsId`).
+public WsState = newtype enum {
+    ;;; Handshake is in progress.
+    .connecting
+    ;;; Connection is open and ready for text/binary frames.
+    .open
+    ;;; Close handshake has been initiated.
+    .closing
+    ;;; Connection has closed cleanly.
+    .closed
+    ;;; Connection failed or was rejected by policy.
+    .failed
+} with
+    ;;; Convert to boundary ABI `U32`.
+    toU32 = fun self: Self -> U32.
+        match self.
+            .connecting => 0
+            .open => 1
+            .closing => 2
+            .closed => 3
+            .failed => 4
+
+    ;;; Decode from boundary ABI `U32`.
+    fromU32 = fun v: U32 -> Self.
+        if v == 1. Self .open
+        else if v == 2. Self .closing
+        else if v == 3. Self .closed
+        else if v == 4. Self .failed
+        else Self .connecting
+
+    instance /ops/Eq Self.
+        eq = fun a, b. a.toU32 () == b.toU32 ()
+
+;;; Connection lifecycle state for a UDP game peer (`PeerId`).
+public PeerState = newtype enum {
+    ;;; Not connected or timed out.
+    .disconnected
+    ;;; Performing 3-way stateless-cookie handshake.
+    .connecting
+    ;;; Handshake complete; channels are active.
+    .connected
+} with
+    ;;; Convert to boundary ABI `U32`.
+    toU32 = fun self: Self -> U32.
+        match self.
+            .disconnected => 0
+            .connecting => 1
+            .connected => 2
+
+    ;;; Decode from boundary ABI `U32`.
+    fromU32 = fun v: U32 -> Self.
+        if v == 1. Self .connecting
+        else if v == 2. Self .connected
+        else Self .disconnected
+
+    instance /ops/Eq Self.
+        eq = fun a, b. a.toU32 () == b.toU32 ()
+
+;;; Live RFC 6298 RTT and packet-loss telemetry for a UDP channel peer.
+public PeerStats = struct {
+    ;;; Most recent measured round-trip time in milliseconds.
+    .rtt_ms: U32 = 0
+    ;;; Smoothed round-trip time (SRTT) in milliseconds.
+    .srtt_ms: U32 = 100
+    ;;; RTT variance estimate (RTTVAR) in milliseconds.
+    .rttvar_ms: U32 = 50
+    ;;; Current retransmission timeout (RTO) in milliseconds.
+    .rto_ms: U32 = 250
+    ;;; Estimated packet loss rate in per-mille (`0..1000`).
+    .loss_permille: U32 = 0
+    ;;; Total UDP datagrams transmitted.
+    .tx_packets: U64 = 0
+    ;;; Total UDP datagrams received.
+    .rx_packets: U64 = 0
+    ;;; Total payload bytes transmitted.
+    .tx_bytes: U64 = 0
+    ;;; Total payload bytes received.
+    .rx_bytes: U64 = 0
+    ;;; Total reliable retransmissions triggered by RTO expiry.
+    .retransmits: U64 = 0
+}
+
+;;; Configuration for reliable/unreliable UDP channels (`UdpChannelPeer` and `UdpChannelServer`).
+public ChannelConfig = struct {
+    ;;; Maximum UDP datagram size in bytes (safe Internet IPv4/IPv6 MTU default `1200`).
+    .mtu: U16 = 1200
+    ;;; Interval between keep-alive heartbeats in milliseconds.
+    .heartbeat_ms: U64 = 1000
+    ;;; Idle peer timeout in milliseconds before disconnecting.
+    .idle_timeout_ms: U64 = 10000
+    ;;; Maximum unacknowledged reliable packets queued per peer.
+    .max_pending_reliable: USize = 256
+    ;;; Maximum reassembled fragmented message size in bytes (`64 KiB`).
+    .max_reassembly_bytes: USize = 65536
+    ;;; Token-bucket pacing rate in bytes per second (`0` disables pacing).
+    .rate_bytes_per_sec: U32 = 262144
+    ;;; Token-bucket maximum burst capacity in bytes.
+    .burst_bytes: U32 = 16384
+    ;;; Secret seed mixed into stateless handshake cookies (randomized on host when `0`).
+    .cookie_secret: U64 = 0x5445_5353_4752_4E54
+}
+
+;;; Received message popped from a UDP channel peer or server.
+public ChannelMessage = fun R: Region -> Type.
+    newtype struct {
+        ;;; Sender peer handle (`PeerId 1` on single-peer client).
+        .peer: PeerId = PeerId.invalid
+        ;;; Logical channel index (`0..15`).
+        .channel: U8 = 0
+        ;;; Delivery semantics used for this message.
+        .mode: DeliveryMode = .unreliable
+        ;;; Owned payload bytes in region `R`.
+        .payload: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        ;;; Release the message payload buffer.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+        ].
+            self.payload.deinit ()
+
+        ;;; Borrow payload bytes as a slice.
+        data = fun self: ptr $Rs Self -> str R with [/mem/Read Rs]. self.payload.slice ()

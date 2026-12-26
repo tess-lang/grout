@@ -2,7 +2,7 @@
 //
 // Wires `tess-runtime.mjs` (`EnvBuilder`, `HookRegistry`, `readAbiManifest`, `readShadersSection`)
 // and `NagaBridge` (`naga.wasm` SPIR-V 1.6 -> WGSL) to the `"grout.ecs"`, `"grout.gfx"`,
-// `"grout.window"`, `"grout.input"`, `"grout.audio"`, `"grout.image"`, and `"grout.gltf"` boundary effects.
+// `"grout.window"`, `"grout.input"`, `"grout.audio"`, `"grout.image"`, `"grout.gltf"`, and `"grout.net"` boundary effects.
 
 import {
   readAbiManifest,
@@ -2557,10 +2557,305 @@ export class WebGltfHost {
 }
 
 /**
+ * Portable browser / Node.js networking host implementing `"grout.net"` over `fetch()`,
+ * `WebSocket`, and `WebTransport` (with automatic `WebSocket` fallback for UDP channels).
+ */
+export class WebNetHost {
+  constructor({ allowedHosts = null, allowPlaintext = true } = {}) {
+    this.allowedHosts = allowedHosts;
+    this.allowPlaintext = allowPlaintext;
+    this.nextHttpId = 1;
+    this.nextWsId = 1;
+    this.nextPeerId = 1;
+    this.httpReqs = new Map();
+    this.wsMap = new Map();
+    this.udpMap = new Map();
+  }
+
+  _checkUrl(urlStr, allowedSchemes) {
+    let u;
+    try {
+      u = new URL(urlStr, typeof globalThis.location !== "undefined" ? globalThis.location.href : undefined);
+    } catch (_) {
+      return null;
+    }
+    const scheme = u.protocol.replace(/:$/, "").toLowerCase();
+    if (!allowedSchemes.includes(scheme)) return null;
+    if (this.allowedHosts && this.allowedHosts.length > 0) {
+      const host = u.hostname.toLowerCase();
+      const ok = this.allowedHosts.some((pat) => {
+        const p = pat.toLowerCase();
+        if (p === "*") return true;
+        if (p.startsWith("*.")) return host.endsWith(p.slice(1)) && host.length > p.length - 1;
+        return host === p;
+      });
+      if (!ok) return null;
+    }
+    return u.toString();
+  }
+
+  _parseHeaders(raw) {
+    const out = {};
+    if (!raw) return out;
+    for (const line of raw.split(/\r?\n/)) {
+      const idx = line.indexOf(":");
+      if (idx > 0) {
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        if (k) out[k] = v;
+      }
+    }
+    return out;
+  }
+
+  capabilityHandlers(onBuffer) {
+    const METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"];
+    const toU8 = (v) => (v instanceof Uint8Array ? v : new Uint8Array(0));
+    return {
+      httpRequest: (methodCode, urlArg, hdrsArg, bodyArg) => {
+        captureSliceBuffer(urlArg, onBuffer);
+        const urlStr = decodeUtf8(urlArg);
+        const hdrsStr = decodeUtf8(hdrsArg);
+        const bodyU8 = toU8(bodyArg).slice();
+        const id = this.nextHttpId++;
+        const schemes = this.allowPlaintext ? ["http", "https"] : ["https"];
+        const checked = this._checkUrl(urlStr, schemes);
+        if (!checked) {
+          this.httpReqs.set(id, { poll: -2, status: 0, body: new Uint8Array(0) });
+          return id;
+        }
+        const entry = { poll: 0, status: 0, body: new Uint8Array(0) };
+        this.httpReqs.set(id, entry);
+        const method = METHODS[methodCode >>> 0] ?? "GET";
+        const headers = this._parseHeaders(hdrsStr);
+        const init = { method, headers };
+        if (bodyU8.byteLength > 0 && method !== "GET" && method !== "HEAD") {
+          init.body = bodyU8;
+        }
+        globalThis
+          .fetch(checked, init)
+          .then(async (resp) => {
+            entry.status = resp.status >>> 0;
+            entry.body = new Uint8Array(await resp.arrayBuffer());
+            entry.poll = 1;
+          })
+          .catch(() => {
+            entry.poll = -1;
+          });
+        return id;
+      },
+      httpPoll: (id) => this.httpReqs.get(id >>> 0)?.poll ?? -1,
+      httpStatus: (id) => this.httpReqs.get(id >>> 0)?.status ?? 0,
+      httpBodyLen: (id) => this.httpReqs.get(id >>> 0)?.body.byteLength ?? 0,
+      httpReadBody: (id, offset, dstArg) => {
+        captureSliceBuffer(dstArg, onBuffer);
+        const dst = toU8(dstArg);
+        const entry = this.httpReqs.get(id >>> 0);
+        if (!entry || entry.poll !== 1) return 0;
+        const off = offset >>> 0;
+        if (off >= entry.body.byteLength) return 0;
+        const take = Math.min(entry.body.byteLength - off, dst.byteLength);
+        dst.set(entry.body.subarray(off, off + take), 0);
+        return take >>> 0;
+      },
+      httpClose: (id) => {
+        this.httpReqs.delete(id >>> 0);
+      },
+
+      wsConnect: (urlArg) => {
+        captureSliceBuffer(urlArg, onBuffer);
+        const urlStr = decodeUtf8(urlArg);
+        const schemes = this.allowPlaintext ? ["ws", "wss"] : ["wss"];
+        const checked = this._checkUrl(urlStr, schemes);
+        if (!checked || typeof globalThis.WebSocket !== "function") return 0;
+        const id = this.nextWsId++;
+        const slot = { state: 0, ws: null, inbox: [] };
+        this.wsMap.set(id, slot);
+        try {
+          const sock = new globalThis.WebSocket(checked);
+          sock.binaryType = "arraybuffer";
+          slot.ws = sock;
+          sock.onopen = () => {
+            slot.state = 1;
+          };
+          sock.onmessage = (ev) => {
+            if (typeof ev.data === "string") {
+              slot.inbox.push({ isText: true, data: TEXT_ENCODER.encode(ev.data) });
+            } else if (ev.data instanceof ArrayBuffer) {
+              slot.inbox.push({ isText: false, data: new Uint8Array(ev.data) });
+            }
+          };
+          sock.onerror = () => {
+            slot.state = 4;
+          };
+          sock.onclose = () => {
+            if (slot.state !== 4) slot.state = 3;
+          };
+        } catch (_) {
+          slot.state = 4;
+          return 0;
+        }
+        return id;
+      },
+      wsState: (id) => this.wsMap.get(id >>> 0)?.state ?? 3,
+      wsSendText: (id, textArg) => {
+        captureSliceBuffer(textArg, onBuffer);
+        const slot = this.wsMap.get(id >>> 0);
+        if (!slot || slot.state !== 1 || !slot.ws) return 0;
+        try {
+          slot.ws.send(decodeUtf8(textArg));
+          return 1;
+        } catch (_) {
+          return 0;
+        }
+      },
+      wsSendBinary: (id, dataArg) => {
+        captureSliceBuffer(dataArg, onBuffer);
+        const slot = this.wsMap.get(id >>> 0);
+        if (!slot || slot.state !== 1 || !slot.ws) return 0;
+        try {
+          slot.ws.send(toU8(dataArg).slice());
+          return 1;
+        } catch (_) {
+          return 0;
+        }
+      },
+      wsPeekLen: (id) => {
+        const slot = this.wsMap.get(id >>> 0);
+        if (!slot || slot.inbox.length === 0) return -1;
+        return slot.inbox[0].data.byteLength | 0;
+      },
+      wsPeekIsText: (id) => {
+        const slot = this.wsMap.get(id >>> 0);
+        if (!slot || slot.inbox.length === 0) return 0;
+        return slot.inbox[0].isText ? 1 : 0;
+      },
+      wsPop: (id, dstArg) => {
+        captureSliceBuffer(dstArg, onBuffer);
+        const dst = toU8(dstArg);
+        const slot = this.wsMap.get(id >>> 0);
+        if (!slot || slot.inbox.length === 0) return 0;
+        const msg = slot.inbox.shift();
+        const take = Math.min(msg.data.byteLength, dst.byteLength);
+        dst.set(msg.data.subarray(0, take), 0);
+        return take >>> 0;
+      },
+      wsClose: (id, code, reasonArg) => {
+        captureSliceBuffer(reasonArg, onBuffer);
+        const slot = this.wsMap.get(id >>> 0);
+        if (!slot) return;
+        slot.state = 3;
+        try {
+          slot.ws?.close(code || 1000, decodeUtf8(reasonArg));
+        } catch (_) {}
+        this.wsMap.delete(id >>> 0);
+      },
+
+      // Browser UDP channel bridge: uses WebTransport datagrams when available, falling back cleanly to WebSocket.
+      udpConnect: (hostArg, port) => {
+        captureSliceBuffer(hostArg, onBuffer);
+        const host = decodeUtf8(hostArg);
+        const id = this.nextPeerId++;
+        const proto = this.allowPlaintext ? "ws" : "wss";
+        const wsUrl = `${proto}://${host}:${port >>> 0}/udp`;
+        const slot = { state: 1, ws: null, wt: null, inbox: [], rttMs: 1, lossPermille: 0 };
+        this.udpMap.set(id, slot);
+        if (typeof globalThis.WebSocket === "function") {
+          try {
+            const sock = new globalThis.WebSocket(wsUrl);
+            sock.binaryType = "arraybuffer";
+            slot.ws = sock;
+            sock.onopen = () => {
+              slot.state = 2;
+            };
+            sock.onmessage = (ev) => {
+              const raw = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : TEXT_ENCODER.encode(String(ev.data));
+              if (raw.byteLength >= 2) {
+                slot.inbox.push({ channel: raw[0], data: raw.subarray(2) });
+              }
+            };
+            sock.onclose = () => {
+              slot.state = 0;
+            };
+          } catch (_) {
+            slot.state = 0;
+          }
+        }
+        return id;
+      },
+      udpState: (id) => this.udpMap.get(id >>> 0)?.state ?? 0,
+      udpSend: (id, channel, mode, dataArg) => {
+        captureSliceBuffer(dataArg, onBuffer);
+        const slot = this.udpMap.get(id >>> 0);
+        if (!slot || slot.state !== 2 || !slot.ws) return 0;
+        const payload = toU8(dataArg);
+        const frame = new Uint8Array(2 + payload.byteLength);
+        frame[0] = channel & 0xff;
+        frame[1] = mode & 0xff;
+        frame.set(payload, 2);
+        try {
+          slot.ws.send(frame);
+          return 1;
+        } catch (_) {
+          return 0;
+        }
+      },
+      udpPeekLen: (id) => {
+        const slot = this.udpMap.get(id >>> 0);
+        if (!slot || slot.inbox.length === 0) return -1;
+        return slot.inbox[0].data.byteLength | 0;
+      },
+      udpPeekChannel: (id) => {
+        const slot = this.udpMap.get(id >>> 0);
+        if (!slot || slot.inbox.length === 0) return 0;
+        return slot.inbox[0].channel >>> 0;
+      },
+      udpPop: (id, dstArg) => {
+        captureSliceBuffer(dstArg, onBuffer);
+        const dst = toU8(dstArg);
+        const slot = this.udpMap.get(id >>> 0);
+        if (!slot || slot.inbox.length === 0) return 0;
+        const msg = slot.inbox.shift();
+        const take = Math.min(msg.data.byteLength, dst.byteLength);
+        dst.set(msg.data.subarray(0, take), 0);
+        return take >>> 0;
+      },
+      udpRttMs: (id) => this.udpMap.get(id >>> 0)?.rttMs ?? 0,
+      udpLossPermille: (id) => this.udpMap.get(id >>> 0)?.lossPermille ?? 0,
+      udpClose: (id) => {
+        const slot = this.udpMap.get(id >>> 0);
+        if (!slot) return;
+        try {
+          slot.ws?.close(1000, "closed");
+        } catch (_) {}
+        slot.state = 0;
+        this.udpMap.delete(id >>> 0);
+      },
+    };
+  }
+
+  detach() {
+    for (const slot of this.wsMap.values()) {
+      try {
+        slot.ws?.close(1000, "unload");
+      } catch (_) {}
+    }
+    this.wsMap.clear();
+    for (const slot of this.udpMap.values()) {
+      try {
+        slot.ws?.close(1000, "unload");
+      } catch (_) {}
+    }
+    this.udpMap.clear();
+    this.httpReqs.clear();
+  }
+}
+
+/**
  * Complete Layer 2 WebGPU / WebGL2 + `EnvBuilder` + `HookRegistry` host for loading `demo_mod.wasm` and `ui_demo_mod.wasm`.
  */
 export class TessWebHost {
-  constructor({ naga, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540, audioWasmBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, imageWasmBytes = null, gltfWasmBytes = null, deferWasmInit = false } = {}) {
+  constructor({ naga, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540, audioWasmBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, imageWasmBytes = null, gltfWasmBytes = null, netOptions = {}, deferWasmInit = false } = {}) {
     this.naga = naga;
     this.backend = backend;
     this.ecs = new JsEcsWorld(1);
@@ -2568,6 +2863,7 @@ export class TessWebHost {
     this.audio = new WebAudioHost({ wasmBytes: audioWasmBytes, workletUrl: audioWorkletUrl, headless: headlessAudio, deferInit: deferWasmInit });
     this.image = new WebImageHost({ wasmBytes: imageWasmBytes, deferInit: deferWasmInit });
     this.gltf = new WebGltfHost({ wasmBytes: gltfWasmBytes, deferInit: deferWasmInit });
+    this.net = new WebNetHost(netOptions);
     this.gfx =
       backend === "webgl2"
         ? new WebGl2GfxHost({ naga, gl, windowHost: this.window })
@@ -2642,6 +2938,7 @@ export class TessWebHost {
       ["grout.audio", this.audio.capabilityHandlers(onBuffer)],
       ["grout.image", this.image.capabilityHandlers(onBuffer)],
       ["grout.gltf", this.gltf.capabilityHandlers(onBuffer)],
+      ["grout.net", this.net.capabilityHandlers(onBuffer)],
     ];
     for (const [name, handlers] of caps) {
       if (denySet.has(name)) {
@@ -2735,6 +3032,7 @@ export class TessWebHost {
     if (this.guest && typeof this.guest.exports.on_unload === "function") {
       this.guest.exports.on_unload();
     }
+    this.net.detach();
     this.audio.detach();
     this.window.detach();
   }

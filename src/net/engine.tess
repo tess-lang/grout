@@ -1,0 +1,692 @@
+;;; Host-side networking engine (`NetEngine R`) backing `"grout.net"` with `/http/Client`,
+;;; `/ws/WebSocket`, `/grout/net/channel`, and `NetPolicy` SSRF/allowlist enforcement (`/grout/net/engine`).
+
+net = /net
+http = /http
+ws = /ws
+crypto = /crypto
+ty = ~/net/types
+pol = ~/net/policy
+ch = ~/net/channel
+
+private HttpSlot = fun R: Region -> Type.
+    struct {
+        .active: Bool = false
+        .id: ty/HttpReqId = ty/HttpReqId.invalid
+        .poll_status: ty/HttpPollStatus = .pending
+        .http_status: U32 = 0
+        .body: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    }
+
+private WsMsg = fun R: Region -> Type.
+    struct {
+        .is_text: Bool = false
+        .data: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    }
+
+private WsSlot = fun R: Region -> Type.
+    struct {
+        .active: Bool = false
+        .id: ty/WsId = ty/WsId.invalid
+        .state: ty/WsState = .closed
+        .conn: opt (ws/WebSocket R) = null
+        .inbox: /mem/ArrayList R (WsMsg R) = (/mem/ArrayList R (WsMsg R)).empty
+    }
+
+private UdpPeerSlot = fun R: Region -> Type.
+    struct {
+        .active: Bool = false
+        .id: ty/PeerId = ty/PeerId.invalid
+        .peer: opt (ch/UdpChannelPeer R) = null
+        .inbox: /mem/ArrayList R (ty/ChannelMessage R) = (/mem/ArrayList R (ty/ChannelMessage R)).empty
+    }
+
+private methodFromU32 = fun m: U32 -> http/Method.
+    if m == 1. .post
+    else if m == 2. .put
+    else if m == 3. .delete
+    else if m == 4. .head
+    else if m == 5. .patch
+    else .get
+
+private parseExtraHeaders = fun
+    R: Region
+    raw: str $Rr
+    out: ptr $Rh (http/Headers R)
+-> () with [/mem/Read Rr, /mem/ReadWrite Rh, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    pos = local USize 0
+    while pos < raw.len.
+        lstart : USize = pos
+        while pos < raw.len and raw[pos] != '\n'. pos <- pos + 1
+        lend = local pos
+        when lend > lstart and raw[lend - 1] == '\r'. lend <- lend - 1
+        when pos < raw.len. pos <- pos + 1
+        line = raw[lstart ..< lend]
+        when line.len == 0. continue
+        colon = local USize 0
+        found = local false
+        i = local USize 0
+        while i < line.len.
+            when line[i] == ':'.
+                colon <- i
+                found <- true
+                break
+            i <- i + 1
+        when found and colon > 0.
+            nm = /str/trim line[0 ..< colon]
+            vl = /str/trim line[colon + 1 ..< line.len]
+            when nm.len > 0.
+                out.append nm vl
+
+;;; Host-side networking engine enforcing `NetPolicy R` and managing HTTP requests, WebSockets, and UDP peers.
+public NetEngine = fun R: Region -> Type.
+    newtype struct {
+        ;;; Active capability & SSRF policy.
+        .policy: pol/NetPolicy R
+        ;;; Reusable HTTP/HTTPS client with cached OS CA trust store.
+        .http_client: http/Client R
+        ;;; Channel configuration applied to newly connected UDP peers.
+        .channel_cfg: ty/ChannelConfig = {}
+        .http_slots: /mem/ArrayList R (HttpSlot R) = (/mem/ArrayList R (HttpSlot R)).empty
+        .ws_slots: /mem/ArrayList R (WsSlot R) = (/mem/ArrayList R (WsSlot R)).empty
+        .udp_slots: /mem/ArrayList R (UdpPeerSlot R) = (/mem/ArrayList R (UdpPeerSlot R)).empty
+        .next_http_id: U32 = 1
+        .next_ws_id: U32 = 1
+        .next_peer_id: U32 = 1
+    } with
+        ;;; Initialize a `NetEngine R` with `policy` (transfers ownership of `policy` into the engine).
+        init = fun policy: pol/NetPolicy R, channel_cfg: ty/ChannelConfig = ty/ChannelConfig{} -> Self.
+            cfg = http/ClientConfig{
+                .user_agent = "grout-net/0.1"
+                .max_body_bytes = policy.max_response_bytes
+            }
+            Self{
+                .policy = policy
+                .http_client = (http/Client R).init cfg
+                .channel_cfg = channel_cfg
+            }
+
+        ;;; Close all active sockets/WebSockets/HTTP slots and free buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            hsl = self.http_slots.slice ()
+            hi = local USize 0
+            while hi < hsl.len.
+                hsl[hi].body.deinit ()
+                hi <- hi + 1
+            self.http_slots.deinit ()
+
+            wsl = self.ws_slots.slice ()
+            wi = local USize 0
+            while wi < wsl.len.
+                when wsl[wi].conn is val c.
+                    cl = local c
+                    cl.deinit ()
+                    wsl[wi].conn <- null
+                msl = wsl[wi].inbox.slice ()
+                mi = local USize 0
+                while mi < msl.len.
+                    msl[mi].data.deinit ()
+                    mi <- mi + 1
+                wsl[wi].inbox.deinit ()
+                wi <- wi + 1
+            self.ws_slots.deinit ()
+
+            usl = self.udp_slots.slice ()
+            ui = local USize 0
+            while ui < usl.len.
+                when usl[ui].peer is val p.
+                    pl = local p
+                    pl.deinit ()
+                    usl[ui].peer <- null
+                isl = usl[ui].inbox.slice ()
+                ii = local USize 0
+                while ii < isl.len.
+                    isl[ii].deinit ()
+                    ii <- ii + 1
+                usl[ui].inbox.deinit ()
+                ui <- ui + 1
+            self.udp_slots.deinit ()
+
+            self.http_client.deinit ()
+            self.policy.deinit ()
+
+        private activeHttpCount = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs, /mem/Read R].
+            sl = self.http_slots.slice ()
+            n = local U32 0
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active. n <- n + 1
+                i <- i + 1
+            n
+
+        private activeWsCount = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs, /mem/Read R].
+            sl = self.ws_slots.slice ()
+            n = local U32 0
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active. n <- n + 1
+                i <- i + 1
+            n
+
+        private activeUdpCount = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs, /mem/Read R].
+            sl = self.udp_slots.slice ()
+            n = local U32 0
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active. n <- n + 1
+                i <- i + 1
+            n
+
+        private checkDnsSsrf = fun self: ptr $Rs Self, host: str $Rh -> Bool with [
+            /mem/Read Rs
+            /mem/Read Rh
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Dns
+        ].
+            when self.policy.allow_private_ips. return true
+            addrs_opt : opt (/mem/ArrayList R net/IpAddr) = (net/resolveHost R host) catch null
+            addrs = local addrs_opt orelse return false
+            defer addrs.deinit ()
+            asl = addrs.slice ()
+            i = local USize 0
+            while i < asl.len.
+                unless self.policy.checkResolvedIp asl[i]. return false
+                i <- i + 1
+            asl.len > 0
+
+        ;;; Start an HTTP/HTTPS request subject to `NetPolicy` (returns `HttpReqId.invalid` if quota exceeded).
+        httpRequest = fun
+            self: ptr $Rs Self
+            method: U32
+            url: str $Ru
+            headers_kv: str $Rh
+            body: str $Rb
+        -> ty/HttpReqId with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/Read Rh
+            /mem/Read Rb
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            net/Dns
+            crypto/Random
+            /fs/FsRead R
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+        ].
+            when self.activeHttpCount () >= self.policy.max_inflight_http.
+                return ty/HttpReqId.invalid
+
+            rid = ty/HttpReqId self.next_http_id
+            self.next_http_id <- self.next_http_id + 1
+            slot = local (HttpSlot R){ .active = true, .id = rid, .poll_status = .pending }
+            unwind defer slot.body.deinit ()
+
+            unless self.policy.checkHttpUrl url.
+                slot.poll_status <- .denied
+                self.http_slots.append slot
+                return rid
+
+            parsed_opt : opt (http/Uri Ru) = (http/parseUri url) catch null
+            parsed = parsed_opt orelse do
+                slot.poll_status <- .failed
+                self.http_slots.append slot
+                return rid
+            unless self.checkDnsSsrf parsed.host.
+                slot.poll_status <- .denied
+                self.http_slots.append slot
+                return rid
+
+            hdrs = local (http/Headers R).empty
+            defer hdrs.deinit ()
+            (parseExtraHeaders R headers_kv @hdrs) catch ()
+            resp_opt : opt (http/Response R) = (self.http_client.send (methodFromU32 method) url (@hdrs) body) catch null
+            match resp_opt.
+                val resp => do
+                    rl = local resp
+                    slot.http_status <- U32 rl.status
+                    slot.body <- rl.body
+                    rl.headers.deinit ()
+                    slot.poll_status <- .done
+                null => slot.poll_status <- .failed
+            self.http_slots.append slot
+            rid
+
+        ;;; Poll the status of an HTTP request (`0=pending, 1=done, -1=failed, -2=denied`).
+        httpPoll = fun self: ptr $Rs Self, req: ty/HttpReqId -> I32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.http_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == req.
+                    return sl[i].poll_status.toI32 ()
+                i <- i + 1
+            (ty/HttpPollStatus .failed).toI32 ()
+
+        ;;; Return the HTTP status code of a completed request (or `0` if not done).
+        httpStatus = fun self: ptr $Rs Self, req: ty/HttpReqId -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.http_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == req. return sl[i].http_status
+                i <- i + 1
+            0
+
+        ;;; Return the buffered response body length of a completed request.
+        httpBodyLen = fun self: ptr $Rs Self, req: ty/HttpReqId -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.http_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == req.
+                    return /instr/castWrap U32 (sl[i].body.len ())
+                i <- i + 1
+            0
+
+        ;;; Copy a slice of the completed response body starting at `offset` into `dst`, returning bytes copied.
+        httpReadBody = fun
+            self: ptr $Rs Self
+            req: ty/HttpReqId
+            offset: U32
+            dst: str $Rd
+        -> U32 with [/mem/Read Rs, /mem/Read R, /mem/Write Rd].
+            sl = self.http_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == req.
+                    b = sl[i].body.slice ()
+                    off = USize offset
+                    when off >= b.len. return 0
+                    take = /math/min (b.len - off) dst.len
+                    when take > 0. /mem/move dst[0 ..< take] b[off ..< off + take]
+                    return /instr/castWrap U32 take
+                i <- i + 1
+            0
+
+        ;;; Release an HTTP request handle and its buffered response body.
+        httpClose = fun self: ptr $Rs Self, req: ty/HttpReqId -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            sl = self.http_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == req.
+                    sl[i].active <- false
+                    sl[i].body.deinit ()
+                    sl[i].body <- (/mem/ArrayList R U8).empty
+                    return
+                i <- i + 1
+
+        ;;; Connect a managed WebSocket (`ws://`/`wss://`) subject to `NetPolicy`.
+        wsConnect = fun self: ptr $Rs Self, url: str $Ru -> ty/WsId with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            net/Dns
+            crypto/Random
+            /fs/FsRead R
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+        ].
+            when self.activeWsCount () >= self.policy.max_open_ws. return ty/WsId.invalid
+            unless self.policy.checkWsUrl url. return ty/WsId.invalid
+            parsed = (http/parseUri url) catch return ty/WsId.invalid
+            unless self.checkDnsSsrf parsed.host. return ty/WsId.invalid
+
+            conn_opt : opt (ws/WebSocket R) = ((ws/WebSocket R).connect (@self.http_client) url) catch null
+            conn = conn_opt orelse return ty/WsId.invalid
+            wid = ty/WsId self.next_ws_id
+            self.next_ws_id <- self.next_ws_id + 1
+            self.ws_slots.append (WsSlot R){
+                .active = true
+                .id = wid
+                .state = .open
+                .conn = conn
+            }
+            wid
+
+        ;;; Return the connection state (`WsState.toU32`) of `ws_id`.
+        wsState = fun self: ptr $Rs Self, ws_id: ty/WsId -> U32 with [/mem/Read Rs, /mem/Read R].
+            sl = self.ws_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == ws_id. return sl[i].state.toU32 ()
+                i <- i + 1
+            (ty/WsState .closed).toU32 ()
+
+        ;;; Send a UTF-8 text message on `ws_id`.
+        wsSendText = fun self: ptr $Rs Self, ws_id: ty/WsId, text: str $Rt -> Bool with [
+            /mem/Read Rs
+            /mem/Read Rt
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+        ].
+            when text.len > self.policy.max_message_bytes. return false
+            sl = self.ws_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == ws_id and sl[i].state == .open.
+                    when sl[i].conn is val c.
+                        cl = local c
+                        ok = local true
+                        (cl.sendText text) catch do ok <- false
+                        sl[i].conn <- cl
+                        unless ok. sl[i].state <- .failed
+                        return ok
+                i <- i + 1
+            false
+
+        ;;; Send a binary message on `ws_id`.
+        wsSendBinary = fun self: ptr $Rs Self, ws_id: ty/WsId, data: str $Rd -> Bool with [
+            /mem/Read Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+        ].
+            when data.len > self.policy.max_message_bytes. return false
+            sl = self.ws_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == ws_id and sl[i].state == .open.
+                    when sl[i].conn is val c.
+                        cl = local c
+                        ok = local true
+                        (cl.sendBinary data) catch do ok <- false
+                        sl[i].conn <- cl
+                        unless ok. sl[i].state <- .failed
+                        return ok
+                i <- i + 1
+            false
+
+        ;;; Return the byte length of the next queued WebSocket message on `ws_id`, or `-1` if empty.
+        wsPeekLen = fun self: ptr $Rs Self, ws_id: ty/WsId -> I32 with [/mem/Read Rs, /mem/Read R].
+            sl = self.ws_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == ws_id.
+                    when sl[i].inbox.len () == 0. return -1
+                    return /instr/castWrap I32 ((sl[i].inbox.slice ())[0].data.len ())
+                i <- i + 1
+            -1
+
+        ;;; Return `true` when the front queued message on `ws_id` is a UTF-8 text message.
+        wsPeekIsText = fun self: ptr $Rs Self, ws_id: ty/WsId -> Bool with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.ws_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == ws_id and sl[i].inbox.len () > 0.
+                    return (sl[i].inbox.slice ())[0].is_text
+                i <- i + 1
+            false
+
+        ;;; Pop the front queued WebSocket message on `ws_id` into `dst`, returning bytes written.
+        wsPop = fun self: ptr $Rs Self, ws_id: ty/WsId, dst: str $Rd -> U32 with [
+            /mem/Read Rs
+            /mem/Write Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            sl = self.ws_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == ws_id and sl[i].inbox.len () > 0.
+                    msl = sl[i].inbox.slice ()
+                    m = local msl[0]
+                    k = local USize 1
+                    while k < msl.len.
+                        msl[k - 1] <- msl[k]
+                        k <- k + 1
+                    _ = sl[i].inbox.pop ()
+                    d = m.data.slice ()
+                    take = /math/min d.len dst.len
+                    when take > 0. /mem/move dst[0 ..< take] d[0 ..< take]
+                    m.data.deinit ()
+                    return /instr/castWrap U32 take
+                i <- i + 1
+            0
+
+        ;;; Close a WebSocket connection and release its buffers.
+        wsClose = fun self: ptr $Rs Self, ws_id: ty/WsId, code: U32, reason: str $Rr -> () with [
+            /mem/Read Rs
+            /mem/Read Rr
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+        ].
+            sl = self.ws_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == ws_id.
+                    when sl[i].conn is val c.
+                        cl = local c
+                        (cl.close (/instr/castWrap U16 code) reason) catch ()
+                        cl.deinit ()
+                        sl[i].conn <- null
+                    sl[i].state <- .closed
+                    sl[i].active <- false
+                    return
+                i <- i + 1
+
+        ;;; Connect a UDP game channel peer to `(host, port)` subject to `NetPolicy`.
+        udpConnect = fun self: ptr $Rs Self, host: str $Rh, port: U32, now_ms: U64 = 0 -> ty/PeerId with [
+            /mem/ReadWrite Rs
+            /mem/Read Rh
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            net/Dns
+            /ctrl/Err
+        ].
+            when port == 0 or port > 65535. return ty/PeerId.invalid
+            p16 = /instr/castWrap U16 port
+            when self.activeUdpCount () >= self.policy.max_udp_peers. return ty/PeerId.invalid
+            unless self.policy.checkUdpEndpoint host p16. return ty/PeerId.invalid
+            addrs_opt : opt (/mem/ArrayList R net/IpAddr) = (net/resolveHost R host) catch null
+            addrs = local addrs_opt orelse return ty/PeerId.invalid
+            defer addrs.deinit ()
+            asl = addrs.slice ()
+            when asl.len == 0. return ty/PeerId.invalid
+            unless self.policy.checkResolvedIp asl[0]. return ty/PeerId.invalid
+
+            sa = net/SocketAddr{ .ip = asl[0], .port = p16 }
+            peer_opt : opt (ch/UdpChannelPeer R) = ((ch/UdpChannelPeer R).connect sa self.channel_cfg now_ms) catch null
+            peer = peer_opt orelse return ty/PeerId.invalid
+            pid = ty/PeerId self.next_peer_id
+            self.next_peer_id <- self.next_peer_id + 1
+            self.udp_slots.append (UdpPeerSlot R){ .active = true, .id = pid, .peer = peer }
+            pid
+
+        ;;; Drive timers and receive queues for all connected UDP peers at `now_ms`.
+        tick = fun self: ptr $Rs Self, now_ms: U64 -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            sl = self.udp_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active, sl[i].peer is val p.
+                    pl = local p
+                    (pl.tick now_ms) catch ()
+                    loop do
+                        m_opt = pl.pollMessage ()
+                        m = m_opt orelse break
+                        (sl[i].inbox.append m) catch do
+                            ml = local m
+                            ml.deinit ()
+                            break
+                    sl[i].peer <- pl
+                i <- i + 1
+
+        ;;; Return connection state (`PeerState.toU32`) of `peer_id`.
+        udpState = fun self: ptr $Rs Self, peer_id: ty/PeerId -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == peer_id, sl[i].peer is val p.
+                    return p.session.state.toU32 ()
+                i <- i + 1
+            (ty/PeerState .disconnected).toU32 ()
+
+        ;;; Send a payload over `peer_id` on `channel` with delivery `mode`.
+        udpSend = fun
+            self: ptr $Rs Self
+            peer_id: ty/PeerId
+            channel: U32
+            mode: U32
+            data: str $Rd
+            now_ms: U64 = 0
+        -> Bool with [
+            /mem/Read Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            when data.len > self.policy.max_message_bytes. return false
+            sl = self.udp_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == peer_id, sl[i].peer is val p.
+                    pl = local p
+                    ok = local true
+                    (pl.send (/instr/castWrap U8 channel) (ty/DeliveryMode.fromU8 (/instr/castWrap U8 mode)) data now_ms) catch do
+                        ok <- false
+                    sl[i].peer <- pl
+                    return ok
+                i <- i + 1
+            false
+
+        ;;; Return byte length of next queued UDP message on `peer_id`, or `-1` if empty.
+        udpPeekLen = fun self: ptr $Rs Self, peer_id: ty/PeerId -> I32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == peer_id.
+                    when sl[i].inbox.len () == 0. return -1
+                    return /instr/castWrap I32 ((sl[i].inbox.slice ())[0].payload.len ())
+                i <- i + 1
+            -1
+
+        ;;; Return logical channel index of the front queued UDP message on `peer_id`.
+        udpPeekChannel = fun self: ptr $Rs Self, peer_id: ty/PeerId -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == peer_id and sl[i].inbox.len () > 0.
+                    return U32 ((sl[i].inbox.slice ())[0].channel)
+                i <- i + 1
+            0
+
+        ;;; Pop the front queued UDP message on `peer_id` into `dst`, returning bytes written.
+        udpPop = fun self: ptr $Rs Self, peer_id: ty/PeerId, dst: str $Rd -> U32 with [
+            /mem/Read Rs
+            /mem/Write Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            sl = self.udp_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == peer_id and sl[i].inbox.len () > 0.
+                    isl = sl[i].inbox.slice ()
+                    m = local isl[0]
+                    k = local USize 1
+                    while k < isl.len.
+                        isl[k - 1] <- isl[k]
+                        k <- k + 1
+                    _ = sl[i].inbox.pop ()
+                    d = m.payload.slice ()
+                    take = /math/min d.len dst.len
+                    when take > 0. /mem/move dst[0 ..< take] d[0 ..< take]
+                    m.deinit ()
+                    return /instr/castWrap U32 take
+                i <- i + 1
+            0
+
+        ;;; Return latest smoothed RTT in milliseconds for `peer_id`.
+        udpRttMs = fun self: ptr $Rs Self, peer_id: ty/PeerId -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == peer_id, sl[i].peer is val p.
+                    return p.session.stats.srtt_ms
+                i <- i + 1
+            0
+
+        ;;; Return estimated packet loss rate in per-mille (`0..1000`) for `peer_id`.
+        udpLossPermille = fun self: ptr $Rs Self, peer_id: ty/PeerId -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == peer_id, sl[i].peer is val p.
+                    return p.session.stats.loss_permille
+                i <- i + 1
+            0
+
+        ;;; Disconnect and release `peer_id`.
+        udpClose = fun self: ptr $Rs Self, peer_id: ty/PeerId, now_ms: U64 = 0 -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            sl = self.udp_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == peer_id.
+                    when sl[i].peer is val p.
+                        pl = local p
+                        pl.disconnect now_ms
+                        pl.deinit ()
+                        sl[i].peer <- null
+                    sl[i].active <- false
+                    return
+                i <- i + 1

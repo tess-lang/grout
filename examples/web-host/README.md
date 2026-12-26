@@ -14,9 +14,15 @@ Demonstrates portable Layer 2 Tess mods—[demo_mod.tess](demo_mod.tess) (ECS wa
 # Run headless Node.js smoke tests (native parity + tess.abi + tess.shaders -> naga-wasm WGSL)
 (cd grout && tess build test-web-host)
 
-# Serve locally and open in a WebGPU browser (Chrome / Edge)
-node grout/examples/web-host/serve.mjs
+# Serve locally with pure-Tess HTTP/1.1 + WebSocket server and open in a WebGPU browser
+(cd grout && ./tess-out/bin/grout-web-serve --port 8080)
+# Or run directly: (cd grout && tess run examples/web-host/serve.tess)
 ```
+
+Endpoints exposed by [serve.tess](serve.tess):
+- `GET /` — Wave, Slate UI, Audio, Image, glTF, and Networking (`"grout.net"`) demos
+- `GET /api/ping` — JSON health check (`{"ok":true,"server":"tess-http"}`)
+- `WS /ws/echo` — RFC 6455 WebSocket text/binary echo endpoint
 
 Then open `http://127.0.0.1:8080/` (Wave demo) or `http://127.0.0.1:8080/?mode=ui` (Slate SDF UI demo) in a WebGPU-capable browser.
 

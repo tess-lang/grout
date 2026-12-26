@@ -1,0 +1,34 @@
+;;; Portable Layer 2 networking subsystem (`/grout/net`): capability-sandboxed `"grout.net"`
+;;; HTTP/WebSocket/UDP boundary effect, `NetPolicy` SSRF guard, and reliable/unreliable UDP game channels.
+
+public types = ~/net/types
+public policy = ~/net/policy
+public channel = ~/net/channel
+public engine = ~/net/engine
+public contract = ~/net/contract
+
+public HttpReqId = types/HttpReqId
+public WsId = types/WsId
+public PeerId = types/PeerId
+public DeliveryMode = types/DeliveryMode
+public HttpPollStatus = types/HttpPollStatus
+public WsState = types/WsState
+public PeerState = types/PeerState
+public PeerStats = types/PeerStats
+public ChannelConfig = types/ChannelConfig
+public ChannelMessage = types/ChannelMessage
+
+public hostMatchesPattern = policy/hostMatchesPattern
+public NetPolicy = policy/NetPolicy
+
+public PeerSession = channel/PeerSession
+public UdpChannelPeer = channel/UdpChannelPeer
+public UdpChannelServer = channel/UdpChannelServer
+
+public NetEngine = engine/NetEngine
+
+public GroutNet = contract/GroutNet
+public httpGet = contract/httpGet
+public httpPost = contract/httpPost
+public sendChannel = contract/sendChannel
+public runWithNetEngine = contract/runWithNetEngine

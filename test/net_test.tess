@@ -1,0 +1,216 @@
+;;; Tests for Layer 2 `/grout/net`: `NetPolicy` SSRF/allowlist guard, reliable/unreliable UDP
+;;; game channels under loss/reorder/duplication in `MemoryNet`, and `"grout.net"` engine dispatch.
+
+GNet = ~/net
+net = /net
+http = /http
+
+private withTestHeap = fun
+    body: fun R: Region -> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err]
+-> () with [/mem/ReadWrite 'Shared, /host/Interop, /ctrl/Err].
+    if /comptime/targetArch == .wasm32.
+        wa = local /mem/WasmAllocator{}
+        wa.run fun. body 'Shared
+    else
+        (/mem/systemAllocator 'Shared).run fun. body 'Shared
+
+test net_policy_allowlist_and_ssrf_defense = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withTestHeap fun R.
+        ;; Deny-all policy rejects everything.
+        deny = local (GNet/NetPolicy R).denyAll ()
+        defer deny.deinit ()
+        /testing/expect. not deny.checkHttpUrl "https://example.com/"
+        /testing/expect. not deny.checkWsUrl "wss://example.com/ws"
+        /testing/expect. not deny.checkUdpEndpoint "example.com" 7777
+
+        ;; Standard HTTPS/WSS policy with wildcard host allowlist blocks plaintext and SSRF private IPs.
+        pol = local (GNet/NetPolicy R).init ()
+        defer pol.deinit ()
+        pol.allowHost "*.example.com"
+        pol.allowHost "api.tess-lang.dev"
+        /testing/expect. pol.checkHttpUrl "https://cdn.example.com/asset.bin"
+        /testing/expect. pol.checkHttpUrl "https://api.tess-lang.dev/v1"
+        /testing/expect. pol.checkWsUrl "wss://chat.example.com/live"
+        ;; Plaintext http:// and ws:// rejected by default.
+        /testing/expect. not pol.checkHttpUrl "http://cdn.example.com/asset.bin"
+        /testing/expect. not pol.checkWsUrl "ws://chat.example.com/live"
+        ;; Unlisted hosts rejected.
+        /testing/expect. not pol.checkHttpUrl "https://evil.org/exfil"
+        /testing/expect. not pol.checkHttpUrl "https://example.com/"
+
+        ;; Post-DNS SSRF IP filter denies loopback, private RFC 1918, cloud metadata, and IPv6 ULA/loopback.
+        /testing/expect. not pol.checkResolvedIp (.v4 (net/IpV4.init 127 0 0 1))
+        /testing/expect. not pol.checkResolvedIp (.v4 (net/IpV4.init 10 0 0 5))
+        /testing/expect. not pol.checkResolvedIp (.v4 (net/IpV4.init 169 254 169 254))
+        /testing/expect. not pol.checkResolvedIp (.v4 (net/IpV4.init 192 168 1 1))
+        /testing/expect. not pol.checkResolvedIp (.v6 net/IpV6.localhost)
+        /testing/expect. pol.checkResolvedIp (.v4 (net/IpV4.init 93 184 216 34))
+
+        ;; Localhost dev policy permits loopback explicitly.
+        dev = local (GNet/NetPolicy R).localhostDev ()
+        defer dev.deinit ()
+        /testing/expect. dev.checkHttpUrl "http://127.0.0.1:8080/ping"
+        /testing/expect. dev.checkWsUrl "ws://localhost:8080/ws"
+        /testing/expect. dev.checkUdpEndpoint "127.0.0.1" 9000
+        /testing/expect. not dev.checkHttpUrl "https://example.com/"
+
+test udp_channel_reliable_ordered_and_fragmentation_under_loss = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withTestHeap fun R.
+        ;; Deterministic simulated lossy network: 15% drop, 10% reorder, 5% duplicate.
+        sim = local (net/MemoryNet R).withSim net/NetSimConfig{
+            .seed = 0x1234_5678_9ABC_DEF0
+            .drop_permille = 150
+            .duplicate_permille = 50
+            .reorder_permille = 100
+        }
+        defer sim.deinit ()
+
+        sim.run R fun.
+            cfg = GNet/ChannelConfig{
+                .mtu = 1200
+                .heartbeat_ms = 50
+                .idle_timeout_ms = 30000
+                .rate_bytes_per_sec = 0
+            }
+            srv = local (GNet/UdpChannelServer R).bind (net/SocketAddr.localhostV4 9000) cfg
+            defer srv.deinit ()
+            srv_addr = srv.localAddr ()
+
+            cli = local (GNet/UdpChannelPeer R).connect srv_addr cfg 0
+            defer cli.deinit ()
+
+            ;; Drive 3-way stateless-cookie handshake under simulated loss.
+            now = local U64 0
+            while cli.state () != .connected and now < 5000.
+                cli.tick now
+                srv.tick now
+                now <- now + 25
+            /testing/expect. cli.state () == .connected
+            /testing/expect. srv.connectedCount () == 1
+
+            ;; Send 10 ordered reliable messages + 1 multi-fragment 3.5 KiB reliable message.
+            mi = local U32 0
+            while mi < 10.
+                mbuf = local [U8 0] ** 32
+                ms = /io/bufFmt mbuf[..] "msg-{}" mi
+                cli.send 1 .reliable_ordered ms now
+                mi <- mi + 1
+
+            big = local (/mem/ArrayList R U8).empty
+            defer big.deinit ()
+            bi = local USize 0
+            while bi < 3500.
+                big.append (/instr/castWrap U8 ((bi * 31 + 7) band 0xFF))
+                bi <- bi + 1
+            cli.send 2 .reliable_ordered (big.slice ()) now
+
+            ;; Pump ticks until server receives all 10 ordered messages on channel 1 + 1 fragmented message on channel 2.
+            got_ordered = local U32 0
+            got_big = local false
+            steps = local U32 0
+            while (got_ordered < 10 or not got_big) and steps < 400.
+                cli.tick now
+                srv.tick now
+                loop do
+                    m_opt = srv.pollMessage ()
+                    m = local m_opt orelse break
+                    defer m.deinit ()
+                    if m.channel == 1.
+                        ebuf = local [U8 0] ** 32
+                        want = /io/bufFmt ebuf[..] "msg-{}" got_ordered
+                        /testing/expect. /str/eql (m.data ()) want
+                        got_ordered <- got_ordered + 1
+                    else when m.channel == 2.
+                        /testing/expect. /mem/eql (m.data ()) (big.slice ())
+                        got_big <- true
+                now <- now + 25
+                steps <- steps + 1
+
+            /testing/expect. got_ordered == 10
+            /testing/expect. got_big
+
+            ;; Server echoes one reliable message back to client.
+            srv.sendTo (GNet/PeerId 1) 0 .reliable_ordered "server-ack-ok" now
+            got_reply = local false
+            steps2 = local U32 0
+            while not got_reply and steps2 < 200.
+                srv.tick now
+                cli.tick now
+                when cli.pollMessage () is val rm.
+                    rml = local rm
+                    defer rml.deinit ()
+                    when /str/eql (rml.data ()) "server-ack-ok".
+                        got_reply <- true
+                now <- now + 25
+                steps2 <- steps2 + 1
+            /testing/expect. got_reply
+
+private SrvArg = struct {
+    .listen_fd: I32
+}
+
+private serveOnePing = fun arg: SrvArg -> () with /thread/ThreadEffects.
+    do
+        net/hostNet 'C fun.
+            srv = local (http/Server 'C){ .listener = (net/TcpListener 'C){ .handle = net/SocketHandle arg.listen_fd } }
+            srv.serveOne fun req, res.
+                if /str/eql (req.path ()) "/hello".
+                    res.sendText 200 "grout-net-ok"
+                else
+                    res.sendText 404 "nope"
+    where
+        /mem/systemAllocator 'C
+        /ctrl/Unwind _ => ()
+
+test grout_net_engine_and_boundary_effect_loopback = fun -> () with [
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    when /comptime/targetArch != .wasm32.
+        do
+            net/hostNet 'C fun.
+                net/hostDns fun.
+                    /crypto/hostRandom fun.
+                        srv = local (http/Server 'C).bind (net/SocketAddr.localhostV4 0)
+                        defer srv.close ()
+                        port = (srv.localAddr ()).port
+                        th = local /thread/spawn SrvArg{ .listen_fd = I32 srv.listener.handle } serveOnePing
+
+                        pol = (GNet/NetPolicy 'C).localhostDev ()
+                        eng = local (GNet/NetEngine 'C).init pol
+                        defer eng.deinit ()
+
+                        GNet/runWithNetEngine @eng fun.
+                            ;; Denied external host returns `.denied` (-2).
+                            bad_req = GNet/httpGet "https://blocked.example.org/secret"
+                            /testing/expect. GNet/GroutNet.httpPoll bad_req == (GNet/HttpPollStatus .denied).toI32 ()
+                            GNet/GroutNet.httpClose bad_req
+
+                            ;; Permitted localhost request succeeds.
+                            ubuf = local [U8 0] ** 128
+                            u = /io/bufFmt ubuf[..] "http://127.0.0.1:{}/hello" port
+                            req = GNet/httpGet u
+                            /testing/expect. GNet/GroutNet.httpPoll req == (GNet/HttpPollStatus .done).toI32 ()
+                            /testing/expect. GNet/GroutNet.httpStatus req == 200
+                            blen = GNet/GroutNet.httpBodyLen req
+                            /testing/expect. blen == 12
+                            dst = local [U8 0] ** 32
+                            got = GNet/GroutNet.httpReadBody req 0 dst[..]
+                            /testing/expect. got == 12
+                            /testing/expect. /str/eql dst[0 ..< USize got] "grout-net-ok"
+                            GNet/GroutNet.httpClose req
+
+                        _ = (th.join ()) catch ()
+        where
+            /mem/systemAllocator 'C
+            /fs/hostFsRead 'C
+            /time/host_wall_clock

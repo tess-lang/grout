@@ -1,0 +1,71 @@
+;;; Portable Layer 2 Wasm32 networking demo mod exercising the `"grout.net"` capability
+;;; (async HTTP `GET`, WebSocket echo, and reliable/unreliable UDP game channel calls).
+
+GNet = ~/net
+
+private mod_req_id = shared U32 0
+private mod_ws_id = shared U32 0
+private mod_peer_id = shared U32 0
+private mod_last_status = shared U32 0
+private mod_last_body_len = shared U32 0
+
+;;; Start an asynchronous HTTP `GET /api/ping` request via `"grout.net"`.
+public net_start_ping = fun -> U32 with [
+    GNet/GroutNet
+    /mem/ReadWrite 'Shared
+].
+    rid = GNet/httpGet "/api/ping"
+    mod_req_id <- rid.raw ()
+    rid.raw ()
+
+;;; Poll the in-flight ping request and cache its status and body length when done.
+public net_poll_ping = fun -> I32 with [
+    GNet/GroutNet
+    /mem/ReadWrite 'Shared
+].
+    rid = GNet/HttpReqId mod_req_id
+    st = GNet/GroutNet.httpPoll rid
+    when st == 1.
+        mod_last_status <- GNet/GroutNet.httpStatus rid
+        mod_last_body_len <- GNet/GroutNet.httpBodyLen rid
+    st
+
+;;; Return the HTTP status code of the last completed ping request.
+public net_last_status = fun -> U32 with [/mem/Read 'Shared].
+    mod_last_status
+
+;;; Return the body byte length of the last completed ping request.
+public net_last_body_len = fun -> U32 with [/mem/Read 'Shared].
+    mod_last_body_len
+
+;;; Open a WebSocket connection to `/ws/echo`.
+public net_ws_open = fun -> U32 with [
+    GNet/GroutNet
+    /mem/ReadWrite 'Shared
+].
+    wid = GNet/GroutNet.wsConnect "/ws/echo"
+    mod_ws_id <- wid.raw ()
+    wid.raw ()
+
+;;; Send a UTF-8 text greeting on the active WebSocket connection.
+public net_ws_send_hello = fun -> U32 with [
+    GNet/GroutNet
+    /mem/Read 'Shared
+].
+    if GNet/GroutNet.wsSendText (GNet/WsId mod_ws_id) "hello-from-wasm". 1 else 0
+
+;;; Initiate a reliable/unreliable UDP channel peer connection to `127.0.0.1:port`.
+public net_udp_connect = fun port: U32 -> U32 with [
+    GNet/GroutNet
+    /mem/ReadWrite 'Shared
+].
+    pid = GNet/GroutNet.udpConnect "127.0.0.1" port
+    mod_peer_id <- pid.raw ()
+    pid.raw ()
+
+;;; Send a reliable-ordered `"ping"` message on channel `0`.
+public net_udp_send_ping = fun -> U32 with [
+    GNet/GroutNet
+    /mem/Read 'Shared
+].
+    if GNet/sendChannel (GNet/PeerId mod_peer_id) 0 .reliable_ordered "ping". 1 else 0
