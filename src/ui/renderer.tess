@@ -502,16 +502,16 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
 
     private pushQuad = fun
         self: ptr $Rs Self
-        inst: ut/UiQuadInstance
+        inst: ptr $Ri ut/UiQuadInstance
         tex_id: U32
         sc_x: U32
         sc_y: U32
         sc_w: U32
         sc_h: U32
-    -> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    -> () with [/mem/ReadWrite Rs, /mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         when sc_w == 0 or sc_h == 0. return
         idx = /instr/castWrap U32 (self.instances.len ())
-        self.instances.append inst
+        self.instances.append inst.*
         blen = self.batches.len ()
         when blen > 0.
             bp = self.batches.getPtr (blen - 1) catch unreachable
@@ -743,14 +743,14 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                         expand = /math/max (rc.shadow_blur * 2.5) 2.0
                         sx = rc.bounds.x + rc.shadow_offset[0]
                         sy = rc.bounds.y + rc.shadow_offset[1]
-                        sq = ut/UiQuadInstance{
+                        sq = local ut/UiQuadInstance{
                             .rect = [sx - expand, sy - expand, rc.bounds.w + expand * 2.0, rc.bounds.h + expand * 2.0]
                             .uv = [sx, sy, rc.bounds.w, rc.bounds.h]
                             .fill = ColorVec rc.shadow_color
                             .corner_radii = ColorVec rc.corner_radii
                             .params = [0.0, rc.shadow_blur, 0.0, ut/kind_shadow]
                         }
-                        self.pushQuad sq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                        self.pushQuad @sq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
 
                     bl = rc.border_widths[0]
                     bt = rc.border_widths[1]
@@ -761,55 +761,60 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
 
                     when rc.fill[3] > 0.001 or (has_border and uniform_border).
                         bw = if has_border and uniform_border. bl else 0.0
-                        rq = ut/UiQuadInstance{
+                        rq = local ut/UiQuadInstance{
                             .rect = [rc.bounds.x, rc.bounds.y, rc.bounds.w, rc.bounds.h]
                             .fill = ColorVec rc.fill
                             .border_color = if bw > 0.0. ColorVec rc.border_color else [0.0, 0.0, 0.0, 0.0]
                             .corner_radii = ColorVec rc.corner_radii
                             .params = [bw, 0.0, 0.0, ut/kind_rect]
                         }
-                        self.pushQuad rq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                        self.pushQuad @rq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
 
                     ;; Emit individual crisp edge strips when border thicknesses differ per side.
                     when has_border and not uniform_border.
                         bc = ColorVec rc.border_color
                         when bl > 0.0.
-                            self.pushQuad ut/UiQuadInstance{
+                            bq = local ut/UiQuadInstance{
                                 .rect = [rc.bounds.x, rc.bounds.y, bl, rc.bounds.h]
                                 .fill = bc
                                 .params = [0.0, 0.0, 0.0, ut/kind_rect]
-                            } 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                            }
+                            self.pushQuad @bq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
                         when bt > 0.0.
-                            self.pushQuad ut/UiQuadInstance{
+                            bq = local ut/UiQuadInstance{
                                 .rect = [rc.bounds.x, rc.bounds.y, rc.bounds.w, bt]
                                 .fill = bc
                                 .params = [0.0, 0.0, 0.0, ut/kind_rect]
-                            } 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                            }
+                            self.pushQuad @bq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
                         when br > 0.0.
-                            self.pushQuad ut/UiQuadInstance{
+                            bq = local ut/UiQuadInstance{
                                 .rect = [rc.bounds.x + rc.bounds.w - br, rc.bounds.y, br, rc.bounds.h]
                                 .fill = bc
                                 .params = [0.0, 0.0, 0.0, ut/kind_rect]
-                            } 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                            }
+                            self.pushQuad @bq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
                         when bb > 0.0.
-                            self.pushQuad ut/UiQuadInstance{
+                            bq = local ut/UiQuadInstance{
                                 .rect = [rc.bounds.x, rc.bounds.y + rc.bounds.h - bb, rc.bounds.w, bb]
                                 .fill = bc
                                 .params = [0.0, 0.0, 0.0, ut/kind_rect]
-                            } 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                            }
+                            self.pushQuad @bq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
                 .image im => do
                     im_tex = if im.texture_id == 0. self.white_tex.raw () else im.texture_id
-                    iq = ut/UiQuadInstance{
+                    iq = local ut/UiQuadInstance{
                         .rect = [im.bounds.x, im.bounds.y, im.bounds.w, im.bounds.h]
                         .uv = im.uv
                         .fill = ColorVec im.tint
                         .corner_radii = ColorVec im.corner_radii
                         .params = [0.0, 0.0, 0.0, ut/kind_image]
                     }
-                    self.pushQuad iq im_tex sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                    self.pushQuad @iq im_tex sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
                 .glyph_run gr => do
                     pen_x = local gr.origin[0]
                     base_y = gr.origin[1]
+                    snapped_base_y = /math/round (base_y * eff_sf)
                     start = USize gr.glyph_offset
                     end_i = /math/min (start + USize gr.glyph_count) shaped_glyphs.len
                     col_v = ColorVec gr.color
@@ -830,7 +835,8 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                                 else
                                     pen_x + g.x_offset + /refl/convert F32 rg.entry.bearing_x * rg.px_scale
                                 qy = if snap_1to1.
-                                    (/math/round ((base_y - g.y_offset) * eff_sf) - /refl/convert F32 rg.entry.bearing_y) / eff_sf
+                                    base_y_px = if g.y_offset == 0.0. snapped_base_y else /math/round ((base_y - g.y_offset) * eff_sf)
+                                    (base_y_px - /refl/convert F32 rg.entry.bearing_y) / eff_sf
                                 else
                                     base_y - g.y_offset - /refl/convert F32 rg.entry.bearing_y * rg.px_scale
                                 gk = if rg.entry.is_color. ut/kind_color_glyph
@@ -847,13 +853,13 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                                     /math/clamp (0.75 / /math/max (4.0 * rg.px_scale * eff_sf) 1.0) 0.02 0.25
                                 else
                                     0.0
-                                gq = ut/UiQuadInstance{
+                                gq = local ut/UiQuadInstance{
                                     .rect = [qx, qy, qw, qh]
                                     .uv = guv
                                     .fill = col_v
                                     .params = [0.0, 0.0, sdf_soft, gk]
                                 }
-                                self.pushQuad gq gtex sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+                                self.pushQuad @gq gtex sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
                                 glyph_quads <- glyph_quads + 1
                         pen_x <- pen_x + g.x_advance
                         gi <- gi + 1
