@@ -1,0 +1,1021 @@
+;;; Pure-Tess freestanding glTF 2.0 JSON and GLB v2 binary container parser and validator.
+;;;
+;;; Supports embedded GLB BIN chunks, RFC 4648 `data:` URIs, external URI resolution callbacks,
+;;; strict index and node-graph acyclicity validation, and core Khronos extensions
+;;; (`KHR_texture_transform`, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, `KHR_texture_basisu`).
+
+gt = ~/gltf/types
+b64 = ~/gltf/base64
+scn = ~/gltf/scene
+
+;;; Return `true` when `bytes` begins with the 12-byte GLB v2 magic `"glTF"`.
+public isGlb = fun bytes: str $R -> Bool with [/mem/Read R].
+    bytes.len >= 12 and /bits/readLeU32 bytes 0 == gt/glb_magic
+
+private appendStr = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument R)
+    s: str $Rs
+-> gt/StrSpan with [/mem/ReadWrite Rd, /mem/ReadWrite R, /mem/Read Rs, /mem/Alloc R, /ctrl/Err].
+    when s.len == 0. return gt/StrSpan{}
+    start = /instr/castWrap U32 (doc.strings.len ())
+    doc.strings.appendSlice s
+    gt/StrSpan{ .start = start, .len = /instr/castWrap U32 s.len }
+
+private appendBin = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument R)
+    bytes: str $Rb
+-> gt/ByteSpan with [/mem/ReadWrite Rd, /mem/ReadWrite R, /mem/Read Rb, /mem/Alloc R, /ctrl/Err].
+    when bytes.len == 0. return gt/ByteSpan{}
+    start = /instr/castWrap U32 (doc.bin_data.len ())
+    doc.bin_data.appendSlice bytes
+    gt/ByteSpan{ .start = start, .len = /instr/castWrap U32 bytes.len }
+
+private optU32Field = fun
+    jdoc: ptr $Rj (/json/Document $R)
+    obj: /json/NodeId
+    key: str 'Constant
+-> opt U32 with [/mem/Read Rj, /mem/Read R, /ctrl/Err].
+    nid = jdoc.getField obj key orelse return null
+    v = jdoc.asU64 nid
+    /ctrl/assert 'InvalidGltf (v <= U64 0xFFFF_FFFF). "glTF integer field exceeds U32 range"
+    /instr/castWrap U32 v
+
+private optF32Field = fun
+    jdoc: ptr $Rj (/json/Document $R)
+    obj: /json/NodeId
+    key: str 'Constant
+    fallback: F32
+-> F32 with [/mem/Read Rj, /mem/Read R, /ctrl/Err].
+    nid = jdoc.getField obj key orelse return fallback
+    /refl/convert F32 (jdoc.asF64 nid)
+
+private optBoolField = fun
+    jdoc: ptr $Rj (/json/Document $R)
+    obj: /json/NodeId
+    key: str 'Constant
+    fallback: Bool
+-> Bool with [/mem/Read Rj, /mem/Read R, /ctrl/Err].
+    nid = jdoc.getField obj key orelse return fallback
+    jdoc.asBool nid
+
+private optStrSpan = fun
+    R: Region
+    jdoc: ptr $Rj (/json/Document $Rjdoc)
+    obj: /json/NodeId
+    key: str 'Constant
+    doc: ptr $Rd (gt/GltfDocument R)
+-> gt/StrSpan with [
+    /mem/Read Rj
+    /mem/Read Rjdoc
+    /mem/ReadWrite Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    nid = jdoc.getField obj key orelse return gt/StrSpan{}
+    appendStr R doc (jdoc.asStr nid)
+
+private readVec2Field = fun
+    jdoc: ptr $Rj (/json/Document $R)
+    obj: /json/NodeId
+    key: str 'Constant
+    fallback: /math/Vec2
+-> /math/Vec2 with [/mem/Read Rj, /mem/Read R, /ctrl/Err].
+    nid = jdoc.getField obj key orelse return fallback
+    /ctrl/assert 'InvalidGltf (jdoc.arrayLen nid == 2). "expected 2-element JSON array"
+    x = /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet nid 0))
+    y = /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet nid 1))
+    [x, y]
+
+private readVec3Field = fun
+    jdoc: ptr $Rj (/json/Document $R)
+    obj: /json/NodeId
+    key: str 'Constant
+    fallback: /math/Vec3
+-> /math/Vec3 with [/mem/Read Rj, /mem/Read R, /ctrl/Err].
+    nid = jdoc.getField obj key orelse return fallback
+    /ctrl/assert 'InvalidGltf (jdoc.arrayLen nid == 3). "expected 3-element JSON array"
+    x = /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet nid 0))
+    y = /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet nid 1))
+    z = /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet nid 2))
+    [x, y, z]
+
+private readVec4Field = fun
+    jdoc: ptr $Rj (/json/Document $R)
+    obj: /json/NodeId
+    key: str 'Constant
+    fallback: /math/Vec4
+-> /math/Vec4 with [/mem/Read Rj, /mem/Read R, /ctrl/Err].
+    nid = jdoc.getField obj key orelse return fallback
+    /ctrl/assert 'InvalidGltf (jdoc.arrayLen nid == 4). "expected 4-element JSON array"
+    x = /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet nid 0))
+    y = /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet nid 1))
+    z = /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet nid 2))
+    w = /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet nid 3))
+    [x, y, z, w]
+
+private parseFilterMode = fun code: U32 -> gt/FilterMode.
+    if code == 9728. .nearest
+    else if code == 9729. .linear
+    else if code == 9984. .nearest_mipmap_nearest
+    else if code == 9985. .linear_mipmap_nearest
+    else if code == 9986. .nearest_mipmap_linear
+    else if code == 9987. .linear_mipmap_linear
+    else .unspecified
+
+private parseWrapMode = fun code: U32 -> gt/WrapMode.
+    if code == 33071. .clamp_to_edge
+    else if code == 33648. .mirrored_repeat
+    else .repeat
+
+private parseSemantic = fun name: str $R -> gt/AttributeSemantic with [/mem/Read R].
+    if /mem/eql name "POSITION". .position
+    else if /mem/eql name "NORMAL". .normal
+    else if /mem/eql name "TANGENT". .tangent
+    else if /mem/eql name "TEXCOORD_0". .texcoord_0
+    else if /mem/eql name "TEXCOORD_1". .texcoord_1
+    else if /mem/eql name "COLOR_0". .color_0
+    else if /mem/eql name "JOINTS_0". .joints_0
+    else if /mem/eql name "WEIGHTS_0". .weights_0
+    else .custom
+
+private parseTextureInfo = fun
+    jdoc: ptr $Rj (/json/Document $R)
+    obj: /json/NodeId
+-> gt/TextureInfo with [/mem/Read Rj, /mem/Read R, /ctrl/Err].
+    idx = jdoc.requireU32 obj "index" "textureInfo missing required 'index'"
+    tc = optU32Field jdoc obj "texCoord" orelse U32 0
+    xf = local gt/TextureTransform{}
+    when jdoc.getField obj "extensions" is val exts.
+        when jdoc.getField exts "KHR_texture_transform" is val tt.
+            xf.present <- true
+            xf.offset <- readVec2Field jdoc tt "offset" [0.0, 0.0]
+            xf.rotation <- optF32Field jdoc tt "rotation" 0.0
+            xf.scale <- readVec2Field jdoc tt "scale" [1.0, 1.0]
+            xf.tex_coord <- optU32Field jdoc tt "texCoord"
+    gt/TextureInfo{
+        .index = idx
+        .tex_coord = match xf.tex_coord.
+            val ov => ov
+            null => tc
+        .transform = xf
+    }
+
+private validateDocument = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument R)
+-> () with [/mem/ReadWrite Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    n_bufs = doc.buffers.len ()
+    n_bvs = doc.buffer_views.len ()
+    n_accs = doc.accessors.len ()
+    n_samps = doc.samplers.len ()
+    n_imgs = doc.images.len ()
+    n_texs = doc.textures.len ()
+    n_mats = doc.materials.len ()
+    n_meshes = doc.meshes.len ()
+    n_cams = doc.cameras.len ()
+    n_nodes = doc.nodes.len ()
+    n_scenes = doc.scenes.len ()
+    n_skins = doc.skins.len ()
+    n_anims = doc.animations.len ()
+
+    when doc.default_scene is val ds.
+        /ctrl/assert 'InvalidGltf (USize ds < n_scenes). "default scene index out of bounds"
+
+    i = local USize 0
+    while i < n_bvs.
+        bv = doc.buffer_views.get i catch unreachable
+        /ctrl/assert 'InvalidGltf (USize bv.buffer < n_bufs). "bufferView.buffer index out of bounds"
+        i <- i + 1
+
+    i <- 0
+    while i < n_accs.
+        a = doc.accessors.get i catch unreachable
+        when a.buffer_view is val bv_idx.
+            /ctrl/assert 'InvalidGltf (USize bv_idx < n_bvs). "accessor.bufferView index out of bounds"
+        when a.sparse is val sp_idx.
+            sp = doc.sparse_accessors.get (USize sp_idx) catch unreachable
+            /ctrl/assert 'InvalidGltf (USize sp.indices_buffer_view < n_bvs).
+                "sparse.indices.bufferView index out of bounds"
+            /ctrl/assert 'InvalidGltf (USize sp.values_buffer_view < n_bvs).
+                "sparse.values.bufferView index out of bounds"
+        i <- i + 1
+
+    i <- 0
+    while i < n_imgs.
+        im = doc.images.get i catch unreachable
+        when im.buffer_view is val bv_idx.
+            /ctrl/assert 'InvalidGltf (USize bv_idx < n_bvs). "image.bufferView index out of bounds"
+        i <- i + 1
+
+    i <- 0
+    while i < n_texs.
+        t = doc.textures.get i catch unreachable
+        when t.sampler is val si.
+            /ctrl/assert 'InvalidGltf (USize si < n_samps). "texture.sampler index out of bounds"
+        when t.source is val ii.
+            /ctrl/assert 'InvalidGltf (USize ii < n_imgs). "texture.source index out of bounds"
+        when t.basisu_source is val bi.
+            /ctrl/assert 'InvalidGltf (USize bi < n_imgs). "KHR_texture_basisu source index out of bounds"
+        i <- i + 1
+
+    i <- 0
+    while i < n_mats.
+        m = doc.materials.get i catch unreachable
+        when m.pbr.base_color_texture is val ti.
+            /ctrl/assert 'InvalidGltf (USize ti.index < n_texs). "material baseColorTexture out of bounds"
+        when m.pbr.metallic_roughness_texture is val ti.
+            /ctrl/assert 'InvalidGltf (USize ti.index < n_texs). "material metallicRoughnessTexture out of bounds"
+        when m.normal_texture is val nt.
+            /ctrl/assert 'InvalidGltf (USize nt.info.index < n_texs). "material normalTexture out of bounds"
+        when m.occlusion_texture is val ot.
+            /ctrl/assert 'InvalidGltf (USize ot.info.index < n_texs). "material occlusionTexture out of bounds"
+        when m.emissive_texture is val et.
+            /ctrl/assert 'InvalidGltf (USize et.index < n_texs). "material emissiveTexture out of bounds"
+        i <- i + 1
+
+    i <- 0
+    while i < doc.primitives.len ().
+        p = doc.primitives.get i catch unreachable
+        when p.indices is val idx_acc.
+            /ctrl/assert 'InvalidGltf (USize idx_acc < n_accs). "primitive.indices accessor out of bounds"
+        when p.material is val mat_idx.
+            /ctrl/assert 'InvalidGltf (USize mat_idx < n_mats). "primitive.material out of bounds"
+        attrs = doc.primitiveAttrs p
+        ai = local USize 0
+        while ai < attrs.len.
+            /ctrl/assert 'InvalidGltf (USize attrs[ai].accessor < n_accs). "primitive attribute accessor out of bounds"
+            ai <- ai + 1
+        mts = doc.primitiveMorphTargets p
+        mi = local USize 0
+        while mi < mts.len.
+            ma = doc.morphTargetAttrs mts[mi]
+            mai = local USize 0
+            while mai < ma.len.
+                /ctrl/assert 'InvalidGltf (USize ma[mai].accessor < n_accs). "morph target accessor out of bounds"
+                mai <- mai + 1
+            mi <- mi + 1
+        i <- i + 1
+
+    ;; Validate nodes, populate unique parent links, and check for cycles using 3-color iterative DFS.
+    i <- 0
+    while i < n_nodes.
+        nd = doc.nodes.get i catch unreachable
+        when nd.mesh is val mi.
+            /ctrl/assert 'InvalidGltf (USize mi < n_meshes). "node.mesh out of bounds"
+        when nd.camera is val ci.
+            /ctrl/assert 'InvalidGltf (USize ci < n_cams). "node.camera out of bounds"
+        when nd.skin is val si.
+            /ctrl/assert 'InvalidGltf (USize si < n_skins). "node.skin out of bounds"
+        children = doc.nodeChildren nd
+        ci = local USize 0
+        while ci < children.len.
+            ch = USize children[ci]
+            /ctrl/assert 'InvalidGltf (ch < n_nodes). "node.children index out of bounds"
+            /ctrl/assert 'CyclicNodeGraph (ch != i). "node cannot be its own child"
+            cp = doc.nodes.getPtr ch catch unreachable
+            /ctrl/assert 'InvalidGltf (cp.parent == null). "glTF node has multiple parents"
+            cp.parent <- /instr/castWrap U32 i
+            ci <- ci + 1
+        i <- i + 1
+
+    when n_nodes > 0.
+        ;; 0 = unvisited, 1 = active on path, 2 = verified acyclic.
+        color = local (/mem/ArrayList R U8).empty
+        defer color.deinit ()
+        color.resizeFill n_nodes 0
+        col = color.slice ()
+        start = local USize 0
+        while start < n_nodes.
+            when col[start] == 0.
+                cur = local (opt USize) start
+                while cur is val u.
+                    when col[u] == 1.
+                        /ctrl/fail 'CyclicNodeGraph "glTF node hierarchy contains a cycle"
+                    when col[u] == 2. break
+                    col[u] <- 1
+                    nd = doc.nodes.get u catch unreachable
+                    cur <- match nd.parent.
+                        val p => USize p
+                        null => null
+                cur2 = local (opt USize) start
+                while cur2 is val u, col[u] == 1.
+                    col[u] <- 2
+                    nd = doc.nodes.get u catch unreachable
+                    cur2 <- match nd.parent.
+                        val p => USize p
+                        null => null
+            start <- start + 1
+
+    i <- 0
+    while i < n_scenes.
+        roots = doc.sceneNodes (/instr/castWrap U32 i)
+        ri = local USize 0
+        while ri < roots.len.
+            /ctrl/assert 'InvalidGltf (USize roots[ri] < n_nodes). "scene root node index out of bounds"
+            ri <- ri + 1
+        i <- i + 1
+
+    i <- 0
+    while i < n_skins.
+        sk = doc.skins.get i catch unreachable
+        when sk.inverse_bind_matrices is val ibm.
+            /ctrl/assert 'InvalidGltf (USize ibm < n_accs). "skin.inverseBindMatrices out of bounds"
+        when sk.skeleton is val skel.
+            /ctrl/assert 'InvalidGltf (USize skel < n_nodes). "skin.skeleton out of bounds"
+        js = doc.skinJoints (/instr/castWrap U32 i)
+        ji = local USize 0
+        while ji < js.len.
+            /ctrl/assert 'InvalidGltf (USize js[ji] < n_nodes). "skin.joints node index out of bounds"
+            ji <- ji + 1
+        i <- i + 1
+
+    i <- 0
+    while i < n_anims.
+        samps = doc.animationSamplers (/instr/castWrap U32 i)
+        si = local USize 0
+        while si < samps.len.
+            /ctrl/assert 'InvalidGltf (USize samps[si].input < n_accs). "animation sampler input out of bounds"
+            /ctrl/assert 'InvalidGltf (USize samps[si].output < n_accs). "animation sampler output out of bounds"
+            si <- si + 1
+        chs = doc.animationChannels (/instr/castWrap U32 i)
+        ci = local USize 0
+        while ci < chs.len.
+            /ctrl/assert 'InvalidGltf (USize chs[ci].sampler < samps.len). "animation channel sampler out of bounds"
+            when chs[ci].target_node is val tn.
+                /ctrl/assert 'InvalidGltf (USize tn < n_nodes). "animation channel target node out of bounds"
+            ci <- ci + 1
+        i <- i + 1
+
+private parseJsonDoc = fun
+    R: Region
+    json_bytes: str $Rj
+    glb_bin: opt str $Rb
+    resolver: fun uri: str R -> opt (/mem/ArrayList R U8)
+        with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...$Rest]
+-> gt/GltfDocument R with [
+    /mem/Read Rj
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+    ...Rest
+].
+    jdoc = local /json/parse R json_bytes
+    defer jdoc.deinit ()
+    root = jdoc.root ()
+    /ctrl/assert 'InvalidGltf (jdoc.kind root == .object). "glTF root JSON value must be an object"
+
+    doc = local (gt/GltfDocument R).empty
+    unwind defer doc.deinit ()
+
+    ;; Required `asset` object and glTF 2.x version check.
+    asset_obj = jdoc.requireField root "asset" "glTF missing required 'asset' object"
+    ver_str = jdoc.requireStr asset_obj "version" "glTF asset missing required 'version'"
+    /ctrl/assert 'UnsupportedVersion (ver_str.len >= 2 and ver_str[0] == '2' and ver_str[1] == '.').
+        "only glTF 2.x assets are supported"
+    doc.asset_version <- appendStr R @doc ver_str
+    doc.asset_generator <- optStrSpan R @jdoc asset_obj "generator" @doc
+    doc.asset_copyright <- optStrSpan R @jdoc asset_obj "copyright" @doc
+    doc.default_scene <- optU32Field @jdoc root "scene"
+
+    when jdoc.getField root "extensionsUsed" is val eu.
+        n = jdoc.arrayLen eu
+        i = local USize 0
+        while i < n.
+            doc.extensions_used.append (appendStr R @doc (jdoc.asStr (jdoc.arrayGet eu i)))
+            i <- i + 1
+
+    when jdoc.getField root "extensionsRequired" is val er.
+        n = jdoc.arrayLen er
+        i = local USize 0
+        while i < n.
+            doc.extensions_required.append (appendStr R @doc (jdoc.asStr (jdoc.arrayGet er i)))
+            i <- i + 1
+
+    ;; Buffers.
+    when jdoc.getField root "buffers" is val bufs.
+        n = jdoc.arrayLen bufs
+        doc.buffers.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            bobj = jdoc.arrayGet bufs i
+            blen = jdoc.requireU32 bobj "byteLength" "buffer missing required 'byteLength'"
+            bname = optStrSpan R @jdoc bobj "name" @doc
+            buri_span = optStrSpan R @jdoc bobj "uri" @doc
+            bdata = local gt/ByteSpan{}
+            bresolved = local false
+
+            if buri_span.len == 0.
+                when i == 0, glb_bin is val bin_sl.
+                    /ctrl/assert 'InvalidGlb (bin_sl.len >= USize blen). "GLB BIN chunk shorter than buffer[0].byteLength"
+                    bdata <- appendBin R @doc bin_sl[0 ..< USize blen]
+                    bresolved <- true
+            else
+                uri_s = doc.strSlice buri_span
+                if b64/isDataUri uri_s.
+                    start_off = /instr/castWrap U32 (doc.bin_data.len ())
+                    _ = b64/decodeDataUriInto R uri_s @doc.bin_data
+                    dec_len = /instr/castWrap U32 (doc.bin_data.len ()) - start_off
+                    /ctrl/assert 'InvalidGltf (dec_len >= blen). "decoded buffer data: URI shorter than byteLength"
+                    bdata <- gt/ByteSpan{ .start = start_off, .len = blen }
+                    bresolved <- true
+                else
+                    when resolver uri_s is val tmp_in.
+                        tmp = local tmp_in
+                        defer tmp.deinit ()
+                        /ctrl/assert 'InvalidGltf (tmp.len () >= USize blen).
+                            "resolved external buffer shorter than byteLength"
+                        bdata <- appendBin R @doc (tmp.slice ())[0 ..< USize blen]
+                        bresolved <- true
+
+            doc.buffers.append gt/Buffer{
+                .name = bname
+                .uri = buri_span
+                .byte_length = blen
+                .data = bdata
+                .resolved = bresolved
+            }
+            i <- i + 1
+
+    ;; BufferViews.
+    when jdoc.getField root "bufferViews" is val bvs.
+        n = jdoc.arrayLen bvs
+        doc.buffer_views.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet bvs i
+            buf_i = jdoc.requireU32 obj "buffer" "bufferView missing required 'buffer'"
+            boff = optU32Field @jdoc obj "byteOffset" orelse U32 0
+            blen = jdoc.requireU32 obj "byteLength" "bufferView missing required 'byteLength'"
+            bstr = optU32Field @jdoc obj "byteStride" orelse U32 0
+            tgt_u = optU32Field @jdoc obj "target" orelse U32 0
+            tgt: gt/BufferTarget = if tgt_u == 34962. .array_buffer
+                else if tgt_u == 34963. .element_array_buffer
+                else .none
+            doc.buffer_views.append gt/BufferView{
+                .name = optStrSpan R @jdoc obj "name" @doc
+                .buffer = buf_i
+                .byte_offset = boff
+                .byte_length = blen
+                .byte_stride = bstr
+                .target = tgt
+            }
+            i <- i + 1
+
+    ;; Accessors (including optional `sparse` override).
+    when jdoc.getField root "accessors" is val accs.
+        n = jdoc.arrayLen accs
+        doc.accessors.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet accs i
+            ct_u = jdoc.requireU32 obj "componentType" "accessor missing required 'componentType'"
+            ct = gt/componentTypeFromU32 ct_u orelse /ctrl/fail 'InvalidGltf "unsupported accessor componentType"
+            cnt = jdoc.requireU32 obj "count" "accessor missing required 'count'"
+            at_str = jdoc.requireStr obj "type" "accessor missing required 'type'"
+            at = gt/accessorTypeFromStr at_str orelse /ctrl/fail 'InvalidGltf "unsupported accessor type"
+            boff = optU32Field @jdoc obj "byteOffset" orelse U32 0
+            norm = optBoolField @jdoc obj "normalized" false
+            bv_opt = optU32Field @jdoc obj "bufferView"
+
+            sp_opt = local (opt U32) null
+            when jdoc.getField obj "sparse" is val sp_obj.
+                sp_cnt = jdoc.requireU32 sp_obj "count" "sparse accessor missing 'count'"
+                ind_obj = jdoc.requireField sp_obj "indices" "sparse accessor missing 'indices'"
+                ind_bv = jdoc.requireU32 ind_obj "bufferView" "sparse.indices missing 'bufferView'"
+                ind_off = optU32Field @jdoc ind_obj "byteOffset" orelse U32 0
+                ind_ct_u = jdoc.requireU32 ind_obj "componentType" "sparse.indices missing 'componentType'"
+                ind_ct = gt/componentTypeFromU32 ind_ct_u orelse /ctrl/fail 'InvalidGltf "unsupported sparse indices componentType"
+                /ctrl/assert 'InvalidGltf (ind_ct == .u8 or ind_ct == .u16 or ind_ct == .u32).
+                    "sparse.indices componentType must be U8, U16, or U32"
+                val_obj = jdoc.requireField sp_obj "values" "sparse accessor missing 'values'"
+                val_bv = jdoc.requireU32 val_obj "bufferView" "sparse.values missing 'bufferView'"
+                val_off = optU32Field @jdoc val_obj "byteOffset" orelse U32 0
+                sp_idx = /instr/castWrap U32 (doc.sparse_accessors.len ())
+                doc.sparse_accessors.append gt/SparseAccessor{
+                    .count = sp_cnt
+                    .indices_buffer_view = ind_bv
+                    .indices_byte_offset = ind_off
+                    .indices_component_type = ind_ct
+                    .values_buffer_view = val_bv
+                    .values_byte_offset = val_off
+                }
+                sp_opt <- sp_idx
+
+            min_arr = local [F32 0.0] ** 16
+            max_arr = local [F32 0.0] ** 16
+            has_min = local false
+            has_max = local false
+            when jdoc.getField obj "min" is val mn.
+                ml = /math/min (USize 16) (jdoc.arrayLen mn)
+                k = local USize 0
+                while k < ml.
+                    min_arr[k] <- /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet mn k))
+                    k <- k + 1
+                has_min <- ml > 0
+            when jdoc.getField obj "max" is val mx.
+                ml = /math/min (USize 16) (jdoc.arrayLen mx)
+                k = local USize 0
+                while k < ml.
+                    max_arr[k] <- /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet mx k))
+                    k <- k + 1
+                has_max <- ml > 0
+
+            doc.accessors.append gt/Accessor{
+                .name = optStrSpan R @jdoc obj "name" @doc
+                .buffer_view = bv_opt
+                .byte_offset = boff
+                .component_type = ct
+                .normalized = norm
+                .count = cnt
+                .accessor_type = at
+                .sparse = sp_opt
+                .has_min = has_min
+                .has_max = has_max
+                .min_vals = min_arr
+                .max_vals = max_arr
+            }
+            i <- i + 1
+
+    ;; Samplers.
+    when jdoc.getField root "samplers" is val samps.
+        n = jdoc.arrayLen samps
+        doc.samplers.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet samps i
+            mag_u = optU32Field @jdoc obj "magFilter" orelse U32 0
+            min_u = optU32Field @jdoc obj "minFilter" orelse U32 0
+            ws_u = optU32Field @jdoc obj "wrapS" orelse U32 10497
+            wt_u = optU32Field @jdoc obj "wrapT" orelse U32 10497
+            doc.samplers.append gt/Sampler{
+                .name = optStrSpan R @jdoc obj "name" @doc
+                .mag_filter = parseFilterMode mag_u
+                .min_filter = parseFilterMode min_u
+                .wrap_s = parseWrapMode ws_u
+                .wrap_t = parseWrapMode wt_u
+            }
+            i <- i + 1
+
+    ;; Images.
+    when jdoc.getField root "images" is val imgs.
+        n = jdoc.arrayLen imgs
+        doc.images.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet imgs i
+            iname = optStrSpan R @jdoc obj "name" @doc
+            iuri = optStrSpan R @jdoc obj "uri" @doc
+            imime = local optStrSpan R @jdoc obj "mimeType" @doc
+            ibv = optU32Field @jdoc obj "bufferView"
+            idata = local gt/ByteSpan{}
+            ires = local ibv != null
+
+            when ibv == null, iuri.len > 0.
+                uri_s = doc.strSlice iuri
+                if b64/isDataUri uri_s.
+                    start_off = /instr/castWrap U32 (doc.bin_data.len ())
+                    hdr = b64/decodeDataUriInto R uri_s @doc.bin_data
+                    dec_len = /instr/castWrap U32 (doc.bin_data.len ()) - start_off
+                    idata <- gt/ByteSpan{ .start = start_off, .len = dec_len }
+                    ires <- true
+                    when imime.len == 0, hdr.mime_type.len > 0.
+                        imime <- appendStr R @doc hdr.mime_type
+                else
+                    when resolver uri_s is val tmp_in.
+                        tmp = local tmp_in
+                        defer tmp.deinit ()
+                        idata <- appendBin R @doc (tmp.slice ())
+                        ires <- true
+
+            doc.images.append gt/GltfImage{
+                .name = iname
+                .uri = iuri
+                .mime_type = imime
+                .buffer_view = ibv
+                .data = idata
+                .resolved = ires
+            }
+            i <- i + 1
+
+    ;; Textures (including `KHR_texture_basisu` KTX2 source).
+    when jdoc.getField root "textures" is val texs.
+        n = jdoc.arrayLen texs
+        doc.textures.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet texs i
+            basisu = local (opt U32) null
+            when jdoc.getField obj "extensions" is val exts.
+                when jdoc.getField exts "KHR_texture_basisu" is val kb.
+                    basisu <- optU32Field @jdoc kb "source"
+            doc.textures.append gt/Texture{
+                .name = optStrSpan R @jdoc obj "name" @doc
+                .sampler = optU32Field @jdoc obj "sampler"
+                .source = optU32Field @jdoc obj "source"
+                .basisu_source = basisu
+            }
+            i <- i + 1
+
+    ;; Materials (PBR metallic-roughness + `KHR_materials_unlit` + `KHR_materials_emissive_strength`).
+    when jdoc.getField root "materials" is val mats.
+        n = jdoc.arrayLen mats
+        doc.materials.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet mats i
+            pbr = local gt/PbrMetallicRoughness{}
+            when jdoc.getField obj "pbrMetallicRoughness" is val po.
+                pbr.base_color_factor <- readVec4Field @jdoc po "baseColorFactor" [1.0, 1.0, 1.0, 1.0]
+                pbr.metallic_factor <- optF32Field @jdoc po "metallicFactor" 1.0
+                pbr.roughness_factor <- optF32Field @jdoc po "roughnessFactor" 1.0
+                when jdoc.getField po "baseColorTexture" is val bct.
+                    pbr.base_color_texture <- parseTextureInfo @jdoc bct
+                when jdoc.getField po "metallicRoughnessTexture" is val mrt.
+                    pbr.metallic_roughness_texture <- parseTextureInfo @jdoc mrt
+
+            norm_tex = local (opt gt/NormalTextureInfo) null
+            when jdoc.getField obj "normalTexture" is val nt.
+                norm_tex <- gt/NormalTextureInfo{
+                    .info = parseTextureInfo @jdoc nt
+                    .scale = optF32Field @jdoc nt "scale" 1.0
+                }
+
+            occ_tex = local (opt gt/OcclusionTextureInfo) null
+            when jdoc.getField obj "occlusionTexture" is val ot.
+                occ_tex <- gt/OcclusionTextureInfo{
+                    .info = parseTextureInfo @jdoc ot
+                    .strength = optF32Field @jdoc ot "strength" 1.0
+                }
+
+            em_tex = local (opt gt/TextureInfo) null
+            when jdoc.getField obj "emissiveTexture" is val et.
+                em_tex <- parseTextureInfo @jdoc et
+
+            amode = local gt/AlphaMode .opaque
+            when jdoc.getField obj "alphaMode" is val am_id.
+                as_ = jdoc.asStr am_id
+                if /mem/eql as_ "MASK". amode <- .mask
+                else when /mem/eql as_ "BLEND". amode <- .blend
+
+            unlit = local false
+            em_str = local F32 1.0
+            when jdoc.getField obj "extensions" is val exts.
+                when jdoc.getField exts "KHR_materials_unlit" is val _.
+                    unlit <- true
+                when jdoc.getField exts "KHR_materials_emissive_strength" is val es.
+                    em_str <- optF32Field @jdoc es "emissiveStrength" 1.0
+
+            doc.materials.append gt/Material{
+                .name = optStrSpan R @jdoc obj "name" @doc
+                .pbr = pbr
+                .normal_texture = norm_tex
+                .occlusion_texture = occ_tex
+                .emissive_texture = em_tex
+                .emissive_factor = readVec3Field @jdoc obj "emissiveFactor" [0.0, 0.0, 0.0]
+                .emissive_strength = em_str
+                .alpha_mode = amode
+                .alpha_cutoff = optF32Field @jdoc obj "alphaCutoff" 0.5
+                .double_sided = optBoolField @jdoc obj "doubleSided" false
+                .unlit = unlit
+            }
+            i <- i + 1
+
+    ;; Meshes, primitives, attributes, and morph targets.
+    when jdoc.getField root "meshes" is val meshes.
+        n = jdoc.arrayLen meshes
+        doc.meshes.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            mobj = jdoc.arrayGet meshes i
+            p_arr = jdoc.requireField mobj "primitives" "mesh missing required 'primitives'"
+            pn = jdoc.arrayLen p_arr
+            p_start = /instr/castWrap U32 (doc.primitives.len ())
+            pi = local USize 0
+            while pi < pn.
+                pobj = jdoc.arrayGet p_arr pi
+                aobj = jdoc.requireField pobj "attributes" "primitive missing required 'attributes'"
+                a_start = /instr/castWrap U32 (doc.primitive_attributes.len ())
+                an = jdoc.objectLen aobj
+                ai = local USize 0
+                while ai < an.
+                    ent = jdoc.objectEntry aobj ai
+                    kstr = jdoc.entryKey ent
+                    acc_u = /instr/castWrap U32 (jdoc.asU64 ent.val_id)
+                    doc.primitive_attributes.append gt/PrimitiveAttribute{
+                        .semantic = parseSemantic kstr
+                        .name = appendStr R @doc kstr
+                        .accessor = acc_u
+                    }
+                    ai <- ai + 1
+
+                t_start = /instr/castWrap U32 (doc.morph_targets.len ())
+                t_len = local U32 0
+                when jdoc.getField pobj "targets" is val t_arr.
+                    tn = jdoc.arrayLen t_arr
+                    ti = local USize 0
+                    while ti < tn.
+                        tobj = jdoc.arrayGet t_arr ti
+                        ma_start = /instr/castWrap U32 (doc.morph_attributes.len ())
+                        man = jdoc.objectLen tobj
+                        mai = local USize 0
+                        while mai < man.
+                            ent = jdoc.objectEntry tobj mai
+                            kstr = jdoc.entryKey ent
+                            acc_u = /instr/castWrap U32 (jdoc.asU64 ent.val_id)
+                            doc.morph_attributes.append gt/PrimitiveAttribute{
+                                .semantic = parseSemantic kstr
+                                .name = appendStr R @doc kstr
+                                .accessor = acc_u
+                            }
+                            mai <- mai + 1
+                        doc.morph_targets.append gt/MorphTarget{
+                            .attributes = gt/IndexSpan{ .start = ma_start, .len = /instr/castWrap U32 man }
+                        }
+                        ti <- ti + 1
+                    t_len <- /instr/castWrap U32 tn
+
+                mode_u = optU32Field @jdoc pobj "mode" orelse U32 4
+                pmode: gt/PrimitiveMode = if mode_u == 0. .points
+                    else if mode_u == 1. .lines
+                    else if mode_u == 2. .line_loop
+                    else if mode_u == 3. .line_strip
+                    else if mode_u == 5. .triangle_strip
+                    else if mode_u == 6. .triangle_fan
+                    else .triangles
+
+                doc.primitives.append gt/MeshPrimitive{
+                    .attributes = gt/IndexSpan{ .start = a_start, .len = /instr/castWrap U32 an }
+                    .indices = optU32Field @jdoc pobj "indices"
+                    .material = optU32Field @jdoc pobj "material"
+                    .mode = pmode
+                    .targets = gt/IndexSpan{ .start = t_start, .len = t_len }
+                }
+                pi <- pi + 1
+
+            w_start = /instr/castWrap U32 (doc.weights.len ())
+            w_len = local U32 0
+            when jdoc.getField mobj "weights" is val w_arr.
+                wn = jdoc.arrayLen w_arr
+                wi = local USize 0
+                while wi < wn.
+                    doc.weights.append (/refl/convert F32 (jdoc.asF64 (jdoc.arrayGet w_arr wi)))
+                    wi <- wi + 1
+                w_len <- /instr/castWrap U32 wn
+
+            doc.meshes.append gt/Mesh{
+                .name = optStrSpan R @jdoc mobj "name" @doc
+                .primitives = gt/IndexSpan{ .start = p_start, .len = /instr/castWrap U32 pn }
+                .weights = gt/IndexSpan{ .start = w_start, .len = w_len }
+            }
+            i <- i + 1
+
+    ;; Cameras.
+    when jdoc.getField root "cameras" is val cams.
+        n = jdoc.arrayLen cams
+        doc.cameras.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet cams i
+            ct_str = jdoc.requireStr obj "type" "camera missing required 'type'"
+            cam = local gt/Camera{ .name = optStrSpan R @jdoc obj "name" @doc }
+            if /mem/eql ct_str "perspective".
+                cam.kind <- .perspective
+                po = jdoc.requireField obj "perspective" "perspective camera missing 'perspective' object"
+                cam.perspective <- gt/CameraPerspective{
+                    .aspect_ratio = optF32Field @jdoc po "aspectRatio" 0.0
+                    .yfov = optF32Field @jdoc po "yfov" 0.78539816
+                    .zfar = optF32Field @jdoc po "zfar" 0.0
+                    .znear = optF32Field @jdoc po "znear" 0.1
+                }
+            else if /mem/eql ct_str "orthographic".
+                cam.kind <- .orthographic
+                oo = jdoc.requireField obj "orthographic" "orthographic camera missing 'orthographic' object"
+                cam.orthographic <- gt/CameraOrthographic{
+                    .xmag = optF32Field @jdoc oo "xmag" 1.0
+                    .ymag = optF32Field @jdoc oo "ymag" 1.0
+                    .zfar = optF32Field @jdoc oo "zfar" 100.0
+                    .znear = optF32Field @jdoc oo "znear" 0.1
+                }
+            else
+                /ctrl/fail 'InvalidGltf "unsupported camera type"
+            doc.cameras.append cam
+            i <- i + 1
+
+    ;; Nodes.
+    when jdoc.getField root "nodes" is val nodes.
+        n = jdoc.arrayLen nodes
+        doc.nodes.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet nodes i
+            nd = local gt/Node{
+                .name = optStrSpan R @jdoc obj "name" @doc
+                .mesh = optU32Field @jdoc obj "mesh"
+                .camera = optU32Field @jdoc obj "camera"
+                .skin = optU32Field @jdoc obj "skin"
+            }
+            if jdoc.getField obj "matrix" is val m_arr.
+                /ctrl/assert 'InvalidGltf (jdoc.arrayLen m_arr == 16). "node.matrix must have 16 elements"
+                mv = local [F32 0.0] ** 16
+                k = local USize 0
+                while k < 16.
+                    mv[k] <- /refl/convert F32 (jdoc.asF64 (jdoc.arrayGet m_arr k))
+                    k <- k + 1
+                mat = /math/Mat4.fromCols
+                    [mv[0], mv[1], mv[2], mv[3]]
+                    [mv[4], mv[5], mv[6], mv[7]]
+                    [mv[8], mv[9], mv[10], mv[11]]
+                    [mv[12], mv[13], mv[14], mv[15]]
+                nd.has_matrix <- true
+                nd.matrix <- mat
+                nd.trs <- scn/decomposeMat4 mat
+            else
+                t = readVec3Field @jdoc obj "translation" [0.0, 0.0, 0.0]
+                rv = readVec4Field @jdoc obj "rotation" [0.0, 0.0, 0.0, 1.0]
+                s = readVec3Field @jdoc obj "scale" [1.0, 1.0, 1.0]
+                nd.trs <- gt/NodeTrs{
+                    .translation = t
+                    .rotation = (/math/Quat.fromXYZW rv[0] rv[1] rv[2] rv[3]).normalize ()
+                    .scale = s
+                }
+                nd.matrix <- scn/composeTrsMat4 nd.trs
+
+            when jdoc.getField obj "children" is val ch_arr.
+                cn = jdoc.arrayLen ch_arr
+                c_start = /instr/castWrap U32 (doc.node_children.len ())
+                ci = local USize 0
+                while ci < cn.
+                    doc.node_children.append (/instr/castWrap U32 (jdoc.asU64 (jdoc.arrayGet ch_arr ci)))
+                    ci <- ci + 1
+                nd.children <- gt/IndexSpan{ .start = c_start, .len = /instr/castWrap U32 cn }
+
+            when jdoc.getField obj "weights" is val w_arr.
+                wn = jdoc.arrayLen w_arr
+                w_start = /instr/castWrap U32 (doc.weights.len ())
+                wi = local USize 0
+                while wi < wn.
+                    doc.weights.append (/refl/convert F32 (jdoc.asF64 (jdoc.arrayGet w_arr wi)))
+                    wi <- wi + 1
+                nd.weights <- gt/IndexSpan{ .start = w_start, .len = /instr/castWrap U32 wn }
+
+            doc.nodes.append nd
+            i <- i + 1
+
+    ;; Scenes.
+    when jdoc.getField root "scenes" is val scenes.
+        n = jdoc.arrayLen scenes
+        doc.scenes.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet scenes i
+            s_start = /instr/castWrap U32 (doc.scene_nodes.len ())
+            s_len = local U32 0
+            when jdoc.getField obj "nodes" is val sn_arr.
+                sn = jdoc.arrayLen sn_arr
+                si = local USize 0
+                while si < sn.
+                    doc.scene_nodes.append (/instr/castWrap U32 (jdoc.asU64 (jdoc.arrayGet sn_arr si)))
+                    si <- si + 1
+                s_len <- /instr/castWrap U32 sn
+            doc.scenes.append gt/Scene{
+                .name = optStrSpan R @jdoc obj "name" @doc
+                .nodes = gt/IndexSpan{ .start = s_start, .len = s_len }
+            }
+            i <- i + 1
+
+    ;; Skins.
+    when jdoc.getField root "skins" is val skins.
+        n = jdoc.arrayLen skins
+        doc.skins.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet skins i
+            j_arr = jdoc.requireField obj "joints" "skin missing required 'joints'"
+            jn = jdoc.arrayLen j_arr
+            j_start = /instr/castWrap U32 (doc.skin_joints.len ())
+            ji = local USize 0
+            while ji < jn.
+                doc.skin_joints.append (/instr/castWrap U32 (jdoc.asU64 (jdoc.arrayGet j_arr ji)))
+                ji <- ji + 1
+            doc.skins.append gt/Skin{
+                .name = optStrSpan R @jdoc obj "name" @doc
+                .inverse_bind_matrices = optU32Field @jdoc obj "inverseBindMatrices"
+                .skeleton = optU32Field @jdoc obj "skeleton"
+                .joints = gt/IndexSpan{ .start = j_start, .len = /instr/castWrap U32 jn }
+            }
+            i <- i + 1
+
+    ;; Animations.
+    when jdoc.getField root "animations" is val anims.
+        n = jdoc.arrayLen anims
+        doc.animations.ensureCapacity n
+        i = local USize 0
+        while i < n.
+            obj = jdoc.arrayGet anims i
+            s_arr = jdoc.requireField obj "samplers" "animation missing required 'samplers'"
+            sn = jdoc.arrayLen s_arr
+            s_start = /instr/castWrap U32 (doc.anim_samplers.len ())
+            si = local USize 0
+            while si < sn.
+                so = jdoc.arrayGet s_arr si
+                inp = jdoc.requireU32 so "input" "animation sampler missing 'input'"
+                out_acc = jdoc.requireU32 so "output" "animation sampler missing 'output'"
+                interp = local gt/Interpolation .linear
+                when jdoc.getField so "interpolation" is val ii.
+                    is_ = jdoc.asStr ii
+                    if /mem/eql is_ "STEP". interp <- .step
+                    else when /mem/eql is_ "CUBICSPLINE". interp <- .cubic_spline
+                doc.anim_samplers.append gt/AnimationSampler{
+                    .input = inp
+                    .output = out_acc
+                    .interpolation = interp
+                }
+                si <- si + 1
+
+            c_arr = jdoc.requireField obj "channels" "animation missing required 'channels'"
+            cn = jdoc.arrayLen c_arr
+            c_start = /instr/castWrap U32 (doc.anim_channels.len ())
+            ci = local USize 0
+            while ci < cn.
+                co = jdoc.arrayGet c_arr ci
+                samp_i = jdoc.requireU32 co "sampler" "animation channel missing 'sampler'"
+                tobj = jdoc.requireField co "target" "animation channel missing 'target'"
+                pstr = jdoc.requireStr tobj "path" "animation channel target missing 'path'"
+                apath: gt/AnimPath = if /mem/eql pstr "translation". .translation
+                    else if /mem/eql pstr "rotation". .rotation
+                    else if /mem/eql pstr "scale". .scale
+                    else if /mem/eql pstr "weights". .weights
+                    else /ctrl/fail 'InvalidGltf "unsupported animation channel target path"
+                doc.anim_channels.append gt/AnimationChannel{
+                    .sampler = samp_i
+                    .target_node = optU32Field @jdoc tobj "node"
+                    .target_path = apath
+                }
+                ci <- ci + 1
+
+            doc.animations.append gt/Animation{
+                .name = optStrSpan R @jdoc obj "name" @doc
+                .samplers = gt/IndexSpan{ .start = s_start, .len = /instr/castWrap U32 sn }
+                .channels = gt/IndexSpan{ .start = c_start, .len = /instr/castWrap U32 cn }
+            }
+            i <- i + 1
+
+    validateDocument R @doc
+    doc
+
+;;; Parse a binary GLB v2 container into a validated `GltfDocument R`.
+public parseGlb = fun R: Region, bytes: str $Rb -> gt/GltfDocument R
+    with [/mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        /ctrl/assert 'InvalidGlb (bytes.len >= 20). "GLB payload shorter than header + first chunk"
+        magic = /bits/readLeU32 bytes 0
+        /ctrl/assert 'InvalidGlb (magic == gt/glb_magic). "invalid GLB magic (expected 'glTF')"
+        ver = /bits/readLeU32 bytes 4
+        /ctrl/assert 'UnsupportedVersion (ver == gt/glb_version). "unsupported GLB container version (expected 2)"
+        total_len = USize (/bits/readLeU32 bytes 8)
+        /ctrl/assert 'InvalidGlb (total_len >= 20 and total_len <= bytes.len). "invalid GLB declared length"
+
+        ;; Chunk 0 must be JSON.
+        c0_len = USize (/bits/readLeU32 bytes 12)
+        c0_type = /bits/readLeU32 bytes 16
+        /ctrl/assert 'InvalidGlb (c0_type == gt/glb_chunk_json). "first GLB chunk must be JSON"
+        /ctrl/assert 'InvalidGlb (20 + c0_len <= total_len). "GLB JSON chunk exceeds container length"
+        json_slice = bytes[20 ..< 20 + c0_len]
+
+        ;; Scan optional subsequent chunks for BIN (`0x004E4942`).
+        bin_slice = local (opt str Rb) null
+        pos = local 20 + c0_len
+        while pos + 8 <= total_len.
+            clen = USize (/bits/readLeU32 bytes pos)
+            ctype = /bits/readLeU32 bytes (pos + 4)
+            /ctrl/assert 'InvalidGlb (pos + 8 + clen <= total_len). "GLB chunk exceeds container length"
+            when ctype == gt/glb_chunk_bin, bin_slice == null.
+                bin_slice <- bytes[pos + 8 ..< pos + 8 + clen]
+            pos <- pos + 8 + clen
+
+        noopResolver = fun _uri: str R -> opt (/mem/ArrayList R U8). null
+        parseJsonDoc R json_slice bin_slice noopResolver
+
+;;; Parse a standalone `.gltf` JSON document with an external URI resolver callback (for `.bin` & images).
+public parseGltfWithResolver = fun
+    R: Region
+    json_bytes: str $Rj
+    resolver: fun uri: str R -> opt (/mem/ArrayList R U8)
+        with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...$Rest]
+-> gt/GltfDocument R with [/mem/Read Rj, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
+    no_bin: opt str Rj = null
+    parseJsonDoc R json_bytes no_bin resolver
+
+;;; Parse a standalone `.gltf` JSON document (resolving inline `data:` URIs without external file I/O).
+public parseGltf = fun R: Region, json_bytes: str $Rj -> gt/GltfDocument R
+    with [/mem/Read Rj, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        noopResolver = fun _uri: str R -> opt (/mem/ArrayList R U8). null
+        parseGltfWithResolver R json_bytes noopResolver
+
+;;; Auto-detect GLB v2 binary container vs `.gltf` JSON and parse into a validated `GltfDocument R`.
+public parseAuto = fun R: Region, bytes: str $Rb -> gt/GltfDocument R
+    with [/mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        if isGlb bytes. parseGlb R bytes else parseGltf R bytes

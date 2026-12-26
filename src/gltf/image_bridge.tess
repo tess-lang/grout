@@ -1,0 +1,71 @@
+;;; Bridge connecting `/grout/gltf` embedded/external images to `/grout/image` pure-Tess codecs
+;;; (PNG, JPEG, BMP, KTX2), automatic sRGB vs linear color-space inference, and CPU mipmap chains.
+
+gt = ~/gltf/types
+img = ~/image
+
+;;; Infer the appropriate `/grout/image/ColorSpace` for `images[img_idx]` from material usage.
+;;;
+;;; Images referenced as `baseColorTexture` or `emissiveTexture` default to `.srgb`; data maps
+;;; (`normalTexture`, `metallicRoughnessTexture`, `occlusionTexture`) default to `.linear`.
+public inferImageColorSpace = fun
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    img_idx: U32
+-> img/ColorSpace with [/mem/Read Rd, /mem/Read Rdoc].
+    is_srgb = local false
+    is_data = local false
+
+    texUsesImg = fun tex_idx: U32 -> Bool.
+        match doc.textureImageIndex tex_idx.
+            val ii => ii == img_idx
+            null => false
+
+    n_mats = doc.materials.len ()
+    i = local USize 0
+    while i < n_mats.
+        m = doc.materials.get i catch unreachable
+        when m.pbr.base_color_texture is val bct, texUsesImg bct.index. is_srgb <- true
+        when m.emissive_texture is val et, texUsesImg et.index. is_srgb <- true
+        when m.pbr.metallic_roughness_texture is val mrt, texUsesImg mrt.index. is_data <- true
+        when m.normal_texture is val nt, texUsesImg nt.info.index. is_data <- true
+        when m.occlusion_texture is val ot, texUsesImg ot.info.index. is_data <- true
+        i <- i + 1
+
+    if is_srgb. .srgb
+    else if is_data. .linear
+    else .srgb
+
+;;; Decode `images[img_idx]` via `registry`, tagging the inferred color space and optionally
+;;; generating a full mipmap chain when the decoded image has only 1 mip level.
+public decodeGltfImage = fun
+    registry: ptr $Rr (img/CodecRegistry $R)
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    img_idx: U32
+    generate_mips: Bool = true
+    mip_filter: img/MipFilter = .lanczos3
+-> img/Image R with [
+    /mem/Read Rr
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    bytes = doc.imageBytes img_idx
+    /ctrl/assert 'UnresolvedImage (bytes.len > 0). "glTF image has no resolved binary payload"
+
+    decoded = local registry.decode bytes
+    unwind defer decoded.deinit ()
+
+    cs = inferImageColorSpace doc img_idx
+    ;; Preserve KTX2 pre-authored color space if already multi-mip; otherwise tag inferred color space.
+    when decoded.mip_levels <= 1.
+        decoded.color_space <- cs
+
+    when generate_mips, decoded.mip_levels <= 1, not decoded.isCompressed ().
+        mipped = local img/generateMipmaps R @decoded mip_filter
+        unwind defer mipped.deinit ()
+        decoded.deinit ()
+        return mipped
+
+    decoded

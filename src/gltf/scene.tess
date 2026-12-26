@@ -1,0 +1,588 @@
+;;; Scene graph transforms (`TRS <-> Mat4`), iterative hierarchy evaluation, camera projections,
+;;; skeletal skinning palette calculation, and `STEP`/`LINEAR`/`CUBICSPLINE` animation sampling.
+
+gt = ~/gltf/types
+acc = ~/gltf/accessor
+
+;;; Compose a glTF local transform matrix `T * R * S` from `trs`.
+public composeTrsMat4 = fun trs: gt/NodeTrs -> /math/Mat4.
+    r = trs.rotation.normalize().toMat4 ()
+    sx = trs.scale[0]
+    sy = trs.scale[1]
+    sz = trs.scale[2]
+    /math/Mat4.fromCols
+        [r.cols[0][0] * sx, r.cols[0][1] * sx, r.cols[0][2] * sx, 0.0]
+        [r.cols[1][0] * sy, r.cols[1][1] * sy, r.cols[1][2] * sy, 0.0]
+        [r.cols[2][0] * sz, r.cols[2][1] * sz, r.cols[2][2] * sz, 0.0]
+        [trs.translation[0], trs.translation[1], trs.translation[2], 1.0]
+
+;;; Decompose a column-major affine 4x4 matrix `m` into `NodeTrs` (handling negative-determinant reflection).
+public decomposeMat4 = fun m: /math/Mat4 -> gt/NodeTrs.
+    t: /math/Vec3 = [m.cols[3][0], m.cols[3][1], m.cols[3][2]]
+    c0: /math/Vec3 = [m.cols[0][0], m.cols[0][1], m.cols[0][2]]
+    c1: /math/Vec3 = [m.cols[1][0], m.cols[1][1], m.cols[1][2]]
+    c2: /math/Vec3 = [m.cols[2][0], m.cols[2][1], m.cols[2][2]]
+
+    sx = local /math/length c0
+    sy = /math/length c1
+    sz = /math/length c2
+
+    det3 = /math/dot c0 (/math/cross c1 c2)
+    when det3 < 0.0.
+        sx <- 0.0 - sx
+
+    r0: /math/Vec3 = if /math/abs sx > 1.0e-7. c0 / /math/splat 3 sx else [1.0, 0.0, 0.0]
+    r1: /math/Vec3 = if /math/abs sy > 1.0e-7. c1 / /math/splat 3 sy else [0.0, 1.0, 0.0]
+    r2: /math/Vec3 = if /math/abs sz > 1.0e-7. c2 / /math/splat 3 sz else [0.0, 0.0, 1.0]
+
+    ;; Shepperd's method converting 3x3 column-major rotation matrix `[r0, r1, r2]` to unit quaternion.
+    m00 = r0[0]
+    m10 = r0[1]
+    m20 = r0[2]
+    m01 = r1[0]
+    m11 = r1[1]
+    m21 = r1[2]
+    m02 = r2[0]
+    m12 = r2[1]
+    m22 = r2[2]
+
+    trace = m00 + m11 + m22
+    q = if trace > 0.0.
+        s = /math/sqrt (trace + 1.0) * 2.0
+        /math/Quat.fromXYZW ((m21 - m12) / s) ((m02 - m20) / s) ((m10 - m01) / s) (0.25 * s)
+    else if m00 > m11 and m00 > m22.
+        s = /math/sqrt (/math/max (F32 1.0e-12) (1.0 + m00 - m11 - m22)) * 2.0
+        /math/Quat.fromXYZW (0.25 * s) ((m01 + m10) / s) ((m02 + m20) / s) ((m21 - m12) / s)
+    else if m11 > m22.
+        s = /math/sqrt (/math/max (F32 1.0e-12) (1.0 + m11 - m00 - m22)) * 2.0
+        /math/Quat.fromXYZW ((m01 + m10) / s) (0.25 * s) ((m12 + m21) / s) ((m02 - m20) / s)
+    else
+        s = /math/sqrt (/math/max (F32 1.0e-12) (1.0 + m22 - m00 - m11)) * 2.0
+        /math/Quat.fromXYZW ((m02 + m20) / s) ((m12 + m21) / s) (0.25 * s) ((m10 - m01) / s)
+
+    gt/NodeTrs{
+        .translation = t
+        .rotation = q.normalize ()
+        .scale = [sx, sy, sz]
+    }
+
+;;; Compute the inverse of a general 4x4 matrix `m`, returning `null` when singular.
+public mat4Inverse = fun m: /math/Mat4 -> opt /math/Mat4.
+    a00 = m.cols[0][0]
+    a01 = m.cols[0][1]
+    a02 = m.cols[0][2]
+    a03 = m.cols[0][3]
+    a10 = m.cols[1][0]
+    a11 = m.cols[1][1]
+    a12 = m.cols[1][2]
+    a13 = m.cols[1][3]
+    a20 = m.cols[2][0]
+    a21 = m.cols[2][1]
+    a22 = m.cols[2][2]
+    a23 = m.cols[2][3]
+    a30 = m.cols[3][0]
+    a31 = m.cols[3][1]
+    a32 = m.cols[3][2]
+    a33 = m.cols[3][3]
+
+    b00 = a00 * a11 - a01 * a10
+    b01 = a00 * a12 - a02 * a10
+    b02 = a00 * a13 - a03 * a10
+    b03 = a01 * a12 - a02 * a11
+    b04 = a01 * a13 - a03 * a11
+    b05 = a02 * a13 - a03 * a12
+    b06 = a20 * a31 - a21 * a30
+    b07 = a20 * a32 - a22 * a30
+    b08 = a20 * a33 - a23 * a30
+    b09 = a21 * a32 - a22 * a31
+    b10 = a21 * a33 - a23 * a31
+    b11 = a22 * a33 - a23 * a32
+
+    det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+    when /math/abs det < 1.0e-12. return null
+    inv_d = 1.0 / det
+
+    /math/Mat4.fromCols
+        [
+            (a11 * b11 - a12 * b10 + a13 * b09) * inv_d
+            (a02 * b10 - a01 * b11 - a03 * b09) * inv_d
+            (a31 * b05 - a32 * b04 + a33 * b03) * inv_d
+            (a22 * b04 - a21 * b05 - a23 * b03) * inv_d
+        ]
+        [
+            (a12 * b08 - a10 * b11 - a13 * b07) * inv_d
+            (a00 * b11 - a02 * b08 + a03 * b07) * inv_d
+            (a32 * b02 - a30 * b05 - a33 * b01) * inv_d
+            (a20 * b05 - a22 * b02 + a23 * b01) * inv_d
+        ]
+        [
+            (a10 * b10 - a11 * b08 + a13 * b06) * inv_d
+            (a01 * b08 - a00 * b10 - a03 * b06) * inv_d
+            (a30 * b04 - a31 * b02 + a33 * b00) * inv_d
+            (a21 * b02 - a20 * b04 - a23 * b00) * inv_d
+        ]
+        [
+            (a11 * b07 - a10 * b09 - a12 * b06) * inv_d
+            (a00 * b09 - a01 * b07 + a02 * b06) * inv_d
+            (a31 * b01 - a30 * b03 - a32 * b00) * inv_d
+            (a20 * b03 - a21 * b01 + a22 * b00) * inv_d
+        ]
+
+;;; Shortest-arc spherical linear interpolation (`slerp`) between unit quaternions `a` and `b`.
+public quatSlerp = fun a: /math/Quat, b: /math/Quat, t: F32 -> /math/Quat.
+    av = a.normalize().v
+    bv0 = b.normalize().v
+    d0 = /math/dot av bv0
+    bv = if d0 < 0.0. (/math/splat 4 (F32 0.0) - bv0) else bv0
+    d = /math/clamp (/math/abs d0) (F32 0.0) (F32 1.0)
+    when d > 0.9995.
+        return /math/Quat{ .v = /math/lerp av bv (/math/splat 4 t) }.normalize ()
+    theta = /math/acos d
+    sin_theta = /math/sin theta
+    w0 = /math/sin ((1.0 - t) * theta) / sin_theta
+    w1 = /math/sin (t * theta) / sin_theta
+    /math/Quat{ .v = av * /math/splat 4 w0 + bv * /math/splat 4 w1 }.normalize ()
+
+;;; Initialize a `GltfPose R` from the rest transforms and default morph weights of `doc`.
+public initPose = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+-> gt/GltfPose R with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    pose = local (gt/GltfPose R).empty
+    unwind defer pose.deinit ()
+
+    n = doc.nodes.len ()
+    pose.local_trs.ensureCapacity n
+    pose.local_matrices.ensureCapacity n
+    pose.world_matrices.ensureCapacity n
+    pose.use_matrix.ensureCapacity n
+    pose.morph_offsets.ensureCapacity n
+    pose.morph_counts.ensureCapacity n
+
+    all_w = doc.weights.slice ()
+    i = local USize 0
+    while i < n.
+        nd = doc.nodes.get i catch unreachable
+        pose.local_trs.append nd.trs
+        lm = if nd.has_matrix. nd.matrix else composeTrsMat4 nd.trs
+        pose.local_matrices.append lm
+        pose.world_matrices.append lm
+        pose.use_matrix.append nd.has_matrix
+
+        w_off = /instr/castWrap U32 (pose.morph_weights.len ())
+        pose.morph_offsets.append w_off
+        if nd.weights.len > 0.
+            s = USize nd.weights.start
+            l = USize nd.weights.len
+            pose.morph_weights.appendSlice all_w[s ..< s + l]
+            pose.morph_counts.append nd.weights.len
+        else if nd.mesh is val mi.
+            m = doc.meshes.get (USize mi) catch unreachable
+            if m.weights.len > 0.
+                s = USize m.weights.start
+                l = USize m.weights.len
+                pose.morph_weights.appendSlice all_w[s ..< s + l]
+                pose.morph_counts.append m.weights.len
+            else
+                pose.morph_counts.append 0
+        else
+            pose.morph_counts.append 0
+        i <- i + 1
+
+    pose
+
+;;; Reset `pose` back to the authored rest transforms and default morph weights of `doc`.
+public resetPose = fun
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    pose: ptr $Rp (gt/GltfPose $R)
+-> () with [/mem/Read Rd, /mem/Read Rdoc, /mem/ReadWrite Rp, /mem/ReadWrite R].
+    n = doc.nodes.len ()
+    ltrs = pose.local_trs.slice ()
+    lmats = pose.local_matrices.slice ()
+    umats = pose.use_matrix.slice ()
+    all_w = doc.weights.slice ()
+    pw = pose.morph_weights.slice ()
+    po = pose.morph_offsets.slice ()
+    pc = pose.morph_counts.slice ()
+
+    i = local USize 0
+    while i < n and i < ltrs.len.
+        nd = doc.nodes.get i catch unreachable
+        ltrs[i] <- nd.trs
+        lmats[i] <- if nd.has_matrix. nd.matrix else composeTrsMat4 nd.trs
+        umats[i] <- nd.has_matrix
+        cnt = USize pc[i]
+        off = USize po[i]
+        when cnt > 0, off + cnt <= pw.len.
+            if nd.weights.len == pc[i].
+                s = USize nd.weights.start
+                /mem/move pw[off ..< off + cnt] all_w[s ..< s + cnt]
+            else when nd.mesh is val mi.
+                m = doc.meshes.get (USize mi) catch unreachable
+                when m.weights.len == pc[i].
+                    s = USize m.weights.start
+                    /mem/move pw[off ..< off + cnt] all_w[s ..< s + cnt]
+        i <- i + 1
+
+;;; Iteratively propagate local transforms into world matrices across `scenes[scene_idx]` (or all roots).
+public updateWorldTransforms = fun
+    RScratch: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    pose: ptr $Rp (gt/GltfPose $R)
+    scene_idx: opt U32 = null
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/ReadWrite RScratch
+    /mem/Alloc RScratch
+    /ctrl/Err
+].
+    n = doc.nodes.len ()
+    when n == 0. return
+
+    ltrs = pose.local_trs.slice ()
+    lmats = pose.local_matrices.slice ()
+    wmats = pose.world_matrices.slice ()
+    umats = pose.use_matrix.slice ()
+
+    i = local USize 0
+    while i < n.
+        unless umats[i].
+            lmats[i] <- composeTrsMat4 ltrs[i]
+        wmats[i] <- lmats[i]
+        i <- i + 1
+
+    StackEntry = struct {
+        .node_idx: U32
+        .parent_world: /math/Mat4
+    }
+    stack = local (/mem/ArrayList RScratch StackEntry).empty
+    defer stack.deinit ()
+
+    eff_scene = match scene_idx.
+        val s => val s
+        null => doc.activeSceneIndex ()
+
+    match eff_scene.
+        val si => do
+            roots = doc.sceneNodes si
+            ri = local USize 0
+            while ri < roots.len.
+                stack.append StackEntry{ .node_idx = roots[ri], .parent_world = /math/Mat4.identity }
+                ri <- ri + 1
+        null => do
+            ri = local USize 0
+            while ri < n.
+                nd = doc.nodes.get ri catch unreachable
+                when nd.parent == null.
+                    stack.append StackEntry{ .node_idx = /instr/castWrap U32 ri, .parent_world = /math/Mat4.identity }
+                ri <- ri + 1
+
+    visited = local (/mem/ArrayList RScratch Bool).empty
+    defer visited.deinit ()
+    visited.resizeFill n false
+    vis = visited.slice ()
+
+    while stack.len () > 0.
+        top_idx = stack.len () - 1
+        ent = stack.get top_idx catch unreachable
+        stack.count <- top_idx
+
+        ni = USize ent.node_idx
+        when ni >= n or vis[ni]. continue
+        vis[ni] <- true
+
+        world = ent.parent_world.mul lmats[ni]
+        wmats[ni] <- world
+
+        nd = doc.nodes.get ni catch unreachable
+        children = doc.nodeChildren nd
+        ci = local USize 0
+        while ci < children.len.
+            stack.append StackEntry{ .node_idx = children[ci], .parent_world = world }
+            ci <- ci + 1
+
+;;; Allocate and evaluate a `GltfPose R` for `scene_idx` (or the default scene) at rest pose.
+public evaluateSceneTransforms = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    scene_idx: opt U32 = null
+-> gt/GltfPose R with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    pose = local initPose R doc
+    unwind defer pose.deinit ()
+    updateWorldTransforms R doc @pose scene_idx
+    pose
+
+;;; Compute a Vulkan/WebGPU `[0, 1]`-depth right-handed projection matrix for `cam`.
+public cameraProjectionMat4 = fun cam: gt/Camera, aspect_override: F32 = 0.0 -> /math/Mat4.
+    match cam.kind.
+        .perspective => do
+            p = cam.perspective
+            aspect = if aspect_override > 0.0. aspect_override
+                else if p.aspect_ratio > 0.0. p.aspect_ratio
+                else F32 1.0
+            if p.zfar > p.znear.
+                /math/Mat4.perspective p.yfov aspect p.znear p.zfar
+            else
+                ;; Infinite far plane mapping `[znear, inf)` to `[0, 1]`.
+                f = 1.0 / /math/tan (p.yfov * 0.5)
+                /math/Mat4.fromCols
+                    [f / aspect, 0.0, 0.0, 0.0]
+                    [0.0, f, 0.0, 0.0]
+                    [0.0, 0.0, -1.0, -1.0]
+                    [0.0, 0.0, -p.znear, 0.0]
+        .orthographic => do
+            o = cam.orthographic
+            /math/Mat4.orthographic (-o.xmag) o.xmag (-o.ymag) o.ymag o.znear o.zfar
+
+;;; Evaluate joint skinning matrices (`inv(meshWorld) * jointWorld * inverseBindMatrix`) for `skins[skin_idx]`.
+public evaluateSkinMatrices = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    pose: ptr $Rp (gt/GltfPose $Rpose)
+    skin_idx: U32
+    mesh_node_idx: opt U32 = null
+-> gt/GltfSkinPalette R with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/Read Rp
+    /mem/Read Rpose
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    sk = doc.skins.get (USize skin_idx) catch /ctrl/fail 'InvalidIndex "skin index out of bounds"
+    joints = doc.skinJoints skin_idx
+    wmats = pose.world_matrices.slice ()
+
+    inv_mesh = match mesh_node_idx.
+        val mn => if USize mn < wmats.len. (mat4Inverse wmats[USize mn] orelse /math/Mat4.identity)
+            else /math/Mat4.identity
+        null => /math/Mat4.identity
+
+    ibms = local (match sk.inverse_bind_matrices.
+        val ibm_acc => acc/readMat4Array R doc ibm_acc
+        null => (/mem/ArrayList R /math/Mat4).empty)
+    defer ibms.deinit ()
+    ibm_sl = ibms.slice ()
+
+    pal = local (gt/GltfSkinPalette R).empty
+    unwind defer pal.deinit ()
+    pal.matrices.ensureCapacity joints.len
+
+    i = local USize 0
+    while i < joints.len.
+        ji = USize joints[i]
+        jw = if ji < wmats.len. wmats[ji] else /math/Mat4.identity
+        ibm = if i < ibm_sl.len. ibm_sl[i] else /math/Mat4.identity
+        pal.matrices.append ((inv_mesh.mul jw).mul ibm)
+        i <- i + 1
+
+    pal
+
+;;; Compute the total duration in seconds of `animations[anim_idx]` across all its samplers.
+public animationDuration = fun
+    RScratch: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    anim_idx: U32
+-> F32 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite RScratch
+    /mem/Alloc RScratch
+    /ctrl/Err
+].
+    samplers = doc.animationSamplers anim_idx
+    dur = local F32 0.0
+    i = local USize 0
+    while i < samplers.len.
+        inp_acc = doc.accessors.get (USize samplers[i].input) catch unreachable
+        if inp_acc.has_max.
+            dur <- /math/max dur inp_acc.max_vals[0]
+        else
+            ts = local acc/readScalarsF32 RScratch doc samplers[i].input
+            defer ts.deinit ()
+            sl = ts.slice ()
+            when sl.len > 0.
+                dur <- /math/max dur sl[sl.len - 1]
+        i <- i + 1
+    dur
+
+private findKeyframeSegment = fun times: ptr $Rt slice F32, t: F32 -> USize with [/mem/Read Rt].
+    ;; Return largest index `k` in `0 ..< times.len - 1` such that `times[k] <= t`.
+    lo = local USize 0
+    hi = local times.len - 1
+    while lo + 1 < hi.
+        mid = lo + (hi - lo) / 2
+        if times[mid] <= t. lo <- mid else hi <- mid
+    lo
+
+private hermiteEval = fun v0: F32, b0: F32, v1: F32, a1: F32, dt: F32, u: F32 -> F32.
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    h10 = u3 - 2.0 * u2 + u
+    h01 = -2.0 * u3 + 3.0 * u2
+    h11 = u3 - u2
+    h00 * v0 + h10 * dt * b0 + h01 * v1 + h11 * dt * a1
+
+;;; Sample `animations[anim_idx]` at `time_sec` into `pose` (caller should follow with `updateWorldTransforms`).
+public sampleAnimation = fun
+    RScratch: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    anim_idx: U32
+    time_sec: F32
+    looping: Bool
+    pose: ptr $Rp (gt/GltfPose $R)
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/ReadWrite RScratch
+    /mem/Alloc RScratch
+    /ctrl/Err
+].
+    samplers = doc.animationSamplers anim_idx
+    channels = doc.animationChannels anim_idx
+    when channels.len == 0. return
+
+    dur = animationDuration RScratch doc anim_idx
+    t_eval = if dur <= 0.0.
+        F32 0.0
+    else if looping.
+        m = time_sec - /math/floor (time_sec / dur) * dur
+        /math/clamp m (F32 0.0) dur
+    else
+        /math/clamp time_sec (F32 0.0) dur
+
+    ltrs = pose.local_trs.slice ()
+    umats = pose.use_matrix.slice ()
+    pw = pose.morph_weights.slice ()
+    po = pose.morph_offsets.slice ()
+    pc = pose.morph_counts.slice ()
+
+    ci = local USize 0
+    while ci < channels.len.
+        ch = channels[ci]
+        ci <- ci + 1
+        tn = ch.target_node orelse continue
+        ni = USize tn
+        when ni >= ltrs.len or USize ch.sampler >= samplers.len. continue
+
+        samp = samplers[USize ch.sampler]
+        times = local acc/readScalarsF32 RScratch doc samp.input
+        defer times.deinit ()
+        tsl = times.slice ()
+        when tsl.len == 0. continue
+
+        vals = local acc/readAccessorFloats RScratch doc samp.output
+        defer vals.deinit ()
+        vsl = vals.slice ()
+
+        is_cubic = samp.interpolation == .cubic_spline
+        stride_mult: USize = if is_cubic. 3 else 1
+
+        width: USize = match ch.target_path.
+            .translation | .scale => 3
+            .rotation => 4
+            .weights => do
+                denom = tsl.len * stride_mult
+                if denom > 0. vsl.len / denom else 0
+        when width == 0 or vsl.len < tsl.len * stride_mult * width. continue
+
+        k0 = local USize 0
+        k1 = local USize 0
+        alpha = local F32 0.0
+        dt = local F32 0.0
+
+        if tsl.len == 1 or t_eval <= tsl[0].
+            k0 <- 0
+            k1 <- 0
+        else if t_eval >= tsl[tsl.len - 1].
+            k0 <- tsl.len - 1
+            k1 <- tsl.len - 1
+        else
+            seg = findKeyframeSegment tsl t_eval
+            k0 <- seg
+            k1 <- seg + 1
+            dt <- tsl[k1] - tsl[k0]
+            alpha <- if dt > 1.0e-7. (t_eval - tsl[k0]) / dt else 0.0
+
+        ;; Helper base offsets in `vsl`: for cubic spline, `[in_tangent, value, out_tangent]`.
+        v0_off = if is_cubic. (k0 * 3 + 1) * width else k0 * width
+        v1_off = if is_cubic. (k1 * 3 + 1) * width else k1 * width
+        b0_off = (k0 * 3 + 2) * width
+        a1_off = (k1 * 3 + 0) * width
+
+        match ch.target_path.
+            .translation => do
+                umats[ni] <- false
+                if k0 == k1 or samp.interpolation == .step.
+                    ltrs[ni].translation <- [vsl[v0_off], vsl[v0_off + 1], vsl[v0_off + 2]]
+                else if is_cubic.
+                    ltrs[ni].translation <- [
+                        hermiteEval vsl[v0_off + 0] vsl[b0_off + 0] vsl[v1_off + 0] vsl[a1_off + 0] dt alpha
+                        hermiteEval vsl[v0_off + 1] vsl[b0_off + 1] vsl[v1_off + 1] vsl[a1_off + 1] dt alpha
+                        hermiteEval vsl[v0_off + 2] vsl[b0_off + 2] vsl[v1_off + 2] vsl[a1_off + 2] dt alpha
+                    ]
+                else
+                    p0: /math/Vec3 = [vsl[v0_off], vsl[v0_off + 1], vsl[v0_off + 2]]
+                    p1: /math/Vec3 = [vsl[v1_off], vsl[v1_off + 1], vsl[v1_off + 2]]
+                    ltrs[ni].translation <- /math/lerp p0 p1 (/math/splat 3 alpha)
+            .scale => do
+                umats[ni] <- false
+                if k0 == k1 or samp.interpolation == .step.
+                    ltrs[ni].scale <- [vsl[v0_off], vsl[v0_off + 1], vsl[v0_off + 2]]
+                else if is_cubic.
+                    ltrs[ni].scale <- [
+                        hermiteEval vsl[v0_off + 0] vsl[b0_off + 0] vsl[v1_off + 0] vsl[a1_off + 0] dt alpha
+                        hermiteEval vsl[v0_off + 1] vsl[b0_off + 1] vsl[v1_off + 1] vsl[a1_off + 1] dt alpha
+                        hermiteEval vsl[v0_off + 2] vsl[b0_off + 2] vsl[v1_off + 2] vsl[a1_off + 2] dt alpha
+                    ]
+                else
+                    s0: /math/Vec3 = [vsl[v0_off], vsl[v0_off + 1], vsl[v0_off + 2]]
+                    s1: /math/Vec3 = [vsl[v1_off], vsl[v1_off + 1], vsl[v1_off + 2]]
+                    ltrs[ni].scale <- /math/lerp s0 s1 (/math/splat 3 alpha)
+            .rotation => do
+                umats[ni] <- false
+                q0 = /math/Quat.fromXYZW vsl[v0_off] vsl[v0_off + 1] vsl[v0_off + 2] vsl[v0_off + 3]
+                if k0 == k1 or samp.interpolation == .step.
+                    ltrs[ni].rotation <- q0.normalize ()
+                else if is_cubic.
+                    q = /math/Quat.fromXYZW
+                        (hermiteEval vsl[v0_off + 0] vsl[b0_off + 0] vsl[v1_off + 0] vsl[a1_off + 0] dt alpha)
+                        (hermiteEval vsl[v0_off + 1] vsl[b0_off + 1] vsl[v1_off + 1] vsl[a1_off + 1] dt alpha)
+                        (hermiteEval vsl[v0_off + 2] vsl[b0_off + 2] vsl[v1_off + 2] vsl[a1_off + 2] dt alpha)
+                        (hermiteEval vsl[v0_off + 3] vsl[b0_off + 3] vsl[v1_off + 3] vsl[a1_off + 3] dt alpha)
+                    ltrs[ni].rotation <- q.normalize ()
+                else
+                    q1 = /math/Quat.fromXYZW vsl[v1_off] vsl[v1_off + 1] vsl[v1_off + 2] vsl[v1_off + 3]
+                    ltrs[ni].rotation <- quatSlerp q0 q1 alpha
+            .weights => do
+                cnt = USize pc[ni]
+                off = USize po[ni]
+                n_w = /math/min cnt width
+                wi = local USize 0
+                while wi < n_w and off + wi < pw.len.
+                    if k0 == k1 or samp.interpolation == .step.
+                        pw[off + wi] <- vsl[v0_off + wi]
+                    else if is_cubic.
+                        pw[off + wi] <- hermiteEval vsl[v0_off + wi] vsl[b0_off + wi] vsl[v1_off + wi] vsl[a1_off + wi] dt alpha
+                    else
+                        pw[off + wi] <- /math/lerp vsl[v0_off + wi] vsl[v1_off + wi] alpha
+                    wi <- wi + 1

@@ -2,7 +2,7 @@
 //
 // Wires `tess-runtime.mjs` (`EnvBuilder`, `HookRegistry`, `readAbiManifest`, `readShadersSection`)
 // and `NagaBridge` (`naga.wasm` SPIR-V 1.6 -> WGSL) to the `"grout.ecs"`, `"grout.gfx"`,
-// `"grout.window"`, `"grout.input"`, `"grout.audio"`, and `"grout.image"` boundary effects.
+// `"grout.window"`, `"grout.input"`, `"grout.audio"`, `"grout.image"`, and `"grout.gltf"` boundary effects.
 
 import {
   readAbiManifest,
@@ -983,6 +983,8 @@ export class WebGpuGfxHost {
         const topoCode = dv.getUint8(5);
         const blendCode = dv.getUint8(6);
         const cullCode = dv.getUint8(7);
+        const depthTest = dv.getUint8(8) !== 0;
+        const depthWrite = dv.getUint8(9) !== 0;
         const shader = this.shaders.get(shaderId);
         if (!shader || !shader.alive) {
           throw new Error(`createRenderPipeline: invalid shader handle ${shaderId}`);
@@ -992,20 +994,28 @@ export class WebGpuGfxHost {
         const topology = TOPOLOGIES[topoCode] ?? "triangle-list";
         const cullMode = CULL_MODES[cullCode] ?? "none";
         const blend = this._blendConfig(blendCode);
+        const useDepth = depthTest || depthWrite;
 
-        const gpuPipeline = this.device
-          ? this.device.createRenderPipeline({
-              label: `grout_rpipe_${id}_${shader.name}`,
-              layout: "auto",
-              vertex: { module: shader.gpuModule, entryPoint: shader.vertEntry },
-              fragment: {
-                module: shader.gpuModule,
-                entryPoint: shader.fragEntry,
-                targets: [blend ? { format, blend } : { format }],
-              },
-              primitive: { topology, cullMode },
-            })
-          : null;
+        const pipeDesc = {
+          label: `grout_rpipe_${id}_${shader.name}`,
+          layout: "auto",
+          vertex: { module: shader.gpuModule, entryPoint: shader.vertEntry },
+          fragment: {
+            module: shader.gpuModule,
+            entryPoint: shader.fragEntry,
+            targets: [blend ? { format, blend } : { format }],
+          },
+          primitive: { topology, cullMode },
+        };
+        if (useDepth) {
+          pipeDesc.depthStencil = {
+            format: "depth32float",
+            depthWriteEnabled: depthWrite,
+            depthCompare: depthTest ? "less" : "always",
+          };
+        }
+
+        const gpuPipeline = this.device ? this.device.createRenderPipeline(pipeDesc) : null;
 
         this.pipelines.set(id, {
           id,
@@ -1014,6 +1024,9 @@ export class WebGpuGfxHost {
           format,
           topology,
           cullMode,
+          depthTest,
+          depthWrite,
+          useDepth,
           gpuPipeline,
           alive: true,
         });
@@ -1098,14 +1111,12 @@ export class WebGpuGfxHost {
         }
 
         if (this.device && this.context) {
-          const view =
-            target === 0
-              ? this.context.getCurrentTexture().createView()
-              : this.textures.get(target)?.gpuTexture?.createView();
+          const curTex = target === 0 ? this.context.getCurrentTexture() : this.textures.get(target)?.gpuTexture;
+          const view = curTex?.createView();
           if (view) {
             this._scissorEmpty = false;
             this._encoder = this.device.createCommandEncoder();
-            this._renderPass = this._encoder.beginRenderPass({
+            const passDesc = {
               colorAttachments: [
                 {
                   view,
@@ -1114,7 +1125,36 @@ export class WebGpuGfxHost {
                   storeOp,
                 },
               ],
-            });
+            };
+            let anyDepth = false;
+            for (const p of this.pipelines.values()) {
+              if (p.alive && p.useDepth) {
+                anyDepth = true;
+                break;
+              }
+            }
+            if (anyDepth && target === 0) {
+              const dw = Math.max(1, curTex.width || (this.windowHost ? this.windowHost.fbWidth : 960));
+              const dh = Math.max(1, curTex.height || (this.windowHost ? this.windowHost.fbHeight : 540));
+              if (!this._depthTexture || this._depthW !== dw || this._depthH !== dh) {
+                if (this._depthTexture) this._depthTexture.destroy();
+                this._depthTexture = this.device.createTexture({
+                  label: "grout_canvas_depth32f",
+                  size: [dw, dh, 1],
+                  format: "depth32float",
+                  usage: GPUTextureUsage.RENDER_ATTACHMENT,
+                });
+                this._depthW = dw;
+                this._depthH = dh;
+              }
+              passDesc.depthStencilAttachment = {
+                view: this._depthTexture.createView(),
+                depthClearValue: 1.0,
+                depthLoadOp: loadOp === "load" ? "load" : "clear",
+                depthStoreOp: "store",
+              };
+            }
+            this._renderPass = this._encoder.beginRenderPass(passDesc);
           }
         }
       },
@@ -1316,9 +1356,26 @@ export class WebGl2GfxHost {
     return sh;
   }
 
+  _parseGlslUniformBlockBindings(vertGlsl, fragGlsl) {
+    // Naga emits separate GLSL ES 300 uniform blocks per stage when both vertex and fragment
+    // shaders access the same SPIR-V `@group(G) @binding(B)` UBO (e.g. `type_7_block_0Vertex`
+    // wrapping `_group_0_binding_0_vs` and `type_7_block_0Fragment` wrapping `_group_0_binding_0_fs`).
+    // Map each GLSL block name back to its canonical `${group}:${binding}` key so both stages
+    // bind to the same WebGL2 UBO binding point.
+    const map = new Map();
+    const re = /uniform\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{[^}]*?_group_(\d+)_binding_(\d+)_(?:vs|fs)\b/g;
+    for (const src of [vertGlsl, fragGlsl]) {
+      let m;
+      while ((m = re.exec(src)) !== null) {
+        map.set(m[1], `${m[2]}:${m[3]}`);
+      }
+    }
+    return map;
+  }
+
   _linkGlProgram(vertGlsl, fragGlsl, label) {
     const gl = this.gl;
-    if (!gl) return { program: null, uboCount: 0, samplerLocs: [] };
+    if (!gl) return { program: null, uboCount: 0, uboSlots: new Map(), samplerLocs: [] };
     const vs = this._compileGlShader(gl.VERTEX_SHADER, vertGlsl, `${label}:vert`);
     const fs = this._compileGlShader(gl.FRAGMENT_SHADER, fragGlsl, `${label}:frag`);
     const prog = gl.createProgram();
@@ -1333,9 +1390,29 @@ export class WebGl2GfxHost {
       throw new Error(`WebGL2 program link failed (${label}):\n${log}`);
     }
 
+    const blockBindingMap = this._parseGlslUniformBlockBindings(vertGlsl, fragGlsl);
+    const uboSlots = new Map();
+    let nextUboSlot = 0;
     const uboCount = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORM_BLOCKS) || 0;
     for (let i = 0; i < uboCount; i += 1) {
-      gl.uniformBlockBinding(prog, i, i);
+      const blockName = typeof gl.getActiveUniformBlockName === "function"
+        ? gl.getActiveUniformBlockName(prog, i) || ""
+        : "";
+      const key = blockBindingMap.get(blockName);
+      let slot;
+      if (key !== undefined) {
+        if (uboSlots.has(key)) {
+          slot = uboSlots.get(key);
+        } else {
+          slot = nextUboSlot;
+          nextUboSlot += 1;
+          uboSlots.set(key, slot);
+        }
+      } else {
+        slot = nextUboSlot;
+        nextUboSlot += 1;
+      }
+      gl.uniformBlockBinding(prog, i, slot);
     }
 
     const samplerLocs = [];
@@ -1353,7 +1430,7 @@ export class WebGl2GfxHost {
     }
     const firstInstLoc = gl.getUniformLocation(prog, "naga_vs_first_instance");
     gl.useProgram(null);
-    return { program: prog, uboCount, samplerLocs, firstInstLoc };
+    return { program: prog, uboCount, uboSlots, samplerLocs, firstInstLoc };
   }
 
   _compileShader(name, targetCode, spvHash, spvBytes, manifestJson) {
@@ -1398,6 +1475,7 @@ export class WebGl2GfxHost {
       vertGlsl,
       fragGlsl: fRes.glsl,
       glProgram: linked.program,
+      uboSlots: linked.uboSlots,
       firstInstLoc: linked.firstInstLoc,
       vertEntry,
       fragEntry,
@@ -1691,6 +1769,8 @@ export class WebGl2GfxHost {
         const topoCode = dv.getUint8(5);
         const blendCode = dv.getUint8(6);
         const cullCode = dv.getUint8(7);
+        const depthTest = dv.getUint8(8) !== 0;
+        const depthWrite = dv.getUint8(9) !== 0;
         const shader = this.shaders.get(shaderId);
         if (!shader || !shader.alive) {
           throw new Error(`createRenderPipeline (WebGL2): invalid shader handle ${shaderId}`);
@@ -1705,7 +1785,10 @@ export class WebGl2GfxHost {
           topology,
           blendCode,
           cullMode,
+          depthTest,
+          depthWrite,
           glProgram: shader.glProgram,
+          uboSlots: shader.uboSlots,
           firstInstLoc: shader.firstInstLoc,
           alive: true,
         });
@@ -1782,8 +1865,10 @@ export class WebGl2GfxHost {
         gl.viewport(0, 0, fbW, fbH);
         gl.disable(gl.SCISSOR_TEST);
         if (loadOp === "clear") {
+          gl.depthMask(true);
           gl.clearColor(r, g, b, a);
-          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.clearDepth(1.0);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
         }
       },
 
@@ -1816,6 +1901,13 @@ export class WebGl2GfxHost {
           gl.enable(gl.CULL_FACE);
           gl.cullFace(pipe.cullMode === "front" ? gl.FRONT : gl.BACK);
         }
+        if (pipe.depthTest) {
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LESS);
+        } else {
+          gl.disable(gl.DEPTH_TEST);
+        }
+        gl.depthMask(Boolean(pipe.depthWrite));
       },
 
       setBindGroup: (setIndex, bgId) => {
@@ -1827,6 +1919,9 @@ export class WebGl2GfxHost {
         const bg = this.bindGroups.get(id);
         if (!bg) return;
         const gl = this.gl;
+        const pipe = this.pipelines.get(this._activePipelineId);
+        const uboSlots = pipe?.uboSlots;
+        const groupIdx = setIndex >>> 0;
         let uboSlot = 0;
         let texSlot = 0;
         let sampSlot = 0;
@@ -1835,7 +1930,9 @@ export class WebGl2GfxHost {
             const buf = this.buffers.get(e.resourceId);
             if (buf?.glBuffer) {
               const sz = e.size > 0 ? e.size : buf.alignedSize - e.offset;
-              gl.bindBufferRange(gl.UNIFORM_BUFFER, uboSlot, buf.glBuffer, e.offset, sz);
+              const mapped = uboSlots?.get(`${groupIdx}:${e.binding}`);
+              const slot = mapped !== undefined ? mapped : uboSlot;
+              gl.bindBufferRange(gl.UNIFORM_BUFFER, slot, buf.glBuffer, e.offset, sz);
               uboSlot += 1;
             }
           } else if (e.kind === 2) {
@@ -2314,16 +2411,163 @@ export class WebImageHost {
 }
 
 /**
+ * Portable browser and headless/Node.js glTF 2.0 host implementing `"grout.gltf"`.
+ *
+ * Runs the exact same freestanding pure-Tess `grout_gltf_host.wasm` compiled from
+ * `grout/src/gltf/web_host_entry.tess`.
+ */
+export class WebGltfHost {
+  constructor({ wasmBytes = null, deferInit = false } = {}) {
+    this.wasmBytes = wasmBytes;
+    this.exports = null;
+    this.memory = null;
+    if (wasmBytes && !deferInit) {
+      const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
+      const mod = new WebAssembly.Module(bytes);
+      const inst = new WebAssembly.Instance(mod, {});
+      this._bindWasmInstance(inst);
+    }
+  }
+
+  async initAsync() {
+    if (!this.wasmBytes || this.exports) return;
+    const bytes = this.wasmBytes instanceof Uint8Array ? this.wasmBytes : new Uint8Array(this.wasmBytes);
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    this._bindWasmInstance(instance);
+  }
+
+  _bindWasmInstance(inst) {
+    this.exports = inst.exports;
+    this.memory = inst.exports.memory;
+    this.exports.grout_gltf_init();
+  }
+
+  _stageBytes(u8) {
+    if (!this.exports || !this.memory || u8.byteLength === 0) return 0;
+    const ptr = this.exports.grout_gltf_alloc(u8.byteLength >>> 0) >>> 0;
+    if (ptr === 0) return 0;
+    new Uint8Array(this.memory.buffer, ptr, u8.byteLength).set(u8);
+    return ptr;
+  }
+
+  _copyStagedOut(dst, stagedLen) {
+    if (!this.exports || !this.memory || stagedLen === 0 || dst.byteLength === 0) return 0;
+    const ptr = this.exports.grout_gltf_out_ptr() >>> 0;
+    if (ptr === 0) return 0;
+    const n = Math.min(dst.byteLength, stagedLen);
+    dst.set(new Uint8Array(this.memory.buffer, ptr, n));
+    return n >>> 0;
+  }
+
+  capabilityHandlers(onBuffer) {
+    const toU8 = (val) => {
+      if (val instanceof Uint8Array) {
+        captureSliceBuffer(val, onBuffer);
+        return val;
+      }
+      if (typeof val === "string") return TEXT_ENCODER.encode(val);
+      if (val instanceof ArrayBuffer) return new Uint8Array(val);
+      if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+      return new Uint8Array(0);
+    };
+
+    return {
+      parseBytes: (bytesArg) => {
+        const bytes = toU8(bytesArg);
+        if (!this.exports || bytes.byteLength === 0) return 0;
+        if (this._stageBytes(bytes) === 0) return 0;
+        return this.exports.grout_gltf_parse_bytes(bytes.byteLength >>> 0) >>> 0;
+      },
+      unload: (id) => {
+        if (this.exports) this.exports.grout_gltf_unload(id >>> 0);
+      },
+      sceneCount: (id) => (this.exports ? this.exports.grout_gltf_scene_count(id >>> 0) >>> 0 : 0),
+      defaultScene: (id) => (this.exports ? this.exports.grout_gltf_default_scene(id >>> 0) >>> 0 : 0),
+      nodeCount: (id) => (this.exports ? this.exports.grout_gltf_node_count(id >>> 0) >>> 0 : 0),
+      meshCount: (id) => (this.exports ? this.exports.grout_gltf_mesh_count(id >>> 0) >>> 0 : 0),
+      primitiveCount: (id, mi) => (this.exports ? this.exports.grout_gltf_primitive_count(id >>> 0, mi >>> 0) >>> 0 : 0),
+      materialCount: (id) => (this.exports ? this.exports.grout_gltf_material_count(id >>> 0) >>> 0 : 0),
+      imageCount: (id) => (this.exports ? this.exports.grout_gltf_image_count(id >>> 0) >>> 0 : 0),
+      skinCount: (id) => (this.exports ? this.exports.grout_gltf_skin_count(id >>> 0) >>> 0 : 0),
+      animationCount: (id) => (this.exports ? this.exports.grout_gltf_animation_count(id >>> 0) >>> 0 : 0),
+      primitiveMaterial: (id, mi, pi) =>
+        this.exports ? this.exports.grout_gltf_primitive_material(id >>> 0, mi >>> 0, pi >>> 0) | 0 : -1,
+      primitiveVertexCount: (id, mi, pi) =>
+        this.exports ? this.exports.grout_gltf_primitive_vertex_count(id >>> 0, mi >>> 0, pi >>> 0) >>> 0 : 0,
+      primitiveIndexCount: (id, mi, pi) =>
+        this.exports ? this.exports.grout_gltf_primitive_index_count(id >>> 0, mi >>> 0, pi >>> 0) >>> 0 : 0,
+      readPrimitiveVertices: (id, mi, pi, dstArg) => {
+        const dst = toU8(dstArg);
+        if (!this.exports) return 0;
+        const n = this.exports.grout_gltf_stage_primitive_vertices(id >>> 0, mi >>> 0, pi >>> 0) >>> 0;
+        return this._copyStagedOut(dst, n);
+      },
+      readPrimitiveIndices: (id, mi, pi, dstArg) => {
+        const dst = toU8(dstArg);
+        if (!this.exports) return 0;
+        const n = this.exports.grout_gltf_stage_primitive_indices(id >>> 0, mi >>> 0, pi >>> 0) >>> 0;
+        return this._copyStagedOut(dst, n);
+      },
+      readSceneBounds: (id, dstArg) => {
+        const dst = toU8(dstArg);
+        if (!this.exports) return 0;
+        const n = this.exports.grout_gltf_stage_scene_bounds(id >>> 0) >>> 0;
+        return n >= 24 && this._copyStagedOut(dst, n) >= 24 ? 1 : 0;
+      },
+      readMaterial: (id, matIdx, dstArg) => {
+        const dst = toU8(dstArg);
+        if (!this.exports) return 0;
+        const n = this.exports.grout_gltf_stage_material(id >>> 0, matIdx >>> 0) >>> 0;
+        return n > 0 && this._copyStagedOut(dst, n) >= n ? 1 : 0;
+      },
+      imageByteLen: (id, imgIdx) =>
+        this.exports ? this.exports.grout_gltf_image_byte_len(id >>> 0, imgIdx >>> 0) >>> 0 : 0,
+      readImageBytes: (id, imgIdx, dstArg) => {
+        const dst = toU8(dstArg);
+        if (!this.exports || !this.memory || dst.byteLength === 0) return 0;
+        const blen = this.exports.grout_gltf_image_byte_len(id >>> 0, imgIdx >>> 0) >>> 0;
+        const ptr = this.exports.grout_gltf_image_ptr(id >>> 0, imgIdx >>> 0) >>> 0;
+        if (ptr === 0 || blen === 0) return 0;
+        const n = Math.min(dst.byteLength, blen);
+        dst.set(new Uint8Array(this.memory.buffer, ptr, n));
+        return n >>> 0;
+      },
+      animationDuration: (id, animIdx) =>
+        this.exports ? Math.fround(this.exports.grout_gltf_animation_duration(id >>> 0, animIdx >>> 0)) : 0,
+      evaluatePose: (id, sceneIdx, animIdx, timeSec, looping) =>
+        this.exports
+          ? this.exports.grout_gltf_evaluate_pose(id >>> 0, sceneIdx >>> 0, animIdx | 0, Math.fround(timeSec), looping ? 1 : 0) >>> 0
+          : 0,
+      nodeMesh: (id, nodeIdx) => (this.exports ? this.exports.grout_gltf_node_mesh(id >>> 0, nodeIdx >>> 0) | 0 : -1),
+      nodeSkin: (id, nodeIdx) => (this.exports ? this.exports.grout_gltf_node_skin(id >>> 0, nodeIdx >>> 0) | 0 : -1),
+      readNodeWorldMatrix: (id, nodeIdx, dstArg) => {
+        const dst = toU8(dstArg);
+        if (!this.exports) return 0;
+        const n = this.exports.grout_gltf_stage_node_matrix(id >>> 0, nodeIdx >>> 0) >>> 0;
+        return n >= 64 && this._copyStagedOut(dst, n) >= 64 ? 1 : 0;
+      },
+      readSkinnedPrimitiveVertices: (id, nodeIdx, pi, dstArg) => {
+        const dst = toU8(dstArg);
+        if (!this.exports) return 0;
+        const n = this.exports.grout_gltf_stage_skinned_vertices(id >>> 0, nodeIdx >>> 0, pi >>> 0) >>> 0;
+        return this._copyStagedOut(dst, n);
+      },
+    };
+  }
+}
+
+/**
  * Complete Layer 2 WebGPU / WebGL2 + `EnvBuilder` + `HookRegistry` host for loading `demo_mod.wasm` and `ui_demo_mod.wasm`.
  */
 export class TessWebHost {
-  constructor({ naga, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540, audioWasmBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, imageWasmBytes = null, deferWasmInit = false } = {}) {
+  constructor({ naga, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540, audioWasmBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, imageWasmBytes = null, gltfWasmBytes = null, deferWasmInit = false } = {}) {
     this.naga = naga;
     this.backend = backend;
     this.ecs = new JsEcsWorld(1);
     this.window = new BrowserWindowHost({ width, height, canvas });
     this.audio = new WebAudioHost({ wasmBytes: audioWasmBytes, workletUrl: audioWorkletUrl, headless: headlessAudio, deferInit: deferWasmInit });
     this.image = new WebImageHost({ wasmBytes: imageWasmBytes, deferInit: deferWasmInit });
+    this.gltf = new WebGltfHost({ wasmBytes: gltfWasmBytes, deferInit: deferWasmInit });
     this.gfx =
       backend === "webgl2"
         ? new WebGl2GfxHost({ naga, gl, windowHost: this.window })
@@ -2344,7 +2588,7 @@ export class TessWebHost {
     this.glslByShader = new Map();
   }
 
-  static async create({ nagaUrlOrBytes = "./naga.wasm", audioMixerUrlOrBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, imageHostUrlOrBytes = null, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
+  static async create({ nagaUrlOrBytes = "./naga.wasm", audioMixerUrlOrBytes = null, audioWorkletUrl = "./audio_worklet.mjs", headlessAudio = false, imageHostUrlOrBytes = null, gltfHostUrlOrBytes = null, backend = "webgpu", device = null, context = null, gl = null, surfaceFormat = "bgra8unorm", canvas = null, width = 960, height = 540 } = {}) {
     const naga = await NagaBridge.load(nagaUrlOrBytes);
     let audioWasmBytes = null;
     if (audioMixerUrlOrBytes instanceof Uint8Array || audioMixerUrlOrBytes instanceof ArrayBuffer) {
@@ -2364,8 +2608,17 @@ export class TessWebHost {
         if (resp.ok) imageWasmBytes = new Uint8Array(await resp.arrayBuffer());
       } catch (_) {}
     }
-    const host = new TessWebHost({ naga, backend, device, context, gl, surfaceFormat, canvas, width, height, audioWasmBytes, audioWorkletUrl, headlessAudio, imageWasmBytes, deferWasmInit: true });
-    await Promise.all([host.audio.initAsync(), host.image.initAsync()]);
+    let gltfWasmBytes = null;
+    if (gltfHostUrlOrBytes instanceof Uint8Array || gltfHostUrlOrBytes instanceof ArrayBuffer) {
+      gltfWasmBytes = gltfHostUrlOrBytes instanceof Uint8Array ? gltfHostUrlOrBytes : new Uint8Array(gltfHostUrlOrBytes);
+    } else if (typeof gltfHostUrlOrBytes === "string") {
+      try {
+        const resp = await fetch(gltfHostUrlOrBytes);
+        if (resp.ok) gltfWasmBytes = new Uint8Array(await resp.arrayBuffer());
+      } catch (_) {}
+    }
+    const host = new TessWebHost({ naga, backend, device, context, gl, surfaceFormat, canvas, width, height, audioWasmBytes, audioWorkletUrl, headlessAudio, imageWasmBytes, gltfWasmBytes, deferWasmInit: true });
+    await Promise.all([host.audio.initAsync(), host.image.initAsync(), host.gltf.initAsync()]);
     if (audioWasmBytes && !headlessAudio) {
       await host.audio.attachBrowserAudio();
     }
@@ -2388,6 +2641,7 @@ export class TessWebHost {
       ["grout.input", this.window.inputHandlers()],
       ["grout.audio", this.audio.capabilityHandlers(onBuffer)],
       ["grout.image", this.image.capabilityHandlers(onBuffer)],
+      ["grout.gltf", this.gltf.capabilityHandlers(onBuffer)],
     ];
     for (const [name, handlers] of caps) {
       if (denySet.has(name)) {

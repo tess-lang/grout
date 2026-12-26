@@ -588,3 +588,225 @@ test("image_demo_mod.wasm drives grout_image_host.wasm + GroutGfx.writeTextureMi
     host.unload();
   }
 });
+
+test("gltf_demo_mod.wasm drives grout_gltf_host.wasm + grout_image_host.wasm + depth-tested GroutGfx across WebGPU & WebGL2", async () => {
+  const gltfWasmPath = path.join(webOutDir, "grout_gltf_host.wasm");
+  const imageWasmPath = path.join(webOutDir, "grout_image_host.wasm");
+  const modPath = path.join(webOutDir, "gltf_demo_mod.wasm");
+  assert.ok(fs.existsSync(gltfWasmPath), `Expected grout_gltf_host.wasm at ${gltfWasmPath}`);
+  assert.ok(fs.existsSync(modPath), `Expected gltf_demo_mod.wasm at ${modPath}`);
+
+  const gltfWasmBytes = new Uint8Array(fs.readFileSync(gltfWasmPath));
+  const imageWasmBytes = new Uint8Array(fs.readFileSync(imageWasmPath));
+  const modBytes = new Uint8Array(fs.readFileSync(modPath));
+  const nagaBytes = new Uint8Array(fs.readFileSync(nagaWasmPath));
+
+  const abi = readAbiManifest(modBytes);
+  assert.ok(abi, "Expected embedded tess.abi manifest on gltf_demo_mod.wasm");
+  const capNames = new Set((abi.capabilities ?? []).map((c) => c.abi_name));
+  for (const req of ["grout.gltf", "grout.image", "grout.gfx", "grout.window", "grout.input"]) {
+    assert.ok(capNames.has(req), `Expected gltf_demo_mod.wasm to declare '${req}'`);
+  }
+
+  // Verify embedded gltf_pbr_shader translates cleanly to both WGSL and GLSL ES 300.
+  const shaders = readShadersSection(modBytes);
+  assert.equal(shaders.length, 1);
+  const naga = await NagaBridge.load(nagaBytes);
+  const wgsl = naga.spvToWgsl(shaders[0].spirvBytes);
+  assert.equal(wgsl.ok, true, `gltf_pbr_shader WGSL translation failed: ${wgsl.error}`);
+  const vGlsl = naga.spvToGlsl(shaders[0].spirvBytes, "vertex", "vert");
+  const fGlsl = naga.spvToGlsl(shaders[0].spirvBytes, "fragment", "frag");
+  assert.equal(vGlsl.ok, true, `gltf_pbr_shader GLSL vert failed: ${vGlsl.error}`);
+  assert.equal(fGlsl.ok, true, `gltf_pbr_shader GLSL frag failed: ${fGlsl.error}`);
+
+  // Policy denial: denying grout.gltf must reject instantiation.
+  const deniedHost = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    imageHostUrlOrBytes: imageWasmBytes,
+    gltfHostUrlOrBytes: gltfWasmBytes,
+    headlessAudio: true,
+  });
+  await assert.rejects(
+    () => deniedHost.loadMod(modBytes, { ownerId: 601, envOptions: { denyCaps: ["grout.gltf"] } }),
+    /grout\.gltf|denied/i,
+  );
+
+  // Full WebGPU + WebGL2 host parity across BoxTextured, BoxAnimated, and RiggedSimple.
+  for (const backend of ["webgpu", "webgl2"]) {
+    const host = await TessWebHost.create({
+      nagaUrlOrBytes: nagaBytes,
+      imageHostUrlOrBytes: imageWasmBytes,
+      gltfHostUrlOrBytes: gltfWasmBytes,
+      backend,
+      headlessAudio: true,
+    });
+    await host.loadMod(modBytes, { ownerId: backend === "webgpu" ? 602 : 603 });
+
+    // Depth-enabled pipelines recorded cleanly.
+    const pipe1 = host.gfx.pipelines.get(1);
+    assert.ok(pipe1 && pipe1.depthTest && pipe1.depthWrite, `Expected depth-tested pipeline on ${backend}`);
+
+    // Slot 0: BoxTextured (12 triangles, embedded PNG texture decoded + mipmapped).
+    assert.equal(host.guest.exports.active_gltf_triangles() >>> 0, 12);
+    const tris0 = host.stepFrame(0.016, 0.016);
+    assert.equal(tris0, 12);
+    assert.ok(host.gfx.drawCount >= 1);
+
+    // Slot 1: BoxAnimated (hierarchical animation).
+    host.guest.exports.select_gltf_slot(1);
+    assert.equal(host.guest.exports.active_gltf_animations() >>> 0, 1);
+    const tris1 = host.stepFrame(0.25, 0.266);
+    assert.ok(tris1 >= 12);
+
+    // Slot 2: RiggedSimple (2-joint skeletal skinning).
+    host.guest.exports.select_gltf_slot(2);
+    assert.equal(host.guest.exports.active_gltf_skins() >>> 0, 1);
+    assert.equal(host.guest.exports.active_gltf_animations() >>> 0, 1);
+    const tris2 = host.stepFrame(0.25, 0.516);
+    assert.ok(tris2 > 0);
+
+    host.unload();
+  }
+
+  // Verify WebGL2 links multi-stage shared UBO blocks (`*Vertex` + `*Fragment` for `@group(0) @binding(0)`)
+  // to the same uniform block binding point and binds every active block before drawing.
+  const blockBindings = new Map();
+  const boundUboSlots = new Set();
+  let mockDraws = 0;
+  let activeProgramBlocks = [];
+  const mockGl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    ACTIVE_UNIFORM_BLOCKS: 0x8a36,
+    ACTIVE_UNIFORMS: 0x8b86,
+    SAMPLER_2D: 0x8b5e,
+    UNIFORM_BUFFER: 0x8a11,
+    DYNAMIC_DRAW: 0x88e8,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    R8: 0x8229,
+    RGBA8: 0x8058,
+    RED: 0x1903,
+    RG: 0x8227,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    UNPACK_ROW_LENGTH: 0x0cf2,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    LINEAR: 0x2601,
+    NEAREST: 0x2600,
+    LINEAR_MIPMAP_LINEAR: 0x2703,
+    NEAREST_MIPMAP_NEAREST: 0x2700,
+    REPEAT: 0x2901,
+    MIRRORED_REPEAT: 0x8370,
+    CLAMP_TO_EDGE: 0x812f,
+    FRAMEBUFFER: 0x8d40,
+    SCISSOR_TEST: 0x0c11,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    ONE: 1,
+    CULL_FACE: 0x0b44,
+    FRONT: 0x0404,
+    BACK: 0x0405,
+    DEPTH_TEST: 0x0b71,
+    LESS: 0x0201,
+    TRIANGLES: 4,
+    TRIANGLE_STRIP: 5,
+    LINES: 1,
+    POINTS: 0,
+    drawingBufferWidth: 960,
+    drawingBufferHeight: 540,
+    createVertexArray: () => ({ vao: 1 }),
+    bindVertexArray: () => {},
+    createShader: (stage) => ({ stage, src: "" }),
+    shaderSource: (sh, src) => { sh.src = src; },
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    deleteShader: () => {},
+    createProgram: () => ({ blocks: [] }),
+    attachShader: (prog, sh) => {
+      const re = /uniform\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/g;
+      let m;
+      while ((m = re.exec(sh.src)) !== null) prog.blocks.push(m[1]);
+    },
+    linkProgram: () => {},
+    getProgramParameter: (prog, p) => {
+      if (p === mockGl.LINK_STATUS) return true;
+      if (p === mockGl.ACTIVE_UNIFORM_BLOCKS) return prog.blocks.length;
+      if (p === mockGl.ACTIVE_UNIFORMS) return 0;
+      return 0;
+    },
+    getActiveUniformBlockName: (prog, idx) => prog.blocks[idx],
+    uniformBlockBinding: (prog, idx, bindingPoint) => {
+      blockBindings.set(prog.blocks[idx], bindingPoint);
+    },
+    getUniformLocation: () => null,
+    useProgram: (prog) => { activeProgramBlocks = prog ? prog.blocks : []; },
+    deleteProgram: () => {},
+    createBuffer: () => ({ buf: 1 }),
+    bindBuffer: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    deleteBuffer: () => {},
+    bindBufferRange: (_target, index) => { boundUboSlots.add(index); },
+    createTexture: () => ({ tex: 1 }),
+    bindTexture: () => {},
+    texStorage2D: () => {},
+    pixelStorei: () => {},
+    texSubImage2D: () => {},
+    deleteTexture: () => {},
+    activeTexture: () => {},
+    createSampler: () => ({ samp: 1 }),
+    samplerParameteri: () => {},
+    bindSampler: () => {},
+    deleteSampler: () => {},
+    bindFramebuffer: () => {},
+    viewport: () => {},
+    disable: () => {},
+    enable: () => {},
+    depthMask: () => {},
+    depthFunc: () => {},
+    cullFace: () => {},
+    blendFuncSeparate: () => {},
+    blendFunc: () => {},
+    clearColor: () => {},
+    clearDepth: () => {},
+    clear: () => {},
+    scissor: () => {},
+    drawArraysInstanced: () => {
+      mockDraws += 1;
+      for (const blk of activeProgramBlocks) {
+        const slot = blockBindings.get(blk);
+        assert.ok(
+          boundUboSlots.has(slot),
+          `WebGL2 draw called with unbound uniform block '${blk}' (slot ${slot})`,
+        );
+      }
+    },
+  };
+
+  const glHost = await TessWebHost.create({
+    nagaUrlOrBytes: nagaBytes,
+    imageHostUrlOrBytes: imageWasmBytes,
+    gltfHostUrlOrBytes: gltfWasmBytes,
+    backend: "webgl2",
+    gl: mockGl,
+    headlessAudio: true,
+  });
+  await glHost.loadMod(modBytes, { ownerId: 604 });
+  assert.equal(blockBindings.size, 2, "Expected both vertex and fragment UBO blocks in gltf_pbr_shader");
+  for (const [name, slot] of blockBindings.entries()) {
+    assert.equal(slot, 0, `Expected uniform block '${name}' to alias UBO slot 0`);
+  }
+  glHost.stepFrame(0.016, 0.016);
+  assert.ok(mockDraws >= 1, "Expected WebGL2 glDrawArraysInstanced to succeed with all active UBO blocks bound");
+  glHost.unload();
+});

@@ -746,6 +746,94 @@ private buildWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Na
     when /fs/exists R (bundled_font_src.slice ()).
         copyIfStale ctx (bundled_font_src.slice ()) (d_font.slice ())
 
+    ;; Compile freestanding Wasm32 glTF 2.0 host (`web_host_entry.tess` -> `grout_gltf_host.wasm`).
+    ghost_src = local ctx.path "src/gltf/web_host_entry.tess"
+    defer ghost_src.deinit ()
+    ghost_ty = local ctx.path "src/gltf/types.tess"
+    defer ghost_ty.deinit ()
+    ghost_b64 = local ctx.path "src/gltf/base64.tess"
+    defer ghost_b64.deinit ()
+    ghost_prs = local ctx.path "src/gltf/parser.tess"
+    defer ghost_prs.deinit ()
+    ghost_acc = local ctx.path "src/gltf/accessor.tess"
+    defer ghost_acc.deinit ()
+    ghost_geo = local ctx.path "src/gltf/geometry.tess"
+    defer ghost_geo.deinit ()
+    ghost_scn = local ctx.path "src/gltf/scene.tess"
+    defer ghost_scn.deinit ()
+    ghost_st = local ctx.path "src/gltf/store.tess"
+    defer ghost_st.deinit ()
+    ghost_out = local ctx.outPath "web-host/grout_gltf_host.wasm"
+    defer ghost_out.deinit ()
+    ghost_ins = local [
+        ghost_src.slice ()
+        ghost_ty.slice ()
+        ghost_b64.slice ()
+        ghost_prs.slice ()
+        ghost_acc.slice ()
+        ghost_geo.slice ()
+        ghost_scn.slice ()
+        ghost_st.slice ()
+        ctx.compiler ()
+    ]
+    when ctx.isStaleOne (ghost_out.slice ()) ghost_ins[0 ..< 9].
+        cmd_gh = local ctx.tessCmd ()
+        defer cmd_gh.deinit ()
+        cmd_gh.arg "build"
+        cmd_gh.arg "--no-build-script"
+        cmd_gh.arg "--atomic"
+        cmd_gh.arg "--target=wasm32"
+        cmd_gh.arg "--mode"
+        if ctx.option "mode" is val m.
+            cmd_gh.arg m
+        else
+            cmd_gh.arg "release-safe"
+        cmd_gh.arg "--manifest"
+        cmd_gh.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd_gh
+        cmd_gh.arg "-o"
+        cmd_gh.arg (ghost_out.slice ())
+        cmd_gh.arg (ghost_src.slice ())
+        cmd_gh.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd_gh "failed to compile src/gltf/web_host_entry.tess to wasm32"
+
+    ;; Compile portable 3D glTF PBR demo mod (`gltf_demo_mod.tess` -> `gltf_demo_mod.wasm`).
+    gmod_src = local ctx.path "examples/web-host/gltf_demo_mod.tess"
+    defer gmod_src.deinit ()
+    gcon_src = local ctx.path "src/gltf/contract.tess"
+    defer gcon_src.deinit ()
+    gmod_out = local ctx.outPath "web-host/gltf_demo_mod.wasm"
+    defer gmod_out.deinit ()
+    gmod_abi = local ctx.outPath "web-host/gltf_demo_mod.tess-abi.json"
+    defer gmod_abi.deinit ()
+    gmod_ins = local [gmod_src.slice (), gcon_src.slice (), icon_src.slice (), gfx_src.slice (), win_src.slice (), ctx.compiler ()]
+    when not /fs/exists R (gmod_abi.slice ()) or ctx.isStaleOne (gmod_out.slice ()) gmod_ins[0 ..< 6].
+        efg = local (OwnedStr R).empty
+        defer efg.deinit ()
+        efg.appendSlice "--emit-abi="
+        efg.appendSlice (gmod_abi.slice ())
+
+        cmd_gm = local ctx.tessCmd ()
+        defer cmd_gm.deinit ()
+        cmd_gm.arg "build"
+        cmd_gm.arg "--no-build-script"
+        cmd_gm.arg "--atomic"
+        cmd_gm.arg "--target=wasm32"
+        cmd_gm.arg "--mode"
+        if ctx.option "mode" is val m.
+            cmd_gm.arg m
+        else
+            cmd_gm.arg "release-safe"
+        cmd_gm.arg "--manifest"
+        cmd_gm.arg (man_p.slice ())
+        ctx.addStdlibFlag @cmd_gm
+        cmd_gm.arg (efg.slice ())
+        cmd_gm.arg "-o"
+        cmd_gm.arg (gmod_out.slice ())
+        cmd_gm.arg (gmod_src.slice ())
+        cmd_gm.setCwd (ctx.rootDir ())
+        ctx.runChecked @cmd_gm "failed to compile examples/web-host/gltf_demo_mod.tess to wasm32"
+
 private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
     ctx.log "Running native trusted-plugin parity test directly on examples/web-host/demo_mod.tess"
     man_p = local ctx.path "package.tess"
@@ -791,6 +879,20 @@ private testWebHost = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     ct3.arg (im_mod_src.slice ())
     ct3.setCwd (ctx.rootDir ())
     ctx.runChecked @ct3 "native trusted-plugin image_demo_mod parity test failed"
+
+    ctx.log "Running native trusted-plugin parity test directly on examples/web-host/gltf_demo_mod.tess"
+    gl_mod_src = local ctx.path "examples/web-host/gltf_demo_mod.tess"
+    defer gl_mod_src.deinit ()
+    ct4 = local ctx.tessCmd ()
+    defer ct4.deinit ()
+    ct4.arg "test"
+    ct4.arg "--target=native"
+    ct4.arg "--manifest"
+    ct4.arg (man_p.slice ())
+    ctx.addStdlibFlag @ct4
+    ct4.arg (gl_mod_src.slice ())
+    ct4.setCwd (ctx.rootDir ())
+    ctx.runChecked @ct4 "native trusted-plugin gltf_demo_mod parity test failed"
 
     ctx.log "Running WebGPU host Node.js smoke tests (tess.abi + tess.shaders -> naga-wasm WGSL + EnvBuilder/Hooks)"
     test_p = local ctx.path "examples/web-host/web_host.test.mjs"
@@ -912,6 +1014,7 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.arg "examples/web-host/ui_demo_mod.tess"
     cmd.arg "examples/web-host/audio_demo_mod.tess"
     cmd.arg "examples/web-host/image_demo_mod.tess"
+    cmd.arg "examples/web-host/gltf_demo_mod.tess"
     cmd.arg "examples/web-host/palette.asset.tess"
     cmd.arg "build.tess"
     cmd.arg "package.tess"

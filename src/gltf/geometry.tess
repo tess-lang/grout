@@ -1,0 +1,477 @@
+;;; Mesh geometry unpacking, triangle strip/fan triangulation, automatic normal & tangent
+;;; synthesis, AABB calculation, morph target blending, and CPU linear-blend skinning.
+
+gt = ~/gltf/types
+acc = ~/gltf/accessor
+
+;;; Compute smooth area-weighted vertex normals in place from triangle `indices` and vertex positions.
+public generateNormals = fun
+    verts: ptr $Rv slice gt/GltfVertex
+    indices: ptr $Ri slice U32
+-> () with [/mem/ReadWrite Rv, /mem/Read Ri].
+    i = local USize 0
+    while i < verts.len.
+        verts[i].normal <- [0.0, 0.0, 0.0]
+        i <- i + 1
+
+    ti = local USize 0
+    while ti + 2 < indices.len.
+        i0 = USize indices[ti]
+        i1 = USize indices[ti + 1]
+        i2 = USize indices[ti + 2]
+        when i0 < verts.len, i1 < verts.len, i2 < verts.len.
+            e1 = verts[i1].position - verts[i0].position
+            e2 = verts[i2].position - verts[i0].position
+            fn_vec = /math/cross e1 e2
+            verts[i0].normal <- verts[i0].normal + fn_vec
+            verts[i1].normal <- verts[i1].normal + fn_vec
+            verts[i2].normal <- verts[i2].normal + fn_vec
+        ti <- ti + 3
+
+    vi = local USize 0
+    while vi < verts.len.
+        n = verts[vi].normal
+        l = /math/length n
+        verts[vi].normal <- if l > 1.0e-7. n / /math/splat 3 l else [0.0, 1.0, 0.0]
+        vi <- vi + 1
+
+private fallbackTangentForNormal = fun n: /math/Vec3 -> /math/Vec4.
+    up: /math/Vec3 = if /math/abs n[1] < 0.99. [0.0, 1.0, 0.0] else [1.0, 0.0, 0.0]
+    t = /math/normalize (/math/cross up n)
+    [t[0], t[1], t[2], 1.0]
+
+;;; Compute orthogonal Lengyel/MikkTSpace-style vertex tangents `(tx, ty, tz, w)` in place.
+public generateTangents = fun
+    RScratch: Region
+    verts: ptr $Rv slice gt/GltfVertex
+    indices: ptr $Ri slice U32
+    has_uv0: Bool
+-> () with [
+    /mem/ReadWrite Rv
+    /mem/Read Ri
+    /mem/ReadWrite RScratch
+    /mem/Alloc RScratch
+    /ctrl/Err
+].
+    unless has_uv0.
+        vi = local USize 0
+        while vi < verts.len.
+            verts[vi].tangent <- fallbackTangentForNormal verts[vi].normal
+            vi <- vi + 1
+        return
+
+    tan1 = local (/mem/ArrayList RScratch /math/Vec4).empty
+    defer tan1.deinit ()
+    tan2 = local (/mem/ArrayList RScratch /math/Vec4).empty
+    defer tan2.deinit ()
+    tan1.resizeFill verts.len [0.0, 0.0, 0.0, 0.0]
+    tan2.resizeFill verts.len [0.0, 0.0, 0.0, 0.0]
+    t1 = tan1.slice ()
+    t2 = tan2.slice ()
+
+    ti = local USize 0
+    while ti + 2 < indices.len.
+        i0 = USize indices[ti]
+        i1 = USize indices[ti + 1]
+        i2 = USize indices[ti + 2]
+        when i0 < verts.len, i1 < verts.len, i2 < verts.len.
+            p0 = verts[i0].position
+            p1 = verts[i1].position
+            p2 = verts[i2].position
+            w0 = verts[i0].uv0
+            w1 = verts[i1].uv0
+            w2 = verts[i2].uv0
+
+            x1 = p1[0] - p0[0]
+            x2 = p2[0] - p0[0]
+            y1 = p1[1] - p0[1]
+            y2 = p2[1] - p0[1]
+            z1 = p1[2] - p0[2]
+            z2 = p2[2] - p0[2]
+
+            s1 = w1[0] - w0[0]
+            s2 = w2[0] - w0[0]
+            r1 = w1[1] - w0[1]
+            r2 = w2[1] - w0[1]
+
+            denom = s1 * r2 - s2 * r1
+            when /math/abs denom > 1.0e-8.
+                inv = 1.0 / denom
+                sdir: /math/Vec4 = [(r2 * x1 - r1 * x2) * inv, (r2 * y1 - r1 * y2) * inv, (r2 * z1 - r1 * z2) * inv, 0.0]
+                tdir: /math/Vec4 = [(s1 * x2 - s2 * x1) * inv, (s1 * y2 - s2 * y1) * inv, (s1 * z2 - s2 * z1) * inv, 0.0]
+                t1[i0] <- t1[i0] + sdir
+                t1[i1] <- t1[i1] + sdir
+                t1[i2] <- t1[i2] + sdir
+                t2[i0] <- t2[i0] + tdir
+                t2[i1] <- t2[i1] + tdir
+                t2[i2] <- t2[i2] + tdir
+        ti <- ti + 3
+
+    vi = local USize 0
+    while vi < verts.len.
+        n = verts[vi].normal
+        t: /math/Vec3 = [t1[vi][0], t1[vi][1], t1[vi][2]]
+        tv2: /math/Vec3 = [t2[vi][0], t2[vi][1], t2[vi][2]]
+        ;; Gram-Schmidt orthogonalization against vertex normal.
+        ortho = t - n * /math/splat 3 (/math/dot n t)
+        l = /math/length ortho
+        if l > 1.0e-7.
+            tn = ortho / /math/splat 3 l
+            w: F32 = if /math/dot (/math/cross n t) tv2 < 0.0. -1.0 else 1.0
+            verts[vi].tangent <- [tn[0], tn[1], tn[2], w]
+        else
+            verts[vi].tangent <- fallbackTangentForNormal n
+        vi <- vi + 1
+
+private triangulateIndices = fun
+    R: Region
+    raw_idx: ptr $Ri slice U32
+    mode: gt/PrimitiveMode
+-> /mem/ArrayList R U32 with [/mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U32).empty
+    unwind defer out.deinit ()
+    match mode.
+        .triangles => do
+            usable = (raw_idx.len / 3) * 3
+            when usable > 0. out.appendSlice raw_idx[0 ..< usable]
+        .triangle_strip => do
+            when raw_idx.len >= 3.
+                out.ensureCapacity ((raw_idx.len - 2) * 3)
+                i = local USize 0
+                while i + 2 < raw_idx.len.
+                    a = raw_idx[i]
+                    b = raw_idx[i + 1]
+                    c = raw_idx[i + 2]
+                    ;; Skip degenerate strip stitching triangles.
+                    when a != b, b != c, a != c.
+                        if i band 1 == 0.
+                            out.append a
+                            out.append b
+                            out.append c
+                        else
+                            out.append b
+                            out.append a
+                            out.append c
+                    i <- i + 1
+        .triangle_fan => do
+            when raw_idx.len >= 3.
+                out.ensureCapacity ((raw_idx.len - 2) * 3)
+                i = local USize 1
+                while i + 1 < raw_idx.len.
+                    out.append raw_idx[0]
+                    out.append raw_idx[i]
+                    out.append raw_idx[i + 1]
+                    i <- i + 1
+        _ => do
+            when raw_idx.len > 0. out.appendSlice raw_idx
+    out
+
+;;; Unpack `meshes[mesh_idx].primitives[prim_idx]` into unified `GltfMeshData R` with triangulated
+;;; indices, tight `GltfAabb`, and synthesized normals/tangents when absent.
+public extractPrimitiveGeometry = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    mesh_idx: U32
+    prim_idx: U32
+-> gt/GltfMeshData R with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    prims = doc.meshPrimitives mesh_idx
+    /ctrl/assert 'InvalidIndex (USize prim_idx < prims.len). "primitive index out of bounds"
+    prim = prims[USize prim_idx]
+
+    pos_acc = doc.findPrimitiveAttr prim .position
+        orelse /ctrl/fail 'MissingAttribute "glTF primitive missing required POSITION attribute"
+    positions = local acc/readVec3Array R doc pos_acc
+    defer positions.deinit ()
+    pos_sl = positions.slice ()
+    vcount = pos_sl.len
+
+    mesh = local (gt/GltfMeshData R).empty
+    unwind defer mesh.deinit ()
+    mesh.material <- prim.material
+    mesh.mode <- prim.mode
+    mesh.vertices.resizeFill vcount gt/GltfVertex{}
+    verts = mesh.vertices.slice ()
+
+    aabb = local gt/GltfAabb.empty
+    vi = local USize 0
+    while vi < vcount.
+        p: /math/Vec3 = [pos_sl[vi][0], pos_sl[vi][1], pos_sl[vi][2]]
+        verts[vi].position <- p
+        aabb.expandPoint p
+        vi <- vi + 1
+    mesh.aabb <- aabb
+
+    when doc.findPrimitiveAttr prim .normal is val norm_acc.
+        normals = local acc/readVec3Array R doc norm_acc
+        defer normals.deinit ()
+        nsl = normals.slice ()
+        n_copy = /math/min vcount nsl.len
+        i = local USize 0
+        while i < n_copy.
+            nv: /math/Vec3 = [nsl[i][0], nsl[i][1], nsl[i][2]]
+            verts[i].normal <- /math/normalize nv
+            i <- i + 1
+        mesh.has_normals <- true
+
+    when doc.findPrimitiveAttr prim .tangent is val tan_acc.
+        tangents = local acc/readVec4Array R doc tan_acc
+        defer tangents.deinit ()
+        tsl = tangents.slice ()
+        n_copy = /math/min vcount tsl.len
+        i = local USize 0
+        while i < n_copy.
+            verts[i].tangent <- tsl[i]
+            i <- i + 1
+        mesh.has_tangents <- true
+
+    when doc.findPrimitiveAttr prim .texcoord_0 is val uv0_acc.
+        uvs = local acc/readVec2Array R doc uv0_acc
+        defer uvs.deinit ()
+        usl = uvs.slice ()
+        n_copy = /math/min vcount usl.len
+        i = local USize 0
+        while i < n_copy.
+            verts[i].uv0 <- usl[i]
+            i <- i + 1
+        mesh.has_uv0 <- true
+
+    when doc.findPrimitiveAttr prim .texcoord_1 is val uv1_acc.
+        uvs = local acc/readVec2Array R doc uv1_acc
+        defer uvs.deinit ()
+        usl = uvs.slice ()
+        n_copy = /math/min vcount usl.len
+        i = local USize 0
+        while i < n_copy.
+            verts[i].uv1 <- usl[i]
+            i <- i + 1
+
+    when doc.findPrimitiveAttr prim .color_0 is val col_acc.
+        cols = local acc/readColorsRgba R doc col_acc
+        defer cols.deinit ()
+        csl = cols.slice ()
+        n_copy = /math/min vcount csl.len
+        i = local USize 0
+        while i < n_copy.
+            verts[i].color <- csl[i]
+            i <- i + 1
+        mesh.has_colors <- true
+
+    when
+        doc.findPrimitiveAttr prim .joints_0 is val j_acc
+        doc.findPrimitiveAttr prim .weights_0 is val w_acc
+    .
+        js = local acc/readJointsU16 R doc j_acc
+        defer js.deinit ()
+        ws = local acc/readWeights R doc w_acc
+        defer ws.deinit ()
+        jsl = js.slice ()
+        wsl = ws.slice ()
+        n_copy = /math/min vcount (/math/min jsl.len wsl.len)
+        i = local USize 0
+        while i < n_copy.
+            verts[i].joints <- jsl[i]
+            verts[i].weights <- wsl[i]
+            i <- i + 1
+        mesh.has_joints <- true
+
+    raw_indices = local (match prim.indices.
+        val idx_acc => acc/readIndicesU32 R doc idx_acc
+        null => do
+            seq = local (/mem/ArrayList R U32).empty
+            unwind defer seq.deinit ()
+            seq.ensureCapacity vcount
+            i = local USize 0
+            while i < vcount.
+                seq.append (/instr/castWrap U32 i)
+                i <- i + 1
+            seq)
+    defer raw_indices.deinit ()
+
+    mesh.indices <- triangulateIndices R (raw_indices.slice ()) prim.mode
+    idx_sl = mesh.indices.slice ()
+
+    ;; Validate all index entries are in vertex bounds.
+    ii = local USize 0
+    while ii < idx_sl.len.
+        /ctrl/assert 'OutOfBounds (USize idx_sl[ii] < vcount). "primitive index exceeds vertex count"
+        ii <- ii + 1
+
+    is_tri = prim.mode == .triangles or prim.mode == .triangle_strip or prim.mode == .triangle_fan
+    when is_tri, not mesh.has_normals.
+        generateNormals verts idx_sl
+    when is_tri, not mesh.has_tangents.
+        generateTangents R verts idx_sl mesh.has_uv0
+
+    mesh
+
+;;; Apply weighted morph target deltas (`POSITION`/`NORMAL`/`TANGENT`) of `prim` onto `verts` in place.
+public applyMorphTargets = fun
+    RScratch: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    prim: gt/MeshPrimitive
+    weights: ptr $Rw slice F32
+    verts: ptr $Rv slice gt/GltfVertex
+-> () with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/Read Rw
+    /mem/ReadWrite Rv
+    /mem/ReadWrite RScratch
+    /mem/Alloc RScratch
+    /ctrl/Err
+].
+    targets = doc.primitiveMorphTargets prim
+    n_t = /math/min targets.len weights.len
+    when n_t == 0. return
+
+    touched_norm = local false
+    ti = local USize 0
+    while ti < n_t.
+        w = weights[ti]
+        when /math/abs w > 1.0e-7.
+            t_attrs = doc.morphTargetAttrs targets[ti]
+            ai = local USize 0
+            while ai < t_attrs.len.
+                attr = t_attrs[ai]
+                match attr.semantic.
+                    .position => do
+                        dp = local acc/readVec3Array RScratch doc attr.accessor
+                        defer dp.deinit ()
+                        sl = dp.slice ()
+                        n = /math/min verts.len sl.len
+                        i = local USize 0
+                        while i < n.
+                            dv: /math/Vec3 = [sl[i][0], sl[i][1], sl[i][2]]
+                            verts[i].position <- verts[i].position + dv * /math/splat 3 w
+                            i <- i + 1
+                    .normal => do
+                        dn = local acc/readVec3Array RScratch doc attr.accessor
+                        defer dn.deinit ()
+                        sl = dn.slice ()
+                        n = /math/min verts.len sl.len
+                        i = local USize 0
+                        while i < n.
+                            dv: /math/Vec3 = [sl[i][0], sl[i][1], sl[i][2]]
+                            verts[i].normal <- verts[i].normal + dv * /math/splat 3 w
+                            i <- i + 1
+                        touched_norm <- true
+                    .tangent => do
+                        dt = local acc/readVec3Array RScratch doc attr.accessor
+                        defer dt.deinit ()
+                        sl = dt.slice ()
+                        n = /math/min verts.len sl.len
+                        i = local USize 0
+                        while i < n.
+                            cur = verts[i].tangent
+                            dv: /math/Vec3 = [sl[i][0], sl[i][1], sl[i][2]]
+                            d = dv * /math/splat 3 w
+                            verts[i].tangent <- [cur[0] + d[0], cur[1] + d[1], cur[2] + d[2], cur[3]]
+                            i <- i + 1
+                    _ => ()
+                ai <- ai + 1
+        ti <- ti + 1
+
+    when touched_norm.
+        i = local USize 0
+        while i < verts.len.
+            verts[i].normal <- /math/normalize verts[i].normal
+            i <- i + 1
+
+;;; Apply 4-bone CPU linear-blend skinning using `joint_matrices` from `src_verts` into `dst_verts`.
+public applySkinning = fun
+    src_verts: ptr $Rs slice gt/GltfVertex
+    joint_matrices: ptr $Rj slice /math/Mat4
+    dst_verts: ptr $Rd slice gt/GltfVertex
+-> () with [/mem/Read Rs, /mem/Read Rj, /mem/Write Rd].
+    n = /math/min src_verts.len dst_verts.len
+    jcount = joint_matrices.len
+    i = local USize 0
+    while i < n.
+        v = src_verts[i]
+        out = local v
+        wsum = v.weights[0] + v.weights[1] + v.weights[2] + v.weights[3]
+        when jcount > 0, wsum > 1.0e-6.
+            c0 = local /math/Vec4 [0.0, 0.0, 0.0, 0.0]
+            c1 = local /math/Vec4 [0.0, 0.0, 0.0, 0.0]
+            c2 = local /math/Vec4 [0.0, 0.0, 0.0, 0.0]
+            c3 = local /math/Vec4 [0.0, 0.0, 0.0, 0.0]
+            k = local USize 0
+            while k < 4.
+                wk = v.weights[k]
+                ji = USize v.joints[k]
+                when wk > 0.0, ji < jcount.
+                    jm = joint_matrices[ji]
+                    sw = /math/splat 4 wk
+                    c0 <- c0 + jm.cols[0] * sw
+                    c1 <- c1 + jm.cols[1] * sw
+                    c2 <- c2 + jm.cols[2] * sw
+                    c3 <- c3 + jm.cols[3] * sw
+                k <- k + 1
+            sm = /math/Mat4.fromCols c0 c1 c2 c3
+            sp = sm.mulVec [v.position[0], v.position[1], v.position[2], 1.0]
+            sn = sm.mulVec [v.normal[0], v.normal[1], v.normal[2], 0.0]
+            st = sm.mulVec [v.tangent[0], v.tangent[1], v.tangent[2], 0.0]
+            out.position <- [sp[0], sp[1], sp[2]]
+            out.normal <- /math/normalize [sn[0], sn[1], sn[2]]
+            tn = /math/normalize [st[0], st[1], st[2]]
+            out.tangent <- [tn[0], tn[1], tn[2], v.tangent[3]]
+        dst_verts[i] <- out
+        i <- i + 1
+
+;;; Pack a `GltfVertex` into the compact 64-byte C-ABI `GltfPackedVertex` layout.
+public packVertex = fun v: gt/GltfVertex -> gt/GltfPackedVertex.
+    gt/GltfPackedVertex{
+        .pos_u = [v.position[0], v.position[1], v.position[2], v.uv0[0]]
+        .norm_v = [v.normal[0], v.normal[1], v.normal[2], v.uv0[1]]
+        .tangent = [v.tangent[0], v.tangent[1], v.tangent[2], v.tangent[3]]
+        .color = [v.color[0], v.color[1], v.color[2], v.color[3]]
+    }
+
+;;; Compute the world-space bounding box of all meshes referenced by nodes in `scenes[scene_idx]`.
+public evaluateSceneBounds = fun
+    RScratch: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    pose: ptr $Rp (gt/GltfPose $Rpose)
+-> gt/GltfAabb with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/Read Rp
+    /mem/Read Rpose
+    /mem/ReadWrite RScratch
+    /mem/Alloc RScratch
+    /ctrl/Err
+].
+    bounds = local gt/GltfAabb.empty
+    wmats = pose.world_matrices.slice ()
+    n_nodes = doc.nodes.len ()
+    ni = local USize 0
+    while ni < n_nodes and ni < wmats.len.
+        nd = doc.nodes.get ni catch unreachable
+        when nd.mesh is val mi.
+            prims = doc.meshPrimitives mi
+            pi = local USize 0
+            while pi < prims.len.
+                when doc.findPrimitiveAttr prims[pi] .position is val pos_acc.
+                    pa = doc.accessors.get (USize pos_acc) catch unreachable
+                    local_bb = local gt/GltfAabb.empty
+                    if pa.has_min and pa.has_max.
+                        local_bb.expandPoint [pa.min_vals[0], pa.min_vals[1], pa.min_vals[2]]
+                        local_bb.expandPoint [pa.max_vals[0], pa.max_vals[1], pa.max_vals[2]]
+                    else
+                        pts = local acc/readVec3Array RScratch doc pos_acc
+                        defer pts.deinit ()
+                        psl = pts.slice ()
+                        k = local USize 0
+                        while k < psl.len.
+                            local_bb.expandPoint [psl[k][0], psl[k][1], psl[k][2]]
+                            k <- k + 1
+                    bounds.expandAabb (local_bb.transform wmats[ni])
+                pi <- pi + 1
+        ni <- ni + 1
+    bounds

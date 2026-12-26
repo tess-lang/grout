@@ -1,0 +1,446 @@
+;;; Freestanding native + `wasm32` unit tests for `/grout/gltf`:
+;;; - RFC 4648 Base64 codec, `data:` URI parsing, and relative URI normalization
+;;; - GLB v2 & glTF 2.0 JSON parsing and structural/cycle validation
+;;; - Accessor decoding (`I8`/`U8`/`I16`/`U16`/`U32`/`F32`, normalized, `byteStride`, omitted `bufferView`, sparse)
+;;; - Geometry extraction, strip/fan triangulation, normal/tangent synthesis, morph targets, and CPU skinning
+;;; - Scene hierarchy evaluation, TRS <-> `Mat4` decomposition, cameras, skin palettes, and `STEP`/`LINEAR`/`CUBICSPLINE` animations
+;;; - `GltfBuilder` and `.glb` / `.gltf` JSON roundtrip serialization
+;;; - `/grout/image`, `/grout/ecs`, `/grout/asset/AssetServer`, `GltfStore`, and `GroutGltf` integration.
+
+gltf = ~/gltf
+img = ~/image
+ecs = ~/ecs
+gfx = ~/gfx
+asset = ~/asset
+
+private box_textured_glb : str 'Constant = /comptime/embedFile "fixtures/khronos_box_textured.glb"
+private box_animated_glb : str 'Constant = /comptime/embedFile "fixtures/khronos_box_animated.glb"
+private rigged_simple_glb : str 'Constant = /comptime/embedFile "fixtures/khronos_rigged_simple.glb"
+private sample_png : str 'Constant = /comptime/embedFile "fixtures/ref_adam7.png"
+
+private test_heap = shared (array 8388608 U8) undefined
+
+private withTestHeap = fun
+    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice test_heap[..]
+    fl.run body
+
+private approxEq = fun a: F32, b: F32, eps: F32 -> Bool.
+    /math/abs (a - b) <= eps
+
+test gltf_base64_and_data_uri_roundtrip = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withTestHeap fun.
+        ;; RFC 4648 standard test vectors.
+        e0 = local gltf/encodeBase64 'Shared ""
+        defer e0.deinit ()
+        /testing/expect. /mem/eql (e0.slice ()) ""
+
+        e1 = local gltf/encodeBase64 'Shared "f"
+        defer e1.deinit ()
+        /testing/expect. /mem/eql (e1.slice ()) "Zg=="
+
+        e2 = local gltf/encodeBase64 'Shared "fo"
+        defer e2.deinit ()
+        /testing/expect. /mem/eql (e2.slice ()) "Zm8="
+
+        e3 = local gltf/encodeBase64 'Shared "foobar"
+        defer e3.deinit ()
+        /testing/expect. /mem/eql (e3.slice ()) "Zm9vYmFy"
+
+        d3 = local gltf/decodeBase64 'Shared "Zm9v\n YmFy"
+        defer d3.deinit ()
+        /testing/expect. /mem/eql (d3.slice ()) "foobar"
+
+        ;; Data URI parsing with MIME type + `;base64`.
+        uri = "data:application/octet-stream;base64,Zm9vYmFy"
+        /testing/expect. gltf/isDataUri uri
+        out = local (/mem/ArrayList 'Shared U8).empty
+        defer out.deinit ()
+        hdr = gltf/decodeDataUriInto 'Shared uri @out
+        /testing/expect. hdr.is_base64
+        /testing/expect. /mem/eql hdr.mime_type "application/octet-stream"
+        /testing/expect. /mem/eql (out.slice ()) "foobar"
+
+        ;; Relative URI joining with `%20` percent decoding.
+        joined = local gltf/resolveRelativeUri 'Shared "res://models" "my%20mesh.bin"
+        defer joined.deinit ()
+        /testing/expect. /mem/eql (joined.slice ()) "res://models/my mesh.bin"
+
+test gltf_parse_khronos_box_textured_and_image_bridge = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withTestHeap fun.
+        /testing/expect. gltf/isGlb box_textured_glb
+        doc = local gltf/parseAuto 'Shared box_textured_glb
+        defer doc.deinit ()
+
+        /testing/expectEqual (USize 1) (doc.scenes.len ())
+        /testing/expectEqual (USize 1) (doc.meshes.len ())
+        /testing/expectEqual (USize 1) (doc.materials.len ())
+        /testing/expectEqual (USize 1) (doc.images.len ())
+        /testing/expectEqual (USize 1) (doc.textures.len ())
+
+        md = local gltf/extractPrimitiveGeometry 'Shared @doc 0 0
+        defer md.deinit ()
+        /testing/expectEqual (USize 12) (md.triangleCount ())
+        /testing/expect. md.has_normals
+        /testing/expect. md.has_uv0
+        /testing/expect. md.aabb.isValid ()
+        /testing/expect. approxEq md.aabb.min[0] -0.5 1.0e-4
+        /testing/expect. approxEq md.aabb.max[0] 0.5 1.0e-4
+
+        ;; Decode embedded PNG texture via `/grout/image` bridge with automatic sRGB inference + mipmaps.
+        cs = gltf/inferImageColorSpace @doc 0
+        /testing/expect. cs == .srgb
+        reg = local (img/CodecRegistry 'Shared).withBuiltins ()
+        defer reg.deinit ()
+        tex = local gltf/decodeGltfImage @reg @doc 0 true .lanczos3
+        defer tex.deinit ()
+        /testing/expect. tex.isValid ()
+        /testing/expect. tex.width > 0 and tex.height > 0
+        /testing/expect. tex.mip_levels > 1
+        /testing/expect. tex.color_space == .srgb
+
+test gltf_parse_khronos_animated_and_rigged_skinning = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withTestHeap fun.
+        ;; BoxAnimated: node hierarchy + keyframe animation.
+        anim_doc = local gltf/parseGlb 'Shared box_animated_glb
+        defer anim_doc.deinit ()
+        /testing/expectEqual (USize 1) (anim_doc.animations.len ())
+        dur = gltf/animationDuration 'Shared @anim_doc 0
+        /testing/expect. dur > 0.5
+
+        pose0 = local gltf/evaluateSceneTransforms 'Shared @anim_doc null
+        defer pose0.deinit ()
+        pose1 = local gltf/initPose 'Shared @anim_doc
+        defer pose1.deinit ()
+        gltf/sampleAnimation 'Shared @anim_doc 0 (dur * 0.5) true @pose1
+        gltf/updateWorldTransforms 'Shared @anim_doc @pose1 null
+
+        ;; Animated node transform must differ between t=0 and mid-cycle.
+        wm0 = pose0.world_matrices.slice ()
+        wm1 = pose1.world_matrices.slice ()
+        diff = local F32 0.0
+        ni = local USize 0
+        while ni < wm0.len.
+            c = local USize 0
+            while c < 4.
+                r = local USize 0
+                while r < 4.
+                    diff <- diff + /math/abs (wm0[ni].cols[c][r] - wm1[ni].cols[c][r])
+                    r <- r + 1
+                c <- c + 1
+            ni <- ni + 1
+        /testing/expect. diff > 0.05
+
+        ;; RiggedSimple: 2-joint skeletal skinning + inverse bind matrices.
+        rig_doc = local gltf/parseGlb 'Shared rigged_simple_glb
+        defer rig_doc.deinit ()
+        /testing/expectEqual (USize 1) (rig_doc.skins.len ())
+        /testing/expectEqual (USize 1) (rig_doc.animations.len ())
+
+        rmd = local gltf/extractPrimitiveGeometry 'Shared @rig_doc 0 0
+        defer rmd.deinit ()
+        /testing/expect. rmd.has_joints
+        /testing/expect. rmd.triangleCount () > 0
+
+        rpose = local gltf/initPose 'Shared @rig_doc
+        defer rpose.deinit ()
+        rdur = gltf/animationDuration 'Shared @rig_doc 0
+        gltf/sampleAnimation 'Shared @rig_doc 0 (rdur * 0.35) true @rpose
+        gltf/updateWorldTransforms 'Shared @rig_doc @rpose null
+
+        pal = local gltf/evaluateSkinMatrices 'Shared @rig_doc @rpose 0 null
+        defer pal.deinit ()
+        /testing/expectEqual (USize 2) (pal.matrices.len ())
+
+        skinned = local (/mem/ArrayList 'Shared gltf/GltfVertex).empty
+        defer skinned.deinit ()
+        skinned.resizeFill (rmd.vertices.len ()) gltf/GltfVertex{}
+        gltf/applySkinning (rmd.vertices.slice ()) (pal.matrices.slice ()) (skinned.slice ())
+        /testing/expectEqual (rmd.vertices.len ()) (skinned.len ())
+
+test gltf_accessors_normalized_stride_and_sparse = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withTestHeap fun.
+        ;; Craft a raw binary buffer containing:
+        ;; - 3 interleaved records of [U8x4 normalized color @ +0, I16x2 @ +4] (byteStride = 8, 24 bytes total)
+        ;; - sparse indices [U8: 1] @ +24 (1 byte, padded to 4)
+        ;; - sparse values [F32: 42.5] @ +28 (4 bytes)
+        bin = local (/mem/ArrayList 'Shared U8).empty
+        defer bin.deinit ()
+        ;; Record 0: color=(255,0,128,255), i16=(32767, -32767)
+        bin.appendSlice [U8 255, 0, 128, 255][..]
+        /bits/appendLeU16 @bin 32767
+        /bits/appendLeU16 @bin (/instr/castWrap U16 (I16 -32767))
+        ;; Record 1: color=(0,255,0,255), i16=(0, 16384)
+        bin.appendSlice [U8 0, 255, 0, 255][..]
+        /bits/appendLeU16 @bin 0
+        /bits/appendLeU16 @bin 16384
+        ;; Record 2: color=(0,0,255,0), i16=(-32768, 0) -> normalized I16 clamp to -1.0
+        bin.appendSlice [U8 0, 0, 255, 0][..]
+        /bits/appendLeU16 @bin (/instr/castWrap U16 (I16 -32768))
+        /bits/appendLeU16 @bin 0
+        ;; Sparse indices @ 24: [1, 0, 0, 0]
+        bin.appendSlice [U8 1, 0, 0, 0][..]
+        ;; Sparse values @ 28: [F32 42.5]
+        /bits/appendLeU32 @bin (/refl/bitCast U32 (F32 42.5))
+
+        b64_bin = local gltf/encodeBase64 'Shared (bin.slice ())
+        defer b64_bin.deinit ()
+
+        json = local (/mem/ArrayList 'Shared U8).empty
+        defer json.deinit ()
+        json.appendSlice "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":32,\"uri\":\"data:application/octet-stream;base64,"
+        json.appendSlice (b64_bin.slice ())
+        json.appendSlice "\"}],\"bufferViews\":["
+        json.appendSlice "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":24,\"byteStride\":8},"
+        json.appendSlice "{\"buffer\":0,\"byteOffset\":24,\"byteLength\":1},"
+        json.appendSlice "{\"buffer\":0,\"byteOffset\":28,\"byteLength\":4}"
+        json.appendSlice "],\"accessors\":["
+        json.appendSlice "{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5121,\"normalized\":true,\"count\":3,\"type\":\"VEC4\"},"
+        json.appendSlice "{\"bufferView\":0,\"byteOffset\":4,\"componentType\":5122,\"normalized\":true,\"count\":3,\"type\":\"VEC2\"},"
+        json.appendSlice "{\"componentType\":5126,\"count\":4,\"type\":\"SCALAR\",\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":1,\"componentType\":5121},\"values\":{\"bufferView\":2}}}"
+        json.appendSlice "]}"
+
+        doc = local gltf/parseGltf 'Shared (json.slice ())
+        defer doc.deinit ()
+
+        cols = local gltf/readColorsRgba 'Shared @doc 0
+        defer cols.deinit ()
+        csl = cols.slice ()
+        /testing/expectEqual (USize 3) csl.len
+        /testing/expect. approxEq csl[0][0] 1.0 1.0e-4
+        /testing/expect. approxEq csl[1][1] 1.0 1.0e-4
+        /testing/expect. approxEq csl[2][3] 0.0 1.0e-4
+
+        v2s = local gltf/readVec2Array 'Shared @doc 1
+        defer v2s.deinit ()
+        v2sl = v2s.slice ()
+        /testing/expect. approxEq v2sl[0][0] 1.0 1.0e-4
+        /testing/expect. approxEq v2sl[0][1] -1.0 1.0e-4
+        /testing/expect. approxEq v2sl[2][0] -1.0 1.0e-4
+
+        ;; Sparse accessor with omitted bufferView: [0.0, 42.5, 0.0, 0.0].
+        sp = local gltf/readScalarsF32 'Shared @doc 2
+        defer sp.deinit ()
+        spsl = sp.slice ()
+        /testing/expectEqual (USize 4) spsl.len
+        /testing/expect. approxEq spsl[0] 0.0 1.0e-5
+        /testing/expect. approxEq spsl[1] 42.5 1.0e-5
+        /testing/expect. approxEq spsl[2] 0.0 1.0e-5
+        /testing/expect. approxEq spsl[3] 0.0 1.0e-5
+
+test gltf_validation_rejects_cyclic_nodes_and_bad_headers = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withTestHeap fun.
+        ;; Bad GLB magic must fail.
+        bad_ok = do
+            d = local gltf/parseGlb 'Shared "NOT_A_GLB_FILE_AT_ALL_0000"
+            d.deinit ()
+            true
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+        /testing/expect. not bad_ok
+
+        ;; Cyclic node graph (0 -> 1 -> 0) must fail with CyclicNodeGraph.
+        cyc_json = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}"
+        cyc_ok = do
+            d = local gltf/parseGltf 'Shared cyc_json
+            d.deinit ()
+            true
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+        /testing/expect. not cyc_ok
+
+test gltf_trs_decomposition_cubicspline_and_geometry_synthesis = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withTestHeap fun.
+        ;; TRS -> Mat4 -> TRS roundtrip.
+        q_in = /math/Quat.fromAxisAngle [0.0, 1.0, 0.0] 1.1
+        trs_in = gltf/NodeTrs{
+            .translation = [3.5, -2.0, 7.25]
+            .rotation = q_in
+            .scale = [2.0, 0.5, 1.5]
+        }
+        m = gltf/composeTrsMat4 trs_in
+        trs_out = gltf/decomposeMat4 m
+        /testing/expect. approxEq trs_out.translation[0] 3.5 1.0e-4
+        /testing/expect. approxEq trs_out.translation[1] -2.0 1.0e-4
+        /testing/expect. approxEq trs_out.scale[0] 2.0 1.0e-4
+        /testing/expect. approxEq trs_out.scale[1] 0.5 1.0e-4
+        /testing/expect. approxEq (/math/abs (/math/dot trs_out.rotation.v q_in.v)) 1.0 1.0e-4
+
+        ;; Mat4 inverse check: M * M^-1 == I.
+        inv = gltf/mat4Inverse m orelse /ctrl/fail 'Singular "expected invertible matrix"
+        prod = m.mul inv
+        /testing/expect. approxEq prod.cols[0][0] 1.0 1.0e-4
+        /testing/expect. approxEq prod.cols[1][1] 1.0 1.0e-4
+        /testing/expect. approxEq prod.cols[3][0] 0.0 1.0e-4
+
+        ;; Triangle strip + missing normals/tangents synthesis.
+        verts = local [
+            gltf/GltfVertex{ .position = [0.0, 0.0, 0.0], .uv0 = [0.0, 0.0] }
+            gltf/GltfVertex{ .position = [1.0, 0.0, 0.0], .uv0 = [1.0, 0.0] }
+            gltf/GltfVertex{ .position = [0.0, 1.0, 0.0], .uv0 = [0.0, 1.0] }
+            gltf/GltfVertex{ .position = [1.0, 1.0, 0.0], .uv0 = [1.0, 1.0] }
+        ]
+        tris = local [U32 0, 1, 2, 1, 3, 2]
+        gltf/generateNormals (@verts)[..] (@tris)[..]
+        gltf/generateTangents 'Shared (@verts)[..] (@tris)[..] true
+        /testing/expect. approxEq verts[0].normal[2] 1.0 1.0e-4
+        /testing/expect. approxEq verts[0].tangent[0] 1.0 1.0e-4
+
+test gltf_builder_glb_and_gltf_json_roundtrip = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withTestHeap fun.
+        b = local (gltf/GltfBuilder 'Shared).init ()
+        defer b.deinit ()
+
+        img_i = b.addImageBytes "checker" "image/png" sample_png
+        samp_i = b.addSampler gltf/Sampler{ .mag_filter = .linear, .min_filter = .linear_mipmap_linear }
+        tex_i = b.addTexture img_i samp_i
+        mat_i = b.addMaterial "hero_mat" gltf/Material{
+            .pbr = gltf/PbrMetallicRoughness{
+                .base_color_factor = [0.8, 0.9, 1.0, 1.0]
+                .base_color_texture = gltf/TextureInfo{ .index = tex_i }
+                .metallic_factor = 0.25
+                .roughness_factor = 0.5
+            }
+            .double_sided = true
+            .emissive_factor = [0.1, 0.2, 0.3]
+            .emissive_strength = 2.0
+        }
+
+        verts = local [
+            gltf/GltfVertex{ .position = [0.0, 0.0, 0.0], .normal = [0.0, 0.0, 1.0], .uv0 = [0.0, 0.0] }
+            gltf/GltfVertex{ .position = [1.0, 0.0, 0.0], .normal = [0.0, 0.0, 1.0], .uv0 = [1.0, 0.0] }
+            gltf/GltfVertex{ .position = [0.0, 1.0, 0.0], .normal = [0.0, 0.0, 1.0], .uv0 = [0.0, 1.0] }
+        ]
+        inds = local [U32 0, 1, 2]
+        mesh_i = b.addMesh "tri_mesh" (@verts)[..] (@inds)[..] mat_i true false
+        cam_i = b.addCamera "main_cam" gltf/Camera{
+            .kind = .perspective
+            .perspective = gltf/CameraPerspective{ .yfov = 1.0, .znear = 0.1, .zfar = 100.0 }
+        }
+        child_n = b.addNode "mesh_node" gltf/NodeTrs{ .translation = [1.0, 2.0, 3.0] } mesh_i null null
+        cam_n = b.addNode "cam_node" gltf/NodeTrs{ .translation = [0.0, 0.0, 5.0] } null cam_i null
+        kids = local [child_n, cam_n]
+        root_n = b.addNodeWithChildren "root" gltf/NodeTrs{ .scale = [2.0, 2.0, 2.0] } null null null (@kids)[..]
+        roots = local [root_n]
+        _ = b.addScene "main" (@roots)[..]
+
+        ;; Add a CUBICSPLINE translation animation on `child_n`.
+        t_vals = local [F32 0.0, 1.0]
+        t_acc = b.addFloatAccessor .scalar (@t_vals)[..] .none
+        ;; 2 keyframes * 3 (in, val, out) * 3 components = 18 floats.
+        v_vals = local [
+            F32 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            F32 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        ]
+        v_acc = b.addFloatAccessor .vec3 (@v_vals)[..] .none
+        samps = local [gltf/AnimationSampler{ .input = t_acc, .output = v_acc, .interpolation = .cubic_spline }]
+        chs = local [gltf/AnimationChannel{ .sampler = 0, .target_node = child_n, .target_path = .translation }]
+        _ = b.addAnimation "slide" (@samps)[..] (@chs)[..]
+
+        ;; Export to GLB v2 and re-parse.
+        glb = local b.buildGlb ()
+        defer glb.deinit ()
+        /testing/expect. gltf/isGlb (glb.slice ())
+        /testing/expectEqual (USize 0) (glb.len () % 4)
+
+        doc1 = local gltf/parseGlb 'Shared (glb.slice ())
+        defer doc1.deinit ()
+        /testing/expectEqual (USize 1) (doc1.meshes.len ())
+        /testing/expectEqual (USize 1) (doc1.materials.len ())
+        /testing/expectEqual (USize 1) (doc1.cameras.len ())
+        /testing/expectEqual (USize 3) (doc1.nodes.len ())
+        /testing/expectEqual (USize 1) (doc1.animations.len ())
+        m1 = doc1.materials.get 0 catch unreachable
+        /testing/expect. m1.double_sided
+        /testing/expect. approxEq m1.emissive_strength 2.0 1.0e-4
+
+        ;; Evaluate CUBICSPLINE animation at t = 0.5 -> Hermite midpoint = 5.0 * root scale(2.0) = 10.0.
+        pose = local gltf/initPose 'Shared @doc1
+        defer pose.deinit ()
+        gltf/sampleAnimation 'Shared @doc1 0 0.5 false @pose
+        gltf/updateWorldTransforms 'Shared @doc1 @pose null
+        wm = pose.world_matrices.slice ()
+        /testing/expect. approxEq wm[USize child_n].cols[3][0] 10.0 1.0e-3
+
+        ;; Export to self-contained `.gltf` JSON with Base64 data URI and re-parse.
+        jbytes = local b.buildGltfJson ()
+        defer jbytes.deinit ()
+        doc2 = local gltf/parseAuto 'Shared (jbytes.slice ())
+        defer doc2.deinit ()
+        /testing/expectEqual (USize 1) (doc2.meshes.len ())
+        md2 = local gltf/extractPrimitiveGeometry 'Shared @doc2 0 0
+        defer md2.deinit ()
+        /testing/expectEqual (USize 1) (md2.triangleCount ())
+
+test gltf_ecs_bridge_asset_server_and_store_contract = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withTestHeap fun.
+        ;; Spawn BoxAnimated into a `/grout/ecs/World` and verify hierarchy propagation.
+        doc = local gltf/parseGlb 'Shared box_animated_glb
+        defer doc.deinit ()
+
+        world = local (ecs/World 'Shared 'Shared).init ()
+        defer (world.deinit () catch ())
+        handles = gltf/registerGltfComponents @world
+        ents = local gltf/spawnSceneIntoWorld 'Shared @world handles gltf/GltfId.invalid @doc null
+        defer ents.deinit ()
+        /testing/expectEqual (doc.nodes.len ()) (ents.len ())
+        /testing/expect. world.entityCount () > 0
+
+        ;; Mutate a root entity's local translation and re-sync world transforms.
+        roots = doc.sceneNodes 0
+        r_ent = ents.get (USize roots[0]) catch unreachable
+        when world.get r_ent handles.local_transform is val lt.
+            lt.translation <- [5.0, 0.0, 0.0]
+            lt.use_matrix <- false
+        root_ents = local [r_ent]
+        gltf/syncGltfWorldTransforms 'Shared @world handles (@root_ents)[..]
+        wt = world.get r_ent handles.world_transform orelse /ctrl/fail 'MissingComp "missing world transform"
+        /testing/expect. approxEq wt.matrix.cols[3][0] 5.0 1.0e-4
+
+        ;; Exercise `GltfStore.loadFromAssetServer` + `runWithGltfStore` + generational handle invalidation.
+        srv = local (asset/AssetServer 'Shared).init ()
+        defer srv.deinit ()
+        _ = srv.mountEmbeddedRaw "models/box.glb" box_textured_glb 0
+
+        gst = local (gltf/GltfStore 'Shared).init ()
+        defer gst.deinit ()
+        id = gst.loadFromAssetServer @srv "models/box.glb"
+        /testing/expect. id.isValid ()
+        /testing/expectEqual (U32 1) (gst.activeCount ())
+
+        ist = local (img/ImageStore 'Shared).init ()
+        defer ist.deinit ()
+        rec = local (gfx/GfxRecorder 'Shared).init 640 480
+        defer rec.deinit ()
+
+        gltf/runWithGltfStore @gst fun.
+            img/runWithImageStore @ist fun.
+                gfx/runWithGfxRecorder @rec fun.
+                    /testing/expectEqual (U32 1) (gltf/GroutGltf.meshCount id)
+                    /testing/expectEqual (U32 1) (gltf/GroutGltf.imageCount id)
+                    tex = gltf/uploadHostGltfImageToGfx 'Shared id 0 true
+                    /testing/expect. tex.isValid ()
+                    /testing/expectEqual (U32 1) rec.textures_created
+                    gltf/GroutGltf.unload id
+                    ;; Stale handle must now safely return 0.
+                    /testing/expectEqual (U32 0) (gltf/GroutGltf.meshCount id)

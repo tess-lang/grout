@@ -1,0 +1,356 @@
+;;; Host-side generational `GltfStore R` owning resident `GltfDocument R`s, cached unpacked
+;;; primitives, evaluated poses/skin palettes, and `/grout/asset/AssetServer` URI loading.
+;;;
+;;; Powers native hosts (`runWithGltfStore`), Wasmtime hosts (`"grout.gltf"`), and the
+;;; freestanding `grout_gltf_host.wasm` browser/Node host adapter.
+
+gt = ~/gltf/types
+b64 = ~/gltf/base64
+prs = ~/gltf/parser
+geo = ~/gltf/geometry
+scn = ~/gltf/scene
+asset = ~/asset
+
+private CachedPrim = fun R: Region -> Type.
+    struct {
+        .mesh_idx: U32 = 0
+        .prim_idx: U32 = 0
+        .data: gt/GltfMeshData R = (gt/GltfMeshData R).empty
+    }
+
+private GltfSlot = fun R: Region -> Type.
+    struct {
+        .alive: Bool = false
+        .generation: U32 = 1
+        .doc: gt/GltfDocument R = (gt/GltfDocument R).empty
+        .pose: gt/GltfPose R = (gt/GltfPose R).empty
+        .prim_cache: /mem/ArrayList R (CachedPrim R) = (/mem/ArrayList R (CachedPrim R)).empty
+    }
+
+private dirnameSlice = fun path: str $R -> str R with [/mem/Read R].
+    i = local path.len
+    while i > 0.
+        i <- i - 1
+        when path[i] == '/' or path[i] == '\\'.
+            return path[0 ..< i]
+    path[0 ..< 0]
+
+;;; Host-side glTF 2.0 store managing generational `GltfId` handles in region `R`.
+public GltfStore = fun R: Region -> Type.
+    Slot = GltfSlot R
+    SlotList = /mem/ArrayList R Slot
+
+    newtype struct {
+        ;;; Generational resident glTF document slots.
+        .slots: SlotList = SlotList.empty
+        ;;; Number of currently live glTF documents.
+        .active_count: U32 = 0
+    } with
+        ;;; Initialize an empty `GltfStore R`.
+        init = fun -> Self.
+            Self{}
+
+        private deinitSlot = fun sp: ptr $Rs Slot -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+                pi = local USize 0
+                while pi < sp.prim_cache.len ().
+                    cp = sp.prim_cache.getPtr pi catch unreachable
+                    cp.data.deinit ()
+                    pi <- pi + 1
+                sp.prim_cache.deinit ()
+                sp.pose.deinit ()
+                sp.doc.deinit ()
+                sp.alive <- false
+
+        ;;; Release all resident glTF documents, cached geometries, and pose buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            i = local USize 0
+            while i < self.slots.len ().
+                sp = self.slots.getPtr i catch unreachable
+                when sp.alive. deinitSlot sp
+                i <- i + 1
+            self.slots.deinit ()
+            self.active_count <- 0
+
+        ;;; Return the number of currently resident glTF documents.
+        activeCount = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs].
+            self.active_count
+
+        private getSlotPtr = fun self: ptr $Rs Self, id: gt/GltfId -> opt ptr R Slot
+            with [/mem/Read Rs, /mem/Read R].
+                unless id.isValid (). return null
+                idx = id.slot ()
+                when idx >= self.slots.len (). return null
+                sp = self.slots.getPtr idx catch unreachable
+                when not sp.alive or sp.generation != id.generation (). return null
+                sp
+
+        ;;; Insert an already-parsed `GltfDocument R` into a generational slot, returning its `GltfId`.
+        insertDoc = fun self: ptr $Rs Self, doc_in: gt/GltfDocument R -> gt/GltfId
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                doc = local doc_in
+                unwind defer doc.deinit ()
+                pose = local scn/evaluateSceneTransforms R @doc null
+                unwind defer pose.deinit ()
+
+                n = self.slots.len ()
+                i = local USize 0
+                while i < n.
+                    sp = self.slots.getPtr i catch unreachable
+                    unless sp.alive.
+                        sp.alive <- true
+                        sp.doc <- doc
+                        sp.pose <- pose
+                        sp.prim_cache <- (/mem/ArrayList R (CachedPrim R)).empty
+                        self.active_count <- self.active_count + 1
+                        return gt/GltfId.make (/instr/castWrap U32 i) sp.generation
+                    i <- i + 1
+
+                when n >= gt/max_gltf_docs.
+                    /ctrl/fail 'GltfStoreFull "GltfStore reached max_gltf_docs capacity"
+                self.slots.append Slot{
+                    .alive = true
+                    .generation = 1
+                    .doc = doc
+                    .pose = pose
+                }
+                self.active_count <- self.active_count + 1
+                gt/GltfId.make (/instr/castWrap U32 n) 1
+
+        ;;; Auto-detect `.glb` or `.gltf` bytes and parse into a new resident `GltfId`.
+        loadBytes = fun self: ptr $Rs Self, bytes: str $Rb -> gt/GltfId
+            with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                doc = prs/parseAuto R bytes
+                self.insertDoc doc
+
+        ;;; Load a `.glb` or `.gltf` asset from `server` at `res_path`, resolving relative external URIs via `server`.
+        loadFromAssetServer = fun
+            self: ptr $Rs Self
+            server: ptr $Ra (asset/AssetServer $RM)
+            res_path: str $Rp
+        -> gt/GltfId with [
+            /mem/ReadWrite Rs
+            /mem/Read Ra
+            /mem/Read RM
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            view = server.getBytes res_path
+            base_dir = dirnameSlice res_path
+
+            resolveFromServer = fun uri: str R -> opt (/mem/ArrayList R U8)
+                with [
+                    /mem/ReadWrite R
+                    /mem/Alloc R
+                    /ctrl/Err
+                    /mem/Read Ra
+                    /mem/Read RM
+                    /mem/Read Rp
+                ].
+                    joined = local b64/resolveRelativeUri R base_dir uri
+                    defer joined.deinit ()
+                    do
+                        v = server.getBytes (joined.slice ())
+                        out = local (/mem/ArrayList R U8).empty
+                        unwind defer out.deinit ()
+                        match v.
+                            .embedded s => out.appendSlice s
+                            .owned s => out.appendSlice s
+                        out
+                    where
+                        /ctrl/Err => fun _: /ctrl/Error -> opt (/mem/ArrayList R U8). null
+
+            doc = match view.
+                .embedded s => if prs/isGlb s. prs/parseGlb R s else prs/parseGltfWithResolver R s resolveFromServer
+                .owned s => if prs/isGlb s. prs/parseGlb R s else prs/parseGltfWithResolver R s resolveFromServer
+            self.insertDoc doc
+
+        ;;; Look up a live `GltfDocument R` pointer by `id`, or `null` if invalid/stale.
+        getDocPtr = fun self: ptr $Rs Self, id: gt/GltfId -> opt ptr R (gt/GltfDocument R)
+            with [/mem/Read Rs, /mem/Read R].
+                sp = self.getSlotPtr id orelse return null
+                @sp.doc
+
+        ;;; Look up the cached evaluated `GltfPose R` pointer for `id`, or `null` if invalid/stale.
+        getPosePtr = fun self: ptr $Rs Self, id: gt/GltfId -> opt ptr R (gt/GltfPose R)
+            with [/mem/Read Rs, /mem/Read R].
+                sp = self.getSlotPtr id orelse return null
+                @sp.pose
+
+        ;;; Retrieve (or lazily unpack & cache) `GltfMeshData R` for `(id, mesh_idx, prim_idx)`.
+        getPrimitiveDataPtr = fun
+            self: ptr $Rs Self
+            id: gt/GltfId
+            mesh_idx: U32
+            prim_idx: U32
+        -> opt ptr R (gt/GltfMeshData R) with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            sp = self.getSlotPtr id orelse return null
+            i = local USize 0
+            while i < sp.prim_cache.len ().
+                cp = sp.prim_cache.getPtr i catch unreachable
+                when cp.mesh_idx == mesh_idx, cp.prim_idx == prim_idx.
+                    return @cp.data
+                i <- i + 1
+
+            data = local geo/extractPrimitiveGeometry R (@sp.doc) mesh_idx prim_idx
+            unwind defer data.deinit ()
+            idx = sp.prim_cache.len ()
+            sp.prim_cache.append (CachedPrim R){
+                .mesh_idx = mesh_idx
+                .prim_idx = prim_idx
+                .data = data
+            }
+            cp = sp.prim_cache.getPtr idx catch unreachable
+            @cp.data
+
+        ;;; Evaluate rest or animated pose (`anim_idx < 0` resets to rest pose) and update world transforms.
+        evaluatePose = fun
+            self: ptr $Rs Self
+            id: gt/GltfId
+            scene_idx: U32
+            anim_idx: I32
+            time_sec: F32
+            looping: Bool
+        -> Bool with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            sp = self.getSlotPtr id orelse return false
+            scn/resetPose (@sp.doc) (@sp.pose)
+            when anim_idx >= 0, USize (/instr/castWrap U32 anim_idx) < sp.doc.animations.len ().
+                scn/sampleAnimation R (@sp.doc) (/instr/castWrap U32 anim_idx) time_sec looping (@sp.pose)
+            eff_sc: opt U32 = if USize scene_idx < sp.doc.scenes.len (). scene_idx else null
+            scn/updateWorldTransforms R (@sp.doc) (@sp.pose) eff_sc
+            true
+
+        ;;; Pack `materials[mat_idx]` into fixed C-ABI `GltfMaterialPacked` layout.
+        readMaterialPacked = fun
+            self: ptr $Rs Self
+            id: gt/GltfId
+            mat_idx: U32
+        -> opt gt/GltfMaterialPacked with [/mem/Read Rs, /mem/Read R].
+            sp = self.getSlotPtr id orelse return null
+            when USize mat_idx >= sp.doc.materials.len (). return null
+            m = sp.doc.materials.get (USize mat_idx) catch unreachable
+
+            resolveImg = fun ti_opt: opt gt/TextureInfo -> I32.
+                match ti_opt.
+                    val ti => match sp.doc.textureImageIndex ti.index.
+                        val ii => /instr/castWrap I32 ii
+                        null => -1
+                    null => -1
+
+            n_img: I32 = match m.normal_texture.
+                val nt => resolveImg nt.info
+                null => -1
+            n_scale: F32 = match m.normal_texture.
+                val nt => nt.scale
+                null => 1.0
+            o_img: I32 = match m.occlusion_texture.
+                val ot => resolveImg ot.info
+                null => -1
+            o_str: F32 = match m.occlusion_texture.
+                val ot => ot.strength
+                null => 1.0
+
+            em = m.emissive_factor * /math/splat 3 m.emissive_strength
+            gt/GltfMaterialPacked{
+                .base_color_factor = /math/vec4ToArray m.pbr.base_color_factor
+                .emissive_cutoff = [em[0], em[1], em[2], m.alpha_cutoff]
+                .pbr_scalars = [m.pbr.metallic_factor, m.pbr.roughness_factor, n_scale, o_str]
+                .image_indices = [
+                    resolveImg m.pbr.base_color_texture
+                    resolveImg m.pbr.metallic_roughness_texture
+                    n_img
+                    resolveImg m.emissive_texture
+                ]
+                .alpha_mode = /refl/convert U8 m.alpha_mode
+                .double_sided = if m.double_sided. 1 else 0
+                .unlit = if m.unlit. 1 else 0
+                .occlusion_image = o_img
+            }
+
+        ;;; Evaluate skinned (and/or morphed) vertices for `nodes[node_idx]` primitive `prim_idx` into `out_packed`.
+        evaluateNodePrimitivePacked = fun
+            self: ptr $Rs Self
+            id: gt/GltfId
+            node_idx: U32
+            prim_idx: U32
+            out_packed: ptr $Ro (/mem/ArrayList R gt/GltfPackedVertex)
+        -> Bool with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            sp = self.getSlotPtr id orelse return false
+            when USize node_idx >= sp.doc.nodes.len (). return false
+            nd = sp.doc.nodes.get (USize node_idx) catch unreachable
+            mi = nd.mesh orelse return false
+            md = self.getPrimitiveDataPtr id mi prim_idx orelse return false
+
+            src_verts = md.vertices.slice ()
+            vcount = src_verts.len
+            out_packed.clear ()
+            out_packed.ensureCapacity vcount
+
+            work = local (/mem/ArrayList R gt/GltfVertex).empty
+            defer work.deinit ()
+            work.appendSlice src_verts
+
+            prims = sp.doc.meshPrimitives mi
+            when USize prim_idx < prims.len.
+                mw = sp.pose.nodeWeights node_idx
+                when mw.len > 0.
+                    geo/applyMorphTargets R (@sp.doc) prims[USize prim_idx] mw (work.slice ())
+
+            when nd.skin is val sk_idx, md.has_joints.
+                pal = local scn/evaluateSkinMatrices R (@sp.doc) (@sp.pose) sk_idx node_idx
+                defer pal.deinit ()
+                skinned = local (/mem/ArrayList R gt/GltfVertex).empty
+                defer skinned.deinit ()
+                skinned.resizeFill vcount gt/GltfVertex{}
+                geo/applySkinning (work.slice ()) (pal.matrices.slice ()) (skinned.slice ())
+                sl = skinned.slice ()
+                i = local USize 0
+                while i < sl.len.
+                    out_packed.append (geo/packVertex sl[i])
+                    i <- i + 1
+                return true
+
+            sl = work.slice ()
+            i = local USize 0
+            while i < sl.len.
+                out_packed.append (geo/packVertex sl[i])
+                i <- i + 1
+            true
+
+        ;;; Borrow embedded image bytes for `(id, img_idx)`, or empty slice when invalid/unresolved.
+        imageBytes = fun self: ptr $Rs Self, id: gt/GltfId, img_idx: U32 -> str R
+            with [/mem/Read Rs, /mem/Read R].
+                sp = self.getSlotPtr id orelse return /mem/emptySlice R U8
+                sp.doc.imageBytes img_idx catch /mem/emptySlice R U8
+
+        ;;; Compute world-space bounding box of `id` at its current evaluated pose.
+        sceneBounds = fun self: ptr $Rs Self, id: gt/GltfId -> gt/GltfAabb
+            with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                sp = self.getSlotPtr id orelse return gt/GltfAabb.empty
+                geo/evaluateSceneBounds R (@sp.doc) (@sp.pose)
+
+        ;;; Release the document at `id` and advance its slot generation to invalidate stale handles.
+        unload = fun self: ptr $Rs Self, id: gt/GltfId -> Bool
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+                unless id.isValid (). return false
+                idx = id.slot ()
+                when idx >= self.slots.len (). return false
+                sp = self.slots.getPtr idx catch unreachable
+                when not sp.alive or sp.generation != id.generation (). return false
+                deinitSlot sp
+                next_gen = (sp.generation + 1) band 0xFFFF
+                sp.generation <- if next_gen == 0. 1 else next_gen
+                when self.active_count > 0.
+                    self.active_count <- self.active_count - 1
+                true

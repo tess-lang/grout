@@ -1,0 +1,247 @@
+;;; Bridge instantiating parsed `/grout/gltf` scene hierarchies into `/grout/ecs/World` with
+;;; portable C-ABI transform/mesh/camera components and `ChildOf` parent-child relations.
+
+gt = ~/gltf/types
+scn = ~/gltf/scene
+ecs = ~/ecs
+
+;;; Short UTF-8 node name component attached to spawned glTF entities.
+public GltfNodeName = struct {
+    ;;; Truncated UTF-8 node name (`<= 31` bytes).
+    .name: ecs/ShortName = ecs/ShortName.empty
+}
+
+;;; Local transform component for a spawned glTF scene node.
+public GltfLocalTransform = struct {
+    ;;; Local translation `[x, y, z]`.
+    .translation: /math/Vec3 = [0.0, 0.0, 0.0]
+    ;;; Local unit quaternion rotation `[x, y, z, w]`.
+    .rotation: /math/Quat = /math/Quat.identity
+    ;;; Local non-uniform scale `[sx, sy, sz]`.
+    .scale: /math/Vec3 = [1.0, 1.0, 1.0]
+    ;;; Authored local 4x4 matrix (used directly when `use_matrix` is `true`).
+    .matrix: /math/Mat4 = /math/Mat4.identity
+    ;;; Whether `matrix` overrides TRS composition.
+    .use_matrix: Bool = false
+}
+
+;;; World-space 4x4 transform component propagated from `GltfLocalTransform` down `ChildOf` trees.
+public GltfWorldTransform = struct {
+    ;;; Column-major world-space 4x4 transform matrix.
+    .matrix: /math/Mat4 = /math/Mat4.identity
+}
+
+;;; Component linking an ECS entity to a mesh (and optional skin) in a loaded glTF document.
+public GltfMeshRef = struct {
+    ;;; Host `GltfId` (or `GltfId.invalid` for standalone documents).
+    .gltf_id: gt/GltfId = gt/GltfId.invalid
+    ;;; Zero-based index into `GltfDocument.meshes`.
+    .mesh_index: U32 = 0
+    ;;; Zero-based index into `GltfDocument.skins`, or `-1` when unskinned.
+    .skin_index: I32 = -1
+    ;;; Original glTF node index in the source document.
+    .node_index: U32 = 0
+}
+
+;;; Component linking an ECS entity to a camera in a loaded glTF document.
+public GltfCameraRef = struct {
+    ;;; Host `GltfId` (or `GltfId.invalid` for standalone documents).
+    .gltf_id: gt/GltfId = gt/GltfId.invalid
+    ;;; Zero-based index into `GltfDocument.cameras`.
+    .camera_index: U32 = 0
+}
+
+;;; Pre-registered ECS component and relation handle bundle for `/grout/gltf` scenes.
+public GltfEcsHandles = struct {
+    ;;; `GltfNodeName` component handle.
+    .node_name: ecs/Component GltfNodeName
+    ;;; `GltfLocalTransform` component handle.
+    .local_transform: ecs/Component GltfLocalTransform
+    ;;; `GltfWorldTransform` component handle.
+    .world_transform: ecs/Component GltfWorldTransform
+    ;;; `GltfMeshRef` component handle.
+    .mesh_ref: ecs/Component GltfMeshRef
+    ;;; `GltfCameraRef` component handle.
+    .camera_ref: ecs/Component GltfCameraRef
+    ;;; Exclusive parent-child relation (`child -> parent`).
+    .child_of: ecs/Relation
+}
+
+;;; Register all standard glTF scene components and the exclusive `"ChildOf"` relation on `world`.
+public registerGltfComponents = fun
+    world: ptr $Rw (ecs/World $RM $RSlab)
+-> GltfEcsHandles with [
+    /mem/Read Rw
+    /mem/ReadWrite RM
+    /mem/Alloc RM
+    /ctrl/Err
+].
+    GltfEcsHandles{
+        .node_name = world.registerComponent GltfNodeName "gltf.NodeName"
+        .local_transform = world.registerComponent GltfLocalTransform "gltf.LocalTransform"
+        .world_transform = world.registerComponent GltfWorldTransform "gltf.WorldTransform"
+        .mesh_ref = world.registerComponent GltfMeshRef "gltf.MeshRef"
+        .camera_ref = world.registerComponent GltfCameraRef "gltf.CameraRef"
+        .child_of = world.registerRelation "ChildOf" .exclusive
+    }
+
+;;; Spawn all nodes of `scenes[scene_idx]` (or the default scene) into `world` with `ChildOf` links.
+;;;
+;;; Returns an `ArrayList R ecs/EntityId` indexed by glTF node index (`EntityId.invalid` for nodes
+;;; outside the requested scene).
+public spawnSceneIntoWorld = fun
+    R: Region
+    world: ptr $Rw (ecs/World $RM $RSlab)
+    handles: GltfEcsHandles
+    gltf_id: gt/GltfId
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    scene_idx: opt U32 = null
+-> /mem/ArrayList R ecs/EntityId with [
+    /mem/ReadWrite Rw
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    pose = local scn/evaluateSceneTransforms R doc scene_idx
+    defer pose.deinit ()
+    wmats = pose.world_matrices.slice ()
+
+    n_nodes = doc.nodes.len ()
+    entities = local (/mem/ArrayList R ecs/EntityId).empty
+    unwind defer entities.deinit ()
+    entities.resizeFill n_nodes ecs/EntityId.null_entity
+    esl = entities.slice ()
+
+    eff_scene = match scene_idx.
+        val s => val s
+        null => doc.activeSceneIndex ()
+
+    Work = struct {
+        .node_idx: U32
+        .parent_ent: ecs/EntityId
+    }
+    stack = local (/mem/ArrayList R Work).empty
+    defer stack.deinit ()
+
+    match eff_scene.
+        val si => do
+            roots = doc.sceneNodes si
+            ri = local USize 0
+            while ri < roots.len.
+                stack.append Work{ .node_idx = roots[ri], .parent_ent = ecs/EntityId.null_entity }
+                ri <- ri + 1
+        null => do
+            ri = local USize 0
+            while ri < n_nodes.
+                nd = doc.nodes.get ri catch unreachable
+                when nd.parent == null.
+                    stack.append Work{ .node_idx = /instr/castWrap U32 ri, .parent_ent = ecs/EntityId.null_entity }
+                ri <- ri + 1
+
+    while stack.len () > 0.
+        top = stack.len () - 1
+        w = stack.get top catch unreachable
+        stack.count <- top
+
+        ni = USize w.node_idx
+        when ni >= n_nodes or esl[ni] != ecs/EntityId.null_entity. continue
+
+        nd = doc.nodes.get ni catch unreachable
+        ent = world.spawn ()
+        esl[ni] <- ent
+
+        world.add ent handles.node_name GltfNodeName{ .name = ecs/ShortName.fromSlice (doc.strSlice nd.name) }
+        world.add ent handles.local_transform GltfLocalTransform{
+            .translation = nd.trs.translation
+            .rotation = nd.trs.rotation
+            .scale = nd.trs.scale
+            .matrix = nd.matrix
+            .use_matrix = nd.has_matrix
+        }
+        world.add ent handles.world_transform GltfWorldTransform{
+            .matrix = if ni < wmats.len. wmats[ni] else /math/Mat4.identity
+        }
+        when nd.mesh is val mi.
+            sk_i: I32 = match nd.skin.
+                val si => /instr/castWrap I32 si
+                null => -1
+            world.add ent handles.mesh_ref GltfMeshRef{
+                .gltf_id = gltf_id
+                .mesh_index = mi
+                .skin_index = sk_i
+                .node_index = w.node_idx
+            }
+        when nd.camera is val ci.
+            world.add ent handles.camera_ref GltfCameraRef{
+                .gltf_id = gltf_id
+                .camera_index = ci
+            }
+        when w.parent_ent != ecs/EntityId.null_entity.
+            world.link ent handles.child_of w.parent_ent
+
+        children = doc.nodeChildren nd
+        ci = local USize 0
+        while ci < children.len.
+            stack.append Work{ .node_idx = children[ci], .parent_ent = ent }
+            ci <- ci + 1
+
+    world.flush ()
+    entities
+
+;;; Recompute `GltfWorldTransform` from `GltfLocalTransform` down `ChildOf` trees rooted at `roots`.
+public syncGltfWorldTransforms = fun
+    RScratch: Region
+    world: ptr $Rw (ecs/World $RM $RSlab)
+    handles: GltfEcsHandles
+    roots: ptr $Rr slice ecs/EntityId
+-> () with [
+    /mem/ReadWrite Rw
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlab
+    /mem/Alloc RM
+    /mem/Read Rr
+    /mem/ReadWrite RScratch
+    /mem/Alloc RScratch
+    /ctrl/Err
+].
+    Frame = struct {
+        .ent: ecs/EntityId
+        .parent_world: /math/Mat4
+    }
+    stack = local (/mem/ArrayList RScratch Frame).empty
+    defer stack.deinit ()
+
+    i = local USize 0
+    while i < roots.len.
+        when roots[i] != ecs/EntityId.null_entity.
+            stack.append Frame{ .ent = roots[i], .parent_world = /math/Mat4.identity }
+        i <- i + 1
+
+    while stack.len () > 0.
+        top = stack.len () - 1
+        fr = stack.get top catch unreachable
+        stack.count <- top
+
+        lt = world.get fr.ent handles.local_transform orelse continue
+        local_mat = if lt.use_matrix.
+            lt.matrix
+        else
+            scn/composeTrsMat4 gt/NodeTrs{
+                .translation = lt.translation
+                .rotation = lt.rotation
+                .scale = lt.scale
+            }
+        world_mat = fr.parent_world.mul local_mat
+        when world.get fr.ent handles.world_transform is val wt_ptr.
+            wt_ptr.matrix <- world_mat
+
+        kids = world.sourcesOf fr.ent handles.child_of
+        ki = local USize 0
+        while ki < kids.len.
+            stack.append Frame{ .ent = kids[ki], .parent_world = world_mat }
+            ki <- ki + 1

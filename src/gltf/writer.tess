@@ -1,0 +1,1157 @@
+;;; Pure-Tess freestanding glTF 2.0 JSON and GLB v2 binary writer and ergonomic `GltfBuilder R`.
+;;;
+;;; Serializes any `GltfDocument R` (or programmatically assembled `GltfBuilder R`) to a
+;;; spec-compliant 4-byte-aligned `.glb` container or self-contained `.gltf` JSON with Base64
+;;; `data:` URI buffer embedding.
+
+gt = ~/gltf/types
+b64 = ~/gltf/base64
+
+private appendF32 = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    v: F32
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    ;; Avoid non-finite JSON literals (`NaN` / `Infinity`).
+    fv = F64 v
+    buf = local [U8 0] ** 40
+    do
+        s = /str/formatF64 buf[..] fv
+        out.appendSlice s
+    where
+        /ctrl/Unwind _ => out.appendSlice "0.0"
+
+private appendF32Array = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    vals: ptr $Rv slice F32
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Read Rv, /mem/Alloc R, /ctrl/Err].
+    out.append '['
+    i = local USize 0
+    while i < vals.len.
+        when i > 0. out.append ','
+        appendF32 out vals[i]
+        i <- i + 1
+    out.append ']'
+
+private writeTexInfoJson = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    ti: gt/TextureInfo
+    extra_key: opt str 'Constant
+    extra_val: F32
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.appendSlice "{\"index\":"
+    /json/writeUIntBuf out (U64 ti.index)
+    when ti.tex_coord != 0.
+        out.appendSlice ",\"texCoord\":"
+        /json/writeUIntBuf out (U64 ti.tex_coord)
+    when extra_key is val ek, /math/abs (extra_val - 1.0) > 1.0e-6.
+        out.append ','
+        /json/writeStringBuf out ek
+        out.append ':'
+        appendF32 out extra_val
+    when ti.transform.present.
+        tt = ti.transform
+        out.appendSlice ",\"extensions\":{\"KHR_texture_transform\":{"
+        off = local [tt.offset[0], tt.offset[1]]
+        sc = local [tt.scale[0], tt.scale[1]]
+        out.appendSlice "\"offset\":"
+        appendF32Array out (@off)[..]
+        out.appendSlice ",\"rotation\":"
+        appendF32 out tt.rotation
+        out.appendSlice ",\"scale\":"
+        appendF32Array out (@sc)[..]
+        when tt.tex_coord is val tc.
+            out.appendSlice ",\"texCoord\":"
+            /json/writeUIntBuf out (U64 tc)
+        out.appendSlice "}}"
+    out.append '}'
+
+private serializeDocumentJson = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    embed_bin_data_uri: Bool
+    out_bin: ptr $Rb (/mem/ArrayList R U8)
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ;; Consolidate all resolved document buffers into one contiguous 4-byte-aligned BIN payload.
+    buf_offsets = local (/mem/ArrayList R U32).empty
+    defer buf_offsets.deinit ()
+    n_bufs = doc.buffers.len ()
+    buf_offsets.ensureCapacity n_bufs
+
+    bi = local USize 0
+    while bi < n_bufs.
+        while out_bin.len () % 4 != 0. out_bin.append 0
+        buf_offsets.append (/instr/castWrap U32 (out_bin.len ()))
+        b = doc.buffers.get bi catch unreachable
+        when b.resolved.
+            out_bin.appendSlice (doc.byteSlice b.data)
+        bi <- bi + 1
+
+    ;; Embed any data-URI / resolved images that do not already reference a bufferView.
+    extra_img_bvs = local (/mem/ArrayList R opt U32).empty
+    defer extra_img_bvs.deinit ()
+    extra_bv_list = local (/mem/ArrayList R gt/BufferView).empty
+    defer extra_bv_list.deinit ()
+
+    n_imgs = doc.images.len ()
+    extra_img_bvs.ensureCapacity n_imgs
+    ii = local USize 0
+    while ii < n_imgs.
+        im = doc.images.get ii catch unreachable
+        if im.buffer_view == null and im.resolved and im.data.len > 0.
+            while out_bin.len () % 4 != 0. out_bin.append 0
+            off = /instr/castWrap U32 (out_bin.len ())
+            sl = doc.byteSlice im.data
+            out_bin.appendSlice sl
+            bv_idx = /instr/castWrap U32 (doc.buffer_views.len () + extra_bv_list.len ())
+            extra_bv_list.append gt/BufferView{
+                .buffer = 0
+                .byte_offset = off
+                .byte_length = /instr/castWrap U32 sl.len
+            }
+            extra_img_bvs.append bv_idx
+        else
+            extra_img_bvs.append im.buffer_view
+        ii <- ii + 1
+
+    json = local (/mem/ArrayList R U8).empty
+    unwind defer json.deinit ()
+    json.appendSlice "{\"asset\":{\"version\":\"2.0\",\"generator\":\"grout-gltf\"}"
+
+    when doc.default_scene is val ds.
+        json.appendSlice ",\"scene\":"
+        /json/writeUIntBuf @json (U64 ds)
+
+    ;; Buffers (consolidated single buffer when binary data exists).
+    when out_bin.len () > 0.
+        json.appendSlice ",\"buffers\":[{\"byteLength\":"
+        /json/writeUIntBuf @json (U64 (out_bin.len ()))
+        when embed_bin_data_uri.
+            json.appendSlice ",\"uri\":\"data:application/octet-stream;base64,"
+            b64/encodeBase64Into R (out_bin.slice ()) @json
+            json.append '"'
+        json.appendSlice "}]"
+
+    ;; BufferViews (rebased onto consolidated buffer 0).
+    total_bvs = doc.buffer_views.len () + extra_bv_list.len ()
+    when total_bvs > 0.
+        json.appendSlice ",\"bufferViews\":["
+        i = local USize 0
+        while i < total_bvs.
+            when i > 0. json.append ','
+            bv = if i < doc.buffer_views.len ().
+                raw = doc.buffer_views.get i catch unreachable
+                base_off = if USize raw.buffer < buf_offsets.len ().
+                    buf_offsets.get (USize raw.buffer) catch U32 0
+                else U32 0
+                gt/BufferView{
+                    .name = raw.name
+                    .buffer = 0
+                    .byte_offset = base_off + raw.byte_offset
+                    .byte_length = raw.byte_length
+                    .byte_stride = raw.byte_stride
+                    .target = raw.target
+                }
+            else
+                extra_bv_list.get (i - doc.buffer_views.len ()) catch unreachable
+            json.appendSlice "{\"buffer\":0,\"byteOffset\":"
+            /json/writeUIntBuf @json (U64 bv.byte_offset)
+            json.appendSlice ",\"byteLength\":"
+            /json/writeUIntBuf @json (U64 bv.byte_length)
+            when bv.byte_stride != 0.
+                json.appendSlice ",\"byteStride\":"
+                /json/writeUIntBuf @json (U64 bv.byte_stride)
+            when bv.target != .none.
+                json.appendSlice ",\"target\":"
+                /json/writeUIntBuf @json (U64 (/refl/convert U16 bv.target))
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Accessors.
+    when doc.accessors.len () > 0.
+        json.appendSlice ",\"accessors\":["
+        i = local USize 0
+        while i < doc.accessors.len ().
+            when i > 0. json.append ','
+            a = doc.accessors.get i catch unreachable
+            json.append '{'
+            need_comma = local false
+            when a.buffer_view is val bv_i.
+                json.appendSlice "\"bufferView\":"
+                /json/writeUIntBuf @json (U64 bv_i)
+                need_comma <- true
+            when a.byte_offset != 0.
+                when need_comma. json.append ','
+                json.appendSlice "\"byteOffset\":"
+                /json/writeUIntBuf @json (U64 a.byte_offset)
+                need_comma <- true
+            when need_comma. json.append ','
+            json.appendSlice "\"componentType\":"
+            /json/writeUIntBuf @json (U64 (/refl/convert U16 a.component_type))
+            when a.normalized.
+                json.appendSlice ",\"normalized\":true"
+            json.appendSlice ",\"count\":"
+            /json/writeUIntBuf @json (U64 a.count)
+            json.appendSlice ",\"type\":"
+            /json/writeStringBuf @json (gt/accessorTypeName a.accessor_type)
+            comps = gt/accessorComponentCount a.accessor_type
+            when a.has_min.
+                json.appendSlice ",\"min\":"
+                appendF32Array @json a.min_vals[0 ..< comps]
+            when a.has_max.
+                json.appendSlice ",\"max\":"
+                appendF32Array @json a.max_vals[0 ..< comps]
+            when a.sparse is val sp_idx.
+                sp = doc.sparse_accessors.get (USize sp_idx) catch unreachable
+                json.appendSlice ",\"sparse\":{\"count\":"
+                /json/writeUIntBuf @json (U64 sp.count)
+                json.appendSlice ",\"indices\":{\"bufferView\":"
+                /json/writeUIntBuf @json (U64 sp.indices_buffer_view)
+                when sp.indices_byte_offset != 0.
+                    json.appendSlice ",\"byteOffset\":"
+                    /json/writeUIntBuf @json (U64 sp.indices_byte_offset)
+                json.appendSlice ",\"componentType\":"
+                /json/writeUIntBuf @json (U64 (/refl/convert U16 sp.indices_component_type))
+                json.appendSlice "},\"values\":{\"bufferView\":"
+                /json/writeUIntBuf @json (U64 sp.values_buffer_view)
+                when sp.values_byte_offset != 0.
+                    json.appendSlice ",\"byteOffset\":"
+                    /json/writeUIntBuf @json (U64 sp.values_byte_offset)
+                json.appendSlice "}}"
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Samplers.
+    when doc.samplers.len () > 0.
+        json.appendSlice ",\"samplers\":["
+        i = local USize 0
+        while i < doc.samplers.len ().
+            when i > 0. json.append ','
+            s = doc.samplers.get i catch unreachable
+            json.append '{'
+            comma = local false
+            when s.mag_filter != .unspecified.
+                json.appendSlice "\"magFilter\":"
+                /json/writeUIntBuf @json (U64 (/refl/convert U16 s.mag_filter))
+                comma <- true
+            when s.min_filter != .unspecified.
+                when comma. json.append ','
+                json.appendSlice "\"minFilter\":"
+                /json/writeUIntBuf @json (U64 (/refl/convert U16 s.min_filter))
+                comma <- true
+            when comma. json.append ','
+            json.appendSlice "\"wrapS\":"
+            /json/writeUIntBuf @json (U64 (/refl/convert U16 s.wrap_s))
+            json.appendSlice ",\"wrapT\":"
+            /json/writeUIntBuf @json (U64 (/refl/convert U16 s.wrap_t))
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Images.
+    when n_imgs > 0.
+        json.appendSlice ",\"images\":["
+        i = local USize 0
+        while i < n_imgs.
+            when i > 0. json.append ','
+            im = doc.images.get i catch unreachable
+            bv_opt = extra_img_bvs.get i catch null
+            json.append '{'
+            comma = local false
+            when im.name.len > 0.
+                json.appendSlice "\"name\":"
+                /json/writeStringBuf @json (doc.strSlice im.name)
+                comma <- true
+            when bv_opt is val bvi.
+                when comma. json.append ','
+                json.appendSlice "\"bufferView\":"
+                /json/writeUIntBuf @json (U64 bvi)
+                comma <- true
+                json.appendSlice ",\"mimeType\":"
+                if im.mime_type.len > 0.
+                    /json/writeStringBuf @json (doc.strSlice im.mime_type)
+                else
+                    /json/writeStringBuf @json "image/png"
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Textures.
+    when doc.textures.len () > 0.
+        json.appendSlice ",\"textures\":["
+        i = local USize 0
+        while i < doc.textures.len ().
+            when i > 0. json.append ','
+            t = doc.textures.get i catch unreachable
+            json.append '{'
+            comma = local false
+            when t.sampler is val si.
+                json.appendSlice "\"sampler\":"
+                /json/writeUIntBuf @json (U64 si)
+                comma <- true
+            when t.source is val ii2.
+                when comma. json.append ','
+                json.appendSlice "\"source\":"
+                /json/writeUIntBuf @json (U64 ii2)
+                comma <- true
+            when t.basisu_source is val bi2.
+                when comma. json.append ','
+                json.appendSlice "\"extensions\":{\"KHR_texture_basisu\":{\"source\":"
+                /json/writeUIntBuf @json (U64 bi2)
+                json.appendSlice "}}"
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Materials.
+    when doc.materials.len () > 0.
+        json.appendSlice ",\"materials\":["
+        i = local USize 0
+        while i < doc.materials.len ().
+            when i > 0. json.append ','
+            m = doc.materials.get i catch unreachable
+            json.append '{'
+            comma = local false
+            when m.name.len > 0.
+                json.appendSlice "\"name\":"
+                /json/writeStringBuf @json (doc.strSlice m.name)
+                comma <- true
+            when comma. json.append ','
+            json.appendSlice "\"pbrMetallicRoughness\":{\"baseColorFactor\":"
+            bcf = local /math/vec4ToArray m.pbr.base_color_factor
+            appendF32Array @json (@bcf)[..]
+            json.appendSlice ",\"metallicFactor\":"
+            appendF32 @json m.pbr.metallic_factor
+            json.appendSlice ",\"roughnessFactor\":"
+            appendF32 @json m.pbr.roughness_factor
+            when m.pbr.base_color_texture is val bct.
+                json.appendSlice ",\"baseColorTexture\":"
+                writeTexInfoJson @json bct null 1.0
+            when m.pbr.metallic_roughness_texture is val mrt.
+                json.appendSlice ",\"metallicRoughnessTexture\":"
+                writeTexInfoJson @json mrt null 1.0
+            json.append '}'
+
+            when m.normal_texture is val nt.
+                json.appendSlice ",\"normalTexture\":"
+                writeTexInfoJson @json nt.info "scale" nt.scale
+            when m.occlusion_texture is val ot.
+                json.appendSlice ",\"occlusionTexture\":"
+                writeTexInfoJson @json ot.info "strength" ot.strength
+            when m.emissive_texture is val et.
+                json.appendSlice ",\"emissiveTexture\":"
+                writeTexInfoJson @json et null 1.0
+            when m.emissive_factor[0] != 0.0 or m.emissive_factor[1] != 0.0 or m.emissive_factor[2] != 0.0.
+                ef = local [m.emissive_factor[0], m.emissive_factor[1], m.emissive_factor[2]]
+                json.appendSlice ",\"emissiveFactor\":"
+                appendF32Array @json (@ef)[..]
+            if m.alpha_mode == .mask.
+                json.appendSlice ",\"alphaMode\":\"MASK\",\"alphaCutoff\":"
+                appendF32 @json m.alpha_cutoff
+            else when m.alpha_mode == .blend.
+                json.appendSlice ",\"alphaMode\":\"BLEND\""
+            when m.double_sided.
+                json.appendSlice ",\"doubleSided\":true"
+
+            has_em_str = /math/abs (m.emissive_strength - 1.0) > 1.0e-6
+            when m.unlit or has_em_str.
+                json.appendSlice ",\"extensions\":{"
+                ecomma = local false
+                when m.unlit.
+                    json.appendSlice "\"KHR_materials_unlit\":{}"
+                    ecomma <- true
+                when has_em_str.
+                    when ecomma. json.append ','
+                    json.appendSlice "\"KHR_materials_emissive_strength\":{\"emissiveStrength\":"
+                    appendF32 @json m.emissive_strength
+                    json.append '}'
+                json.append '}'
+
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Meshes.
+    when doc.meshes.len () > 0.
+        json.appendSlice ",\"meshes\":["
+        i = local USize 0
+        while i < doc.meshes.len ().
+            when i > 0. json.append ','
+            m = doc.meshes.get i catch unreachable
+            json.append '{'
+            when m.name.len > 0.
+                json.appendSlice "\"name\":"
+                /json/writeStringBuf @json (doc.strSlice m.name)
+                json.append ','
+            json.appendSlice "\"primitives\":["
+            prims = doc.meshPrimitives (/instr/castWrap U32 i)
+            pi = local USize 0
+            while pi < prims.len.
+                when pi > 0. json.append ','
+                p = prims[pi]
+                json.appendSlice "{\"attributes\":{"
+                attrs = doc.primitiveAttrs p
+                ai = local USize 0
+                while ai < attrs.len.
+                    when ai > 0. json.append ','
+                    /json/writeStringBuf @json (doc.strSlice attrs[ai].name)
+                    json.append ':'
+                    /json/writeUIntBuf @json (U64 attrs[ai].accessor)
+                    ai <- ai + 1
+                json.append '}'
+                when p.indices is val idx_a.
+                    json.appendSlice ",\"indices\":"
+                    /json/writeUIntBuf @json (U64 idx_a)
+                when p.material is val mat_i.
+                    json.appendSlice ",\"material\":"
+                    /json/writeUIntBuf @json (U64 mat_i)
+                when p.mode != .triangles.
+                    json.appendSlice ",\"mode\":"
+                    /json/writeUIntBuf @json (U64 (/refl/convert U8 p.mode))
+                mts = doc.primitiveMorphTargets p
+                when mts.len > 0.
+                    json.appendSlice ",\"targets\":["
+                    ti = local USize 0
+                    while ti < mts.len.
+                        when ti > 0. json.append ','
+                        json.append '{'
+                        ma = doc.morphTargetAttrs mts[ti]
+                        mai = local USize 0
+                        while mai < ma.len.
+                            when mai > 0. json.append ','
+                            /json/writeStringBuf @json (doc.strSlice ma[mai].name)
+                            json.append ':'
+                            /json/writeUIntBuf @json (U64 ma[mai].accessor)
+                            mai <- mai + 1
+                        json.append '}'
+                        ti <- ti + 1
+                    json.append ']'
+                json.append '}'
+                pi <- pi + 1
+            json.append ']'
+            when m.weights.len > 0.
+                ws = doc.weights.slice ()
+                s = USize m.weights.start
+                l = USize m.weights.len
+                json.appendSlice ",\"weights\":"
+                appendF32Array @json ws[s ..< s + l]
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Cameras.
+    when doc.cameras.len () > 0.
+        json.appendSlice ",\"cameras\":["
+        i = local USize 0
+        while i < doc.cameras.len ().
+            when i > 0. json.append ','
+            c = doc.cameras.get i catch unreachable
+            json.append '{'
+            when c.name.len > 0.
+                json.appendSlice "\"name\":"
+                /json/writeStringBuf @json (doc.strSlice c.name)
+                json.append ','
+            match c.kind.
+                .perspective => do
+                    json.appendSlice "\"type\":\"perspective\",\"perspective\":{\"yfov\":"
+                    appendF32 @json c.perspective.yfov
+                    json.appendSlice ",\"znear\":"
+                    appendF32 @json c.perspective.znear
+                    when c.perspective.zfar > 0.0.
+                        json.appendSlice ",\"zfar\":"
+                        appendF32 @json c.perspective.zfar
+                    when c.perspective.aspect_ratio > 0.0.
+                        json.appendSlice ",\"aspectRatio\":"
+                        appendF32 @json c.perspective.aspect_ratio
+                    json.append '}'
+                .orthographic => do
+                    json.appendSlice "\"type\":\"orthographic\",\"orthographic\":{\"xmag\":"
+                    appendF32 @json c.orthographic.xmag
+                    json.appendSlice ",\"ymag\":"
+                    appendF32 @json c.orthographic.ymag
+                    json.appendSlice ",\"zfar\":"
+                    appendF32 @json c.orthographic.zfar
+                    json.appendSlice ",\"znear\":"
+                    appendF32 @json c.orthographic.znear
+                    json.append '}'
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Nodes.
+    when doc.nodes.len () > 0.
+        json.appendSlice ",\"nodes\":["
+        i = local USize 0
+        while i < doc.nodes.len ().
+            when i > 0. json.append ','
+            nd = doc.nodes.get i catch unreachable
+            json.append '{'
+            comma = local false
+            when nd.name.len > 0.
+                json.appendSlice "\"name\":"
+                /json/writeStringBuf @json (doc.strSlice nd.name)
+                comma <- true
+            when nd.mesh is val mi.
+                when comma. json.append ','
+                json.appendSlice "\"mesh\":"
+                /json/writeUIntBuf @json (U64 mi)
+                comma <- true
+            when nd.camera is val ci.
+                when comma. json.append ','
+                json.appendSlice "\"camera\":"
+                /json/writeUIntBuf @json (U64 ci)
+                comma <- true
+            when nd.skin is val si.
+                when comma. json.append ','
+                json.appendSlice "\"skin\":"
+                /json/writeUIntBuf @json (U64 si)
+                comma <- true
+            ch = doc.nodeChildren nd
+            when ch.len > 0.
+                when comma. json.append ','
+                json.appendSlice "\"children\":["
+                ci2 = local USize 0
+                while ci2 < ch.len.
+                    when ci2 > 0. json.append ','
+                    /json/writeUIntBuf @json (U64 ch[ci2])
+                    ci2 <- ci2 + 1
+                json.append ']'
+                comma <- true
+            if nd.has_matrix.
+                when comma. json.append ','
+                m = nd.matrix
+                mv = local [
+                    m.cols[0][0], m.cols[0][1], m.cols[0][2], m.cols[0][3]
+                    m.cols[1][0], m.cols[1][1], m.cols[1][2], m.cols[1][3]
+                    m.cols[2][0], m.cols[2][1], m.cols[2][2], m.cols[2][3]
+                    m.cols[3][0], m.cols[3][1], m.cols[3][2], m.cols[3][3]
+                ]
+                json.appendSlice "\"matrix\":"
+                appendF32Array @json (@mv)[..]
+            else
+                t = nd.trs.translation
+                when t[0] != 0.0 or t[1] != 0.0 or t[2] != 0.0.
+                    when comma. json.append ','
+                    tv = local [t[0], t[1], t[2]]
+                    json.appendSlice "\"translation\":"
+                    appendF32Array @json (@tv)[..]
+                    comma <- true
+                r = nd.trs.rotation.v
+                when r[0] != 0.0 or r[1] != 0.0 or r[2] != 0.0 or r[3] != 1.0.
+                    when comma. json.append ','
+                    rv = local [r[0], r[1], r[2], r[3]]
+                    json.appendSlice "\"rotation\":"
+                    appendF32Array @json (@rv)[..]
+                    comma <- true
+                s = nd.trs.scale
+                when s[0] != 1.0 or s[1] != 1.0 or s[2] != 1.0.
+                    when comma. json.append ','
+                    sv = local [s[0], s[1], s[2]]
+                    json.appendSlice "\"scale\":"
+                    appendF32Array @json (@sv)[..]
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Scenes.
+    when doc.scenes.len () > 0.
+        json.appendSlice ",\"scenes\":["
+        i = local USize 0
+        while i < doc.scenes.len ().
+            when i > 0. json.append ','
+            sc = doc.scenes.get i catch unreachable
+            json.append '{'
+            comma = local false
+            when sc.name.len > 0.
+                json.appendSlice "\"name\":"
+                /json/writeStringBuf @json (doc.strSlice sc.name)
+                comma <- true
+            roots = doc.sceneNodes (/instr/castWrap U32 i)
+            when roots.len > 0.
+                when comma. json.append ','
+                json.appendSlice "\"nodes\":["
+                ri = local USize 0
+                while ri < roots.len.
+                    when ri > 0. json.append ','
+                    /json/writeUIntBuf @json (U64 roots[ri])
+                    ri <- ri + 1
+                json.append ']'
+            json.append '}'
+            i <- i + 1
+        json.append ']'
+
+    ;; Skins.
+    when doc.skins.len () > 0.
+        json.appendSlice ",\"skins\":["
+        i = local USize 0
+        while i < doc.skins.len ().
+            when i > 0. json.append ','
+            sk = doc.skins.get i catch unreachable
+            json.append '{'
+            when sk.name.len > 0.
+                json.appendSlice "\"name\":"
+                /json/writeStringBuf @json (doc.strSlice sk.name)
+                json.append ','
+            when sk.inverse_bind_matrices is val ibm.
+                json.appendSlice "\"inverseBindMatrices\":"
+                /json/writeUIntBuf @json (U64 ibm)
+                json.append ','
+            when sk.skeleton is val skel.
+                json.appendSlice "\"skeleton\":"
+                /json/writeUIntBuf @json (U64 skel)
+                json.append ','
+            json.appendSlice "\"joints\":["
+            js = doc.skinJoints (/instr/castWrap U32 i)
+            ji = local USize 0
+            while ji < js.len.
+                when ji > 0. json.append ','
+                /json/writeUIntBuf @json (U64 js[ji])
+                ji <- ji + 1
+            json.appendSlice "]}"
+            i <- i + 1
+        json.append ']'
+
+    ;; Animations.
+    when doc.animations.len () > 0.
+        json.appendSlice ",\"animations\":["
+        i = local USize 0
+        while i < doc.animations.len ().
+            when i > 0. json.append ','
+            an = doc.animations.get i catch unreachable
+            json.append '{'
+            when an.name.len > 0.
+                json.appendSlice "\"name\":"
+                /json/writeStringBuf @json (doc.strSlice an.name)
+                json.append ','
+            json.appendSlice "\"samplers\":["
+            samps = doc.animationSamplers (/instr/castWrap U32 i)
+            si = local USize 0
+            while si < samps.len.
+                when si > 0. json.append ','
+                sp = samps[si]
+                json.appendSlice "{\"input\":"
+                /json/writeUIntBuf @json (U64 sp.input)
+                json.appendSlice ",\"output\":"
+                /json/writeUIntBuf @json (U64 sp.output)
+                when sp.interpolation != .linear.
+                    json.appendSlice ",\"interpolation\":"
+                    /json/writeStringBuf @json (if sp.interpolation == .step. "STEP" else "CUBICSPLINE")
+                json.append '}'
+                si <- si + 1
+            json.appendSlice "],\"channels\":["
+            chs = doc.animationChannels (/instr/castWrap U32 i)
+            ci = local USize 0
+            while ci < chs.len.
+                when ci > 0. json.append ','
+                ch = chs[ci]
+                json.appendSlice "{\"sampler\":"
+                /json/writeUIntBuf @json (U64 ch.sampler)
+                json.appendSlice ",\"target\":{"
+                when ch.target_node is val tn.
+                    json.appendSlice "\"node\":"
+                    /json/writeUIntBuf @json (U64 tn)
+                    json.append ','
+                pstr: str 'Constant = match ch.target_path.
+                    .translation => "translation"
+                    .rotation => "rotation"
+                    .scale => "scale"
+                    .weights => "weights"
+                json.appendSlice "\"path\":"
+                /json/writeStringBuf @json pstr
+                json.appendSlice "}}"
+                ci <- ci + 1
+            json.appendSlice "]}"
+            i <- i + 1
+        json.append ']'
+
+    json.append '}'
+    json
+
+;;; Encode any `GltfDocument` into a spec-compliant 4-byte-aligned binary GLB v2 container.
+public encodeGlb = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    bin_buf = local (/mem/ArrayList R U8).empty
+    defer bin_buf.deinit ()
+    json_buf = local serializeDocumentJson R doc false @bin_buf
+    defer json_buf.deinit ()
+
+    ;; Pad JSON chunk to 4-byte alignment with ASCII space (`0x20`) per glTF 2.0 §4.4.3.
+    while json_buf.len () % 4 != 0. json_buf.append 0x20
+    while bin_buf.len () % 4 != 0. bin_buf.append 0x00
+
+    has_bin = bin_buf.len () > 0
+    total_len = 12 + 8 + json_buf.len () + (if has_bin. 8 + bin_buf.len () else 0)
+
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity total_len
+
+    /bits/appendLeU32 @out gt/glb_magic
+    /bits/appendLeU32 @out gt/glb_version
+    /bits/appendLeU32 @out (/instr/castWrap U32 total_len)
+
+    /bits/appendLeU32 @out (/instr/castWrap U32 (json_buf.len ()))
+    /bits/appendLeU32 @out gt/glb_chunk_json
+    out.appendSlice (json_buf.slice ())
+
+    when has_bin.
+        /bits/appendLeU32 @out (/instr/castWrap U32 (bin_buf.len ()))
+        /bits/appendLeU32 @out gt/glb_chunk_bin
+        out.appendSlice (bin_buf.slice ())
+
+    out
+
+;;; Encode any `GltfDocument` into a self-contained `.gltf` JSON document with Base64 `data:` URI buffer.
+public encodeGltfJson = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    bin_buf = local (/mem/ArrayList R U8).empty
+    defer bin_buf.deinit ()
+    serializeDocumentJson R doc true @bin_buf
+
+;;; Ergonomic builder for programmatically constructing glTF 2.0 scenes and exporting `.glb` or `.gltf`.
+public GltfBuilder = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying document being assembled.
+        .doc: gt/GltfDocument R = (gt/GltfDocument R).empty
+    } with
+        ;;; Initialize an empty `GltfBuilder R` with one backing binary buffer.
+        init = fun -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            d = local (gt/GltfDocument R).empty
+            unwind defer d.deinit ()
+            d.buffers.append gt/Buffer{ .resolved = true }
+            Self{ .doc = d }
+
+        ;;; Release all builder allocations.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.doc.deinit ()
+
+        private pushStr = fun self: ptr $Rs Self, s: str $Rstr -> gt/StrSpan
+            with [/mem/ReadWrite Rs, /mem/Read Rstr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                when s.len == 0. return gt/StrSpan{}
+                st = /instr/castWrap U32 (self.doc.strings.len ())
+                self.doc.strings.appendSlice s
+                gt/StrSpan{ .start = st, .len = /instr/castWrap U32 s.len }
+
+        ;;; Append raw 4-byte-aligned bytes to the builder's BIN chunk and return a new `BufferView` index.
+        addBufferView = fun
+            self: ptr $Rs Self
+            bytes: str $Rb
+            target: gt/BufferTarget = .none
+            byte_stride: U32 = 0
+        -> U32 with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            while self.doc.bin_data.len () % 4 != 0. self.doc.bin_data.append 0
+            off = /instr/castWrap U32 (self.doc.bin_data.len ())
+            self.doc.bin_data.appendSlice bytes
+            bp = self.doc.buffers.getPtr 0 catch unreachable
+            bp.byte_length <- /instr/castWrap U32 (self.doc.bin_data.len ())
+            bp.data <- gt/ByteSpan{ .start = 0, .len = bp.byte_length }
+            bv_idx = /instr/castWrap U32 (self.doc.buffer_views.len ())
+            self.doc.buffer_views.append gt/BufferView{
+                .buffer = 0
+                .byte_offset = off
+                .byte_length = /instr/castWrap U32 bytes.len
+                .byte_stride = byte_stride
+                .target = target
+            }
+            bv_idx
+
+        ;;; Append a typed `F32` slice as a new accessor, recording accurate min/max bounds.
+        addFloatAccessor = fun
+            self: ptr $Rs Self
+            at: gt/AccessorType
+            floats: ptr $Rf slice F32
+            target: gt/BufferTarget = .none
+        -> U32 with [/mem/ReadWrite Rs, /mem/Read Rf, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            comps = gt/accessorComponentCount at
+            cnt = if comps > 0. floats.len / comps else 0
+            raw = local (/mem/ArrayList R U8).empty
+            defer raw.deinit ()
+            raw.ensureCapacity (floats.len * 4)
+            i = local USize 0
+            while i < floats.len.
+                /bits/appendLeU32 @raw (/refl/bitCast U32 floats[i])
+                i <- i + 1
+            bv = self.addBufferView (raw.slice ()) target 0
+
+            min_arr = local [F32 1.0e30] ** 16
+            max_arr = local [F32 -1.0e30] ** 16
+            ei = local USize 0
+            while ei < cnt.
+                c = local USize 0
+                while c < comps.
+                    v = floats[ei * comps + c]
+                    when v < min_arr[c]. min_arr[c] <- v
+                    when v > max_arr[c]. max_arr[c] <- v
+                    c <- c + 1
+                ei <- ei + 1
+
+            acc_idx = /instr/castWrap U32 (self.doc.accessors.len ())
+            self.doc.accessors.append gt/Accessor{
+                .buffer_view = bv
+                .component_type = .f32
+                .count = /instr/castWrap U32 cnt
+                .accessor_type = at
+                .has_min = cnt > 0
+                .has_max = cnt > 0
+                .min_vals = min_arr
+                .max_vals = max_arr
+            }
+            acc_idx
+
+        ;;; Append `U32` indices as a `SCALAR` `U32` accessor.
+        addIndexAccessor = fun
+            self: ptr $Rs Self
+            indices: ptr $Ri slice U32
+        -> U32 with [/mem/ReadWrite Rs, /mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            raw = local (/mem/ArrayList R U8).empty
+            defer raw.deinit ()
+            raw.ensureCapacity (indices.len * 4)
+            i = local USize 0
+            while i < indices.len.
+                /bits/appendLeU32 @raw indices[i]
+                i <- i + 1
+            bv = self.addBufferView (raw.slice ()) .element_array_buffer 0
+            acc_idx = /instr/castWrap U32 (self.doc.accessors.len ())
+            self.doc.accessors.append gt/Accessor{
+                .buffer_view = bv
+                .component_type = .u32
+                .count = /instr/castWrap U32 indices.len
+                .accessor_type = .scalar
+            }
+            acc_idx
+
+        ;;; Add a single-primitive mesh from `GltfVertex` and `U32` triangle indices, returning its mesh index.
+        addMesh = fun
+            self: ptr $Rs Self
+            name: str $Rn
+            verts: ptr $Rv slice gt/GltfVertex
+            indices: ptr $Ri slice U32
+            material: opt U32 = null
+            include_uv0: Bool = true
+            include_joints: Bool = false
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/Read Rv
+            /mem/Read Ri
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            pos_f = local (/mem/ArrayList R F32).empty
+            defer pos_f.deinit ()
+            nrm_f = local (/mem/ArrayList R F32).empty
+            defer nrm_f.deinit ()
+            uv_f = local (/mem/ArrayList R F32).empty
+            defer uv_f.deinit ()
+            pos_f.ensureCapacity (verts.len * 3)
+            nrm_f.ensureCapacity (verts.len * 3)
+            when include_uv0. uv_f.ensureCapacity (verts.len * 2)
+
+            i = local USize 0
+            while i < verts.len.
+                v = verts[i]
+                pos_f.append v.position[0]
+                pos_f.append v.position[1]
+                pos_f.append v.position[2]
+                nrm_f.append v.normal[0]
+                nrm_f.append v.normal[1]
+                nrm_f.append v.normal[2]
+                when include_uv0.
+                    uv_f.append v.uv0[0]
+                    uv_f.append v.uv0[1]
+                i <- i + 1
+
+            pos_acc = self.addFloatAccessor .vec3 (pos_f.slice ()) .array_buffer
+            nrm_acc = self.addFloatAccessor .vec3 (nrm_f.slice ()) .array_buffer
+            idx_acc = if indices.len > 0. val (self.addIndexAccessor indices) else null
+
+            a_start = /instr/castWrap U32 (self.doc.primitive_attributes.len ())
+            self.doc.primitive_attributes.append gt/PrimitiveAttribute{
+                .semantic = .position
+                .name = self.pushStr "POSITION"
+                .accessor = pos_acc
+            }
+            self.doc.primitive_attributes.append gt/PrimitiveAttribute{
+                .semantic = .normal
+                .name = self.pushStr "NORMAL"
+                .accessor = nrm_acc
+            }
+            a_cnt = local U32 2
+            when include_uv0.
+                uv_acc = self.addFloatAccessor .vec2 (uv_f.slice ()) .array_buffer
+                self.doc.primitive_attributes.append gt/PrimitiveAttribute{
+                    .semantic = .texcoord_0
+                    .name = self.pushStr "TEXCOORD_0"
+                    .accessor = uv_acc
+                }
+                a_cnt <- a_cnt + 1
+
+            when include_joints.
+                j_raw = local (/mem/ArrayList R U8).empty
+                defer j_raw.deinit ()
+                w_f = local (/mem/ArrayList R F32).empty
+                defer w_f.deinit ()
+                j_raw.ensureCapacity (verts.len * 8)
+                w_f.ensureCapacity (verts.len * 4)
+                ji = local USize 0
+                while ji < verts.len.
+                    v = verts[ji]
+                    /bits/appendLeU16 @j_raw v.joints[0]
+                    /bits/appendLeU16 @j_raw v.joints[1]
+                    /bits/appendLeU16 @j_raw v.joints[2]
+                    /bits/appendLeU16 @j_raw v.joints[3]
+                    w_f.append v.weights[0]
+                    w_f.append v.weights[1]
+                    w_f.append v.weights[2]
+                    w_f.append v.weights[3]
+                    ji <- ji + 1
+                jbv = self.addBufferView (j_raw.slice ()) .array_buffer 0
+                j_acc = /instr/castWrap U32 (self.doc.accessors.len ())
+                self.doc.accessors.append gt/Accessor{
+                    .buffer_view = jbv
+                    .component_type = .u16
+                    .count = /instr/castWrap U32 verts.len
+                    .accessor_type = .vec4
+                }
+                w_acc = self.addFloatAccessor .vec4 (w_f.slice ()) .array_buffer
+                self.doc.primitive_attributes.append gt/PrimitiveAttribute{
+                    .semantic = .joints_0
+                    .name = self.pushStr "JOINTS_0"
+                    .accessor = j_acc
+                }
+                self.doc.primitive_attributes.append gt/PrimitiveAttribute{
+                    .semantic = .weights_0
+                    .name = self.pushStr "WEIGHTS_0"
+                    .accessor = w_acc
+                }
+                a_cnt <- a_cnt + 2
+
+            p_idx = /instr/castWrap U32 (self.doc.primitives.len ())
+            self.doc.primitives.append gt/MeshPrimitive{
+                .attributes = gt/IndexSpan{ .start = a_start, .len = a_cnt }
+                .indices = idx_acc
+                .material = material
+                .mode = .triangles
+            }
+            m_idx = /instr/castWrap U32 (self.doc.meshes.len ())
+            self.doc.meshes.append gt/Mesh{
+                .name = self.pushStr name
+                .primitives = gt/IndexSpan{ .start = p_idx, .len = 1 }
+            }
+            m_idx
+
+        ;;; Embed encoded image bytes (`"image/png"`, `"image/jpeg"`, `"image/ktx2"`) and return its image index.
+        addImageBytes = fun
+            self: ptr $Rs Self
+            name: str $Rn
+            mime_type: str $Rm
+            bytes: str $Rb
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/Read Rm
+            /mem/Read Rb
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            bv = self.addBufferView bytes .none 0
+            idx = /instr/castWrap U32 (self.doc.images.len ())
+            self.doc.images.append gt/GltfImage{
+                .name = self.pushStr name
+                .mime_type = self.pushStr mime_type
+                .buffer_view = bv
+                .resolved = true
+            }
+            idx
+
+        ;;; Add a texture sampler and return its sampler index.
+        addSampler = fun self: ptr $Rs Self, samp: gt/Sampler -> U32
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                idx = /instr/castWrap U32 (self.doc.samplers.len ())
+                self.doc.samplers.append samp
+                idx
+
+        ;;; Add a texture referencing `image_idx` and optional `sampler_idx`, returning its texture index.
+        addTexture = fun self: ptr $Rs Self, image_idx: U32, sampler_idx: opt U32 = null -> U32
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                idx = /instr/castWrap U32 (self.doc.textures.len ())
+                self.doc.textures.append gt/Texture{ .source = image_idx, .sampler = sampler_idx }
+                idx
+
+        ;;; Add a PBR `Material` with `name`, returning its material index.
+        addMaterial = fun self: ptr $Rs Self, name: str $Rn, mat: gt/Material -> U32
+            with [/mem/ReadWrite Rs, /mem/Read Rn, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                m = local mat
+                m.name <- self.pushStr name
+                idx = /instr/castWrap U32 (self.doc.materials.len ())
+                self.doc.materials.append m
+                idx
+
+        ;;; Add a `Camera` with `name`, returning its camera index.
+        addCamera = fun self: ptr $Rs Self, name: str $Rn, cam: gt/Camera -> U32
+            with [/mem/ReadWrite Rs, /mem/Read Rn, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                c = local cam
+                c.name <- self.pushStr name
+                idx = /instr/castWrap U32 (self.doc.cameras.len ())
+                self.doc.cameras.append c
+                idx
+
+        ;;; Add a scene node with `name`, local `trs`, optional `mesh`/`camera`/`skin`, and child indices.
+        addNodeWithChildren = fun
+            self: ptr $Rs Self
+            name: str $Rn
+            trs: gt/NodeTrs
+            mesh: opt U32
+            camera: opt U32
+            skin: opt U32
+            children: ptr $Rc slice U32
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/Read Rc
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            c_start = /instr/castWrap U32 (self.doc.node_children.len ())
+            when children.len > 0. self.doc.node_children.appendSlice children
+            idx = /instr/castWrap U32 (self.doc.nodes.len ())
+            self.doc.nodes.append gt/Node{
+                .name = self.pushStr name
+                .trs = trs
+                .mesh = mesh
+                .camera = camera
+                .skin = skin
+                .children = gt/IndexSpan{ .start = c_start, .len = /instr/castWrap U32 children.len }
+            }
+            idx
+
+        ;;; Add a leaf scene node with `name`, local `trs`, and optional `mesh`/`camera`/`skin`.
+        addNode = fun
+            self: ptr $Rs Self
+            name: str $Rn
+            trs: gt/NodeTrs = gt/NodeTrs{}
+            mesh: opt U32 = null
+            camera: opt U32 = null
+            skin: opt U32 = null
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.addNodeWithChildren name trs mesh camera skin (/mem/emptySlice 'Constant U32)
+
+        ;;; Add a root `Scene` referencing `roots`, setting it as the default scene if none is set.
+        addScene = fun
+            self: ptr $Rs Self
+            name: str $Rn
+            roots: ptr $Rr slice U32
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/Read Rr
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            s_start = /instr/castWrap U32 (self.doc.scene_nodes.len ())
+            when roots.len > 0. self.doc.scene_nodes.appendSlice roots
+            idx = /instr/castWrap U32 (self.doc.scenes.len ())
+            self.doc.scenes.append gt/Scene{
+                .name = self.pushStr name
+                .nodes = gt/IndexSpan{ .start = s_start, .len = /instr/castWrap U32 roots.len }
+            }
+            when self.doc.default_scene == null.
+                self.doc.default_scene <- idx
+            idx
+
+        ;;; Add a skeletal `Skin` with `joints` and optional `inverse_bind_matrices` accessor.
+        addSkin = fun
+            self: ptr $Rs Self
+            name: str $Rn
+            joints: ptr $Rj slice U32
+            ibm_accessor: opt U32 = null
+            skeleton: opt U32 = null
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/Read Rj
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            j_start = /instr/castWrap U32 (self.doc.skin_joints.len ())
+            when joints.len > 0. self.doc.skin_joints.appendSlice joints
+            idx = /instr/castWrap U32 (self.doc.skins.len ())
+            self.doc.skins.append gt/Skin{
+                .name = self.pushStr name
+                .inverse_bind_matrices = ibm_accessor
+                .skeleton = skeleton
+                .joints = gt/IndexSpan{ .start = j_start, .len = /instr/castWrap U32 joints.len }
+            }
+            idx
+
+        ;;; Add a keyframe `Animation` with `samplers` and `channels`, returning its animation index.
+        addAnimation = fun
+            self: ptr $Rs Self
+            name: str $Rn
+            samplers: ptr $Rsa slice gt/AnimationSampler
+            channels: ptr $Rch slice gt/AnimationChannel
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/Read Rsa
+            /mem/Read Rch
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            s_start = /instr/castWrap U32 (self.doc.anim_samplers.len ())
+            when samplers.len > 0. self.doc.anim_samplers.appendSlice samplers
+            c_start = /instr/castWrap U32 (self.doc.anim_channels.len ())
+            when channels.len > 0. self.doc.anim_channels.appendSlice channels
+            idx = /instr/castWrap U32 (self.doc.animations.len ())
+            self.doc.animations.append gt/Animation{
+                .name = self.pushStr name
+                .samplers = gt/IndexSpan{ .start = s_start, .len = /instr/castWrap U32 samplers.len }
+                .channels = gt/IndexSpan{ .start = c_start, .len = /instr/castWrap U32 channels.len }
+            }
+            idx
+
+        ;;; Finalize and serialize the built document into a binary GLB v2 byte buffer.
+        buildGlb = fun self: ptr $Rs Self -> /mem/ArrayList R U8
+            with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                encodeGlb R (@self.doc)
+
+        ;;; Finalize and serialize the built document into a self-contained `.gltf` JSON byte buffer.
+        buildGltfJson = fun self: ptr $Rs Self -> /mem/ArrayList R U8
+            with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                encodeGltfJson R (@self.doc)

@@ -9,3 +9,12 @@ Sample image fixtures in this directory:
 - `khronos_iron_bars.jpg`, `khronos_iron_bars.bmp`: Downscaled 128x128 progressive JPEG
   and 64x64 BMP derived from `tests/resources/input/jpg/Iron_Bars/Iron_Bars_001_basecolor.jpg`
   in KhronosGroup/KTX-Software (Apache-2.0).
+
+Sample glTF 2.0 / GLB fixtures in this directory:
+
+- `khronos_box_textured.glb`: Verbatim copy of `Models/BoxTextured/glTF-Binary/BoxTextured.glb`
+  from KhronosGroup/glTF-Sample-Assets (CC-BY 4.0, Cesium / Analytical Graphics, Inc.).
+- `khronos_box_animated.glb`: Verbatim copy of `Models/BoxAnimated/glTF-Binary/BoxAnimated.glb`
+  from KhronosGroup/glTF-Sample-Assets (CC-BY 4.0, Cesium / Analytical Graphics, Inc.).
+- `khronos_rigged_simple.glb`: Verbatim copy of `Models/RiggedSimple/glTF-Binary/RiggedSimple.glb`
+  from KhronosGroup/glTF-Sample-Assets (CC-BY 4.0, Cesium / Analytical Graphics, Inc.).

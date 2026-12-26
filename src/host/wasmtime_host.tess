@@ -19,6 +19,7 @@ Asset = ~/asset
 Win = ~/window
 Audio = ~/audio
 Img = ~/image
+Gltf = ~/gltf
 
 EntityId = Ecs/EntityId
 WorldId = Ecs/WorldId
@@ -84,6 +85,7 @@ public baseModPolicy = fun -> /ext/PolicySpec 'C with [
     p.denyCap "grout.gfx" "mod lacks gfx capability"
     p.denyCap "grout.audio" "mod lacks audio capability"
     p.denyCap "grout.image" "mod lacks image capability"
+    p.denyCap "grout.gltf" "mod lacks gltf capability"
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting core ECS/events/time plus `"grout.input"` while denying GPU access.
@@ -105,6 +107,7 @@ public inputModPolicy = fun -> /ext/PolicySpec 'C with [
     p.denyCap "grout.gfx" "mod lacks gfx capability"
     p.denyCap "grout.audio" "mod lacks audio capability"
     p.denyCap "grout.image" "mod lacks image capability"
+    p.denyCap "grout.gltf" "mod lacks gltf capability"
     p
 
 ;;; Build a `/ext/PolicySpec 'C` granting all standard Layer 2 capabilities (ECS, events, time, input, window, gfx, mod).
@@ -124,6 +127,7 @@ public fullHostPolicy = fun -> /ext/PolicySpec 'C with [
     p.allowCap "grout.window"
     p.allowCap "grout.audio"
     p.allowCap "grout.image"
+    p.allowCap "grout.gltf"
     p.allowCap "grout.mod"
     p.allow_tess_hook <- true
     p.allowMemory "grout" "ecs" .read_write null
@@ -208,6 +212,8 @@ public WasmHostContext = newtype struct {
     .audio: opt ptr 'C (Audio/AudioEngine 'C) = null
     ;;; Optional host-owned image store bridged onto `"grout.image"` when permitted by policy.
     .images: opt ptr 'C (Img/ImageStore 'C) = null
+    ;;; Optional host-owned glTF store bridged onto `"grout.gltf"` when permitted by policy.
+    .gltfs: opt ptr 'C (Gltf/GltfStore 'C) = null
     ;;; Optional Layer 3 hook to attach custom capabilities during `EnvBuilder` setup.
     .extra_env_fn: opt ExtraEnvConfigFn = null
     ;;; Opaque user pointer forwarded to `extra_env_fn`.
@@ -1342,6 +1348,314 @@ private cbImageUnload : WT/TessHostCallback = fun env, caller, args, _na, _r, _n
         when hctx.images is val st.
             _ = st.unload (Img/ImageId (argU32 args 0))
 
+;; "grout.gltf" host callbacks
+
+private cbGltfParseBytes : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        id = match hctx.gltfs.
+            val st => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                st.loadBytes bytes catch Gltf/GltfId.invalid
+            null => Gltf/GltfId.invalid
+        setResAt res 0 (WRT/valU32 (id.raw ()))
+
+private cbGltfUnload : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.gltfs is val st.
+            _ = st.unload (Gltf/GltfId (argU32 args 0))
+
+private cbGltfSceneCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.scenes.len ())
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfDefaultScene : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => dp.activeSceneIndex () orelse U32 0
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfNodeCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.nodes.len ())
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfMeshCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.meshes.len ())
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfPrimitiveCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => do
+                    prims = dp.meshPrimitives (argU32 args 1) catch return ()
+                    /instr/castWrap U32 prims.len
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfMaterialCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.materials.len ())
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfImageCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.images.len ())
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfSkinCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.skins.len ())
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfAnimationCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.animations.len ())
+                null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfPrimitiveMaterial : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = local I32 -1
+        when hctx.gltfs is val st, st.getDocPtr (Gltf/GltfId (argU32 args 0)) is val dp.
+            do
+                prims = dp.meshPrimitives (argU32 args 1)
+                pi = USize (argU32 args 2)
+                when pi < prims.len, prims[pi].material is val mi.
+                    v <- /instr/castWrap I32 mi
+            where
+                /ctrl/Err => fun _: /ctrl/Error -> (). ()
+        setResAt res 0 (WRT/valI32 v)
+
+private cbGltfPrimitiveVertexCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => do
+                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
+                match md_opt.
+                    val md => /instr/castWrap U32 (md.vertices.len ())
+                    null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfPrimitiveIndexCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => do
+                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
+                match md_opt.
+                    val md => /instr/castWrap U32 (md.indices.len ())
+                    null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfReadPrimitiveVertices : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
+                match md_opt.
+                    val md => do
+                        verts = md.vertices.slice ()
+                        vsz = /refl/sizeOf Gltf/GltfPackedVertex
+                        max_v = /math/min verts.len (dst.len / vsz)
+                        i = local USize 0
+                        while i < max_v.
+                            pv = local Gltf/packVertex verts[i]
+                            raw = /unsafe/eraseAction (/mem/asBytes @pv)
+                            /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
+                            i <- i + 1
+                        /instr/castWrap U32 (max_v * vsz)
+                    null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbGltfReadPrimitiveIndices : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
+                match md_opt.
+                    val md => do
+                        inds = md.indices.slice ()
+                        max_i = /math/min inds.len (dst.len / 4)
+                        i = local USize 0
+                        while i < max_i.
+                            /bits/writeLeU32 dst (i * 4) inds[i]
+                            i <- i + 1
+                        /instr/castWrap U32 (max_i * 4)
+                    null => U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbGltfReadSceneBounds : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                if dst.len >= 24.
+                    bb = st.sceneBounds (Gltf/GltfId (argU32 args 0)) catch Gltf/GltfAabb.empty
+                    if bb.isValid ().
+                        arr = local [bb.min[0], bb.min[1], bb.min[2], bb.max[0], bb.max[1], bb.max[2]]
+                        raw = /unsafe/eraseAction (/mem/asBytes @arr)
+                        /mem/move dst[0 ..< 24] raw
+                        true
+                    else false
+                else false
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbGltfReadMaterial : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                sz = /refl/sizeOf Gltf/GltfMaterialPacked
+                if dst.len >= sz.
+                    match st.readMaterialPacked (Gltf/GltfId (argU32 args 0)) (argU32 args 1).
+                        val mp_v => do
+                            mp = local mp_v
+                            raw = /unsafe/eraseAction (/mem/asBytes @mp)
+                            /mem/move dst[0 ..< sz] raw
+                            true
+                        null => false
+                else false
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbGltfImageByteLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => /instr/castWrap U32 (st.imageBytes (Gltf/GltfId (argU32 args 0)) (argU32 args 1)).len
+            null => U32 0
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfReadImageBytes : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                src = st.imageBytes (Gltf/GltfId (argU32 args 0)) (argU32 args 1)
+                n = /math/min src.len dst.len
+                when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
+                /instr/castWrap U32 n
+            null => U32 0
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbGltfAnimationDuration : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        dur = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => Gltf/animationDuration 'C dp (argU32 args 1) catch F32 0.0
+                null => F32 0.0
+            null => F32 0.0
+        setResAt res 0 (WRT/valF32 dur)
+
+private cbGltfEvaluatePose : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.gltfs.
+            val st => st.evaluatePose (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argI32 args 2) (argF32 args 3) (argU32 args 4 != 0) catch false
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbGltfNodeMesh : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = local I32 -1
+        when hctx.gltfs is val st, st.getDocPtr (Gltf/GltfId (argU32 args 0)) is val dp.
+            ni = USize (argU32 args 1)
+            when ni < dp.nodes.len ().
+                nd = dp.nodes.get ni catch unreachable
+                when nd.mesh is val mi. v <- /instr/castWrap I32 mi
+        setResAt res 0 (WRT/valI32 v)
+
+private cbGltfNodeSkin : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = local I32 -1
+        when hctx.gltfs is val st, st.getDocPtr (Gltf/GltfId (argU32 args 0)) is val dp.
+            ni = USize (argU32 args 1)
+            when ni < dp.nodes.len ().
+                nd = dp.nodes.get ni catch unreachable
+                when nd.skin is val si. v <- /instr/castWrap I32 si
+        setResAt res 0 (WRT/valI32 v)
+
+private cbGltfReadNodeWorldMatrix : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = local false
+        when hctx.gltfs is val st, st.getPosePtr (Gltf/GltfId (argU32 args 0)) is val pp.
+            dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+            wm = pp.world_matrices.slice ()
+            ni = USize (argU32 args 1)
+            when dst.len >= 64, ni < wm.len.
+                m = wm[ni]
+                arr = local [
+                    m.cols[0][0], m.cols[0][1], m.cols[0][2], m.cols[0][3]
+                    m.cols[1][0], m.cols[1][1], m.cols[1][2], m.cols[1][3]
+                    m.cols[2][0], m.cols[2][1], m.cols[2][2], m.cols[2][3]
+                    m.cols[3][0], m.cols[3][1], m.cols[3][2], m.cols[3][3]
+                ]
+                raw = /unsafe/eraseAction (/mem/asBytes @arr)
+                /mem/move dst[0 ..< 64] raw
+                ok <- true
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbGltfReadSkinnedVertices : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                packed = local (/mem/ArrayList 'C Gltf/GltfPackedVertex).empty
+                defer packed.deinit ()
+                ok = st.evaluateNodePrimitivePacked (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) @packed catch false
+                if ok.
+                    sl = packed.slice ()
+                    vsz = /refl/sizeOf Gltf/GltfPackedVertex
+                    max_v = /math/min sl.len (dst.len / vsz)
+                    i = local USize 0
+                    while i < max_v.
+                        pv = local sl[i]
+                        raw = /unsafe/eraseAction (/mem/asBytes @pv)
+                        /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
+                        i <- i + 1
+                    /instr/castWrap U32 (max_v * vsz)
+                else U32 0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 copied)
+
 private resolvePolicySpec = fun
     hctx: ptr 'C WasmHostContext
     mod_id: str $Rm
@@ -1549,6 +1863,43 @@ public configureGroutEnv = fun
         env.provideFunc "grout.image" "mipRowStride" i_2[..] i_1[..] cbImageMipRowStride env_p
         env.provideFunc "grout.image" "readMipBytes" i_4[..] i_1[..] cbImageReadMipBytes env_p
         env.provideFunc "grout.image" "unload" i_1[..] ek cbImageUnload env_p
+
+    ;; "grout.gltf"
+    when isCapPermitted policy "grout.gltf".
+        g_1 = local [k_i32]
+        g_2 = local [k_i32, k_i32]
+        g_3 = local [k_i32, k_i32, k_i32]
+        g_4 = local [k_i32, k_i32, k_i32, k_i32]
+        g_5 = local [k_i32, k_i32, k_i32, k_i32, k_i32]
+        g_f1 = local [k_f32]
+        g_eval = local [k_i32, k_i32, k_i32, k_f32, k_i32]
+
+        env.provideFunc "grout.gltf" "parseBytes" g_2[..] g_1[..] cbGltfParseBytes env_p
+        env.provideFunc "grout.gltf" "unload" g_1[..] ek cbGltfUnload env_p
+        env.provideFunc "grout.gltf" "sceneCount" g_1[..] g_1[..] cbGltfSceneCount env_p
+        env.provideFunc "grout.gltf" "defaultScene" g_1[..] g_1[..] cbGltfDefaultScene env_p
+        env.provideFunc "grout.gltf" "nodeCount" g_1[..] g_1[..] cbGltfNodeCount env_p
+        env.provideFunc "grout.gltf" "meshCount" g_1[..] g_1[..] cbGltfMeshCount env_p
+        env.provideFunc "grout.gltf" "primitiveCount" g_2[..] g_1[..] cbGltfPrimitiveCount env_p
+        env.provideFunc "grout.gltf" "materialCount" g_1[..] g_1[..] cbGltfMaterialCount env_p
+        env.provideFunc "grout.gltf" "imageCount" g_1[..] g_1[..] cbGltfImageCount env_p
+        env.provideFunc "grout.gltf" "skinCount" g_1[..] g_1[..] cbGltfSkinCount env_p
+        env.provideFunc "grout.gltf" "animationCount" g_1[..] g_1[..] cbGltfAnimationCount env_p
+        env.provideFunc "grout.gltf" "primitiveMaterial" g_3[..] g_1[..] cbGltfPrimitiveMaterial env_p
+        env.provideFunc "grout.gltf" "primitiveVertexCount" g_3[..] g_1[..] cbGltfPrimitiveVertexCount env_p
+        env.provideFunc "grout.gltf" "primitiveIndexCount" g_3[..] g_1[..] cbGltfPrimitiveIndexCount env_p
+        env.provideFunc "grout.gltf" "readPrimitiveVertices" g_5[..] g_1[..] cbGltfReadPrimitiveVertices env_p
+        env.provideFunc "grout.gltf" "readPrimitiveIndices" g_5[..] g_1[..] cbGltfReadPrimitiveIndices env_p
+        env.provideFunc "grout.gltf" "readSceneBounds" g_3[..] g_1[..] cbGltfReadSceneBounds env_p
+        env.provideFunc "grout.gltf" "readMaterial" g_4[..] g_1[..] cbGltfReadMaterial env_p
+        env.provideFunc "grout.gltf" "imageByteLen" g_2[..] g_1[..] cbGltfImageByteLen env_p
+        env.provideFunc "grout.gltf" "readImageBytes" g_4[..] g_1[..] cbGltfReadImageBytes env_p
+        env.provideFunc "grout.gltf" "animationDuration" g_2[..] g_f1[..] cbGltfAnimationDuration env_p
+        env.provideFunc "grout.gltf" "evaluatePose" g_eval[..] g_1[..] cbGltfEvaluatePose env_p
+        env.provideFunc "grout.gltf" "nodeMesh" g_2[..] g_1[..] cbGltfNodeMesh env_p
+        env.provideFunc "grout.gltf" "nodeSkin" g_2[..] g_1[..] cbGltfNodeSkin env_p
+        env.provideFunc "grout.gltf" "readNodeWorldMatrix" g_4[..] g_1[..] cbGltfReadNodeWorldMatrix env_p
+        env.provideFunc "grout.gltf" "readSkinnedPrimitiveVertices" g_5[..] g_1[..] cbGltfReadSkinnedVertices env_p
 
     ;; Optional Layer 3 engine capabilities (e.g. Mosaic's `"mosaic.render"`).
     when hctx.extra_env_fn is val hook_fn.

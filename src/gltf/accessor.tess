@@ -1,0 +1,446 @@
+;;; Bounds-checked glTF 2.0 accessor readers supporting all component types (`I8`, `U8`, `I16`, `U16`,
+;;; `U32`, `F32`), normalized integer unpacking, interleaved `byteStride`, omitted `bufferView`
+;;; zero-fill, matrix column alignment, and sparse accessor overrides.
+
+gt = ~/gltf/types
+
+private readCompF32 = fun bytes: str $R, off: USize, ct: gt/ComponentType, normalized: Bool -> F32
+    with [/mem/Read R].
+        match ct.
+            .f32 => /refl/bitCast F32 (/bits/readLeU32 bytes off)
+            .u8 => do
+                v = /instr/intToFloat F32 bytes[off]
+                if normalized. v / 255.0 else v
+            .i8 => do
+                iv = /instr/castWrap I8 bytes[off]
+                v = /instr/intToFloat F32 iv
+                if normalized. /math/max (v / 127.0) (F32 -1.0) else v
+            .u16 => do
+                v = /instr/intToFloat F32 (/bits/readLeU16 bytes off)
+                if normalized. v / 65535.0 else v
+            .i16 => do
+                iv = /instr/castWrap I16 (/bits/readLeU16 bytes off)
+                v = /instr/intToFloat F32 iv
+                if normalized. /math/max (v / 32767.0) (F32 -1.0) else v
+            .u32 => /instr/intToFloat F32 (/bits/readLeU32 bytes off)
+
+private readCompU32 = fun bytes: str $R, off: USize, ct: gt/ComponentType -> U32
+    with [/mem/Read R, /ctrl/Err].
+        match ct.
+            .u8 => U32 bytes[off]
+            .u16 => U32 (/bits/readLeU16 bytes off)
+            .u32 => /bits/readLeU32 bytes off
+            .i8 => do
+                iv = /instr/castWrap I8 bytes[off]
+                /ctrl/assert 'InvalidAccessor (iv >= 0). "negative signed byte in unsigned accessor"
+                U32 (/instr/castWrap U8 iv)
+            .i16 => do
+                iv = /instr/castWrap I16 (/bits/readLeU16 bytes off)
+                /ctrl/assert 'InvalidAccessor (iv >= 0). "negative signed short in unsigned accessor"
+                U32 (/instr/castWrap U16 iv)
+            .f32 => /ctrl/fail 'InvalidAccessor "float componentType invalid for integer accessor"
+
+private readMatrixElemF32 = fun
+    bytes: str $R
+    base_off: USize
+    at: gt/AccessorType
+    ct: gt/ComponentType
+    normalized: Bool
+    out: ptr $Ro slice F32
+-> () with [/mem/Read R, /mem/Write Ro].
+    cs = gt/componentByteSize ct
+    match at.
+        .mat2 => do
+            col_stride: USize = if cs <= 2. 4 else 8
+            c = local USize 0
+            while c < 2.
+                r = local USize 0
+                while r < 2.
+                    out[c * 2 + r] <- readCompF32 bytes (base_off + c * col_stride + r * cs) ct normalized
+                    r <- r + 1
+                c <- c + 1
+        .mat3 => do
+            col_stride: USize = if cs == 1. 4 else if cs == 2. 8 else 12
+            c = local USize 0
+            while c < 3.
+                r = local USize 0
+                while r < 3.
+                    out[c * 3 + r] <- readCompF32 bytes (base_off + c * col_stride + r * cs) ct normalized
+                    r <- r + 1
+                c <- c + 1
+        .mat4 => do
+            i = local USize 0
+            while i < 16.
+                out[i] <- readCompF32 bytes (base_off + i * cs) ct normalized
+                i <- i + 1
+        _ => do
+            n = gt/accessorComponentCount at
+            i = local USize 0
+            while i < n.
+                out[i] <- readCompF32 bytes (base_off + i * cs) ct normalized
+                i <- i + 1
+
+private resolveStrideAndCheck = fun
+    bv: gt/BufferView
+    byte_offset: USize
+    count: USize
+    elem_bytes: USize
+-> USize with [/ctrl/Err].
+    stride = if bv.byte_stride != 0. USize bv.byte_stride else elem_bytes
+    /ctrl/assert 'InvalidAccessor (stride >= elem_bytes). "bufferView byteStride smaller than element size"
+    when count > 0.
+        last_end = byte_offset + (count - 1) * stride + elem_bytes
+        /ctrl/assert 'OutOfBounds (last_end <= USize bv.byte_length).
+            "accessor element span exceeds bufferView byteLength"
+    stride
+
+;;; Read all elements of accessor `acc_idx` as flat `F32` components (`count * component_count` floats),
+;;; including zero-filled missing `bufferView`s and sparse accessor overrides.
+public readAccessorFloats = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R F32 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "accessor index out of bounds"
+    cnt = USize acc.count
+    comps = gt/accessorComponentCount acc.accessor_type
+    elem_bytes = gt/accessorElementByteSize acc.accessor_type acc.component_type
+    total = cnt * comps
+
+    out = local (/mem/ArrayList R F32).empty
+    unwind defer out.deinit ()
+    out.resizeFill total 0.0
+    dst = out.slice ()
+
+    when acc.buffer_view is val bv_idx, cnt > 0.
+        bv = doc.buffer_views.get (USize bv_idx) catch /ctrl/fail 'InvalidIndex "accessor bufferView out of bounds"
+        bv_bytes = doc.bufferViewBytes bv_idx
+        off0 = USize acc.byte_offset
+        stride = resolveStrideAndCheck bv off0 cnt elem_bytes
+        i = local USize 0
+        while i < cnt.
+            eoff = off0 + i * stride
+            readMatrixElemF32 bv_bytes eoff acc.accessor_type acc.component_type acc.normalized dst[i * comps ..< (i + 1) * comps]
+            i <- i + 1
+
+    when acc.sparse is val sp_idx.
+        sp = doc.sparse_accessors.get (USize sp_idx) catch /ctrl/fail 'InvalidIndex "sparse accessor index out of bounds"
+        scnt = USize sp.count
+        when scnt > 0.
+            idx_bv = doc.buffer_views.get (USize sp.indices_buffer_view)
+                catch /ctrl/fail 'InvalidIndex "sparse indices bufferView out of bounds"
+            idx_bytes = doc.bufferViewBytes sp.indices_buffer_view
+            idx_cs = gt/componentByteSize sp.indices_component_type
+            idx_off = USize sp.indices_byte_offset
+            idx_stride = resolveStrideAndCheck idx_bv idx_off scnt idx_cs
+
+            val_bv = doc.buffer_views.get (USize sp.values_buffer_view)
+                catch /ctrl/fail 'InvalidIndex "sparse values bufferView out of bounds"
+            val_bytes = doc.bufferViewBytes sp.values_buffer_view
+            val_off = USize sp.values_byte_offset
+            val_stride = resolveStrideAndCheck val_bv val_off scnt elem_bytes
+
+            si = local USize 0
+            while si < scnt.
+                target_elem = USize (readCompU32 idx_bytes (idx_off + si * idx_stride) sp.indices_component_type)
+                /ctrl/assert 'OutOfBounds (target_elem < cnt). "sparse accessor target index out of bounds"
+                voff = val_off + si * val_stride
+                readMatrixElemF32 val_bytes voff acc.accessor_type acc.component_type acc.normalized dst[target_elem * comps ..< (target_elem + 1) * comps]
+                si <- si + 1
+
+    out
+
+;;; Read a `SCALAR` accessor as `F32` values.
+public readScalarsF32 = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R F32 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "accessor index out of bounds"
+    /ctrl/assert 'TypeMismatch (acc.accessor_type == .scalar). "expected SCALAR accessor"
+    readAccessorFloats R doc acc_idx
+
+;;; Read a `VEC2` accessor into an `ArrayList R /math/Vec2`.
+public readVec2Array = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R /math/Vec2 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "accessor index out of bounds"
+    /ctrl/assert 'TypeMismatch (acc.accessor_type == .vec2). "expected VEC2 accessor"
+    raw = local readAccessorFloats R doc acc_idx
+    defer raw.deinit ()
+    sl = raw.slice ()
+    cnt = USize acc.count
+    out = local (/mem/ArrayList R /math/Vec2).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity cnt
+    i = local USize 0
+    while i < cnt.
+        out.append [sl[i * 2], sl[i * 2 + 1]]
+        i <- i + 1
+    out
+
+;;; Read a `VEC3` accessor into tightly packed 12-byte `array 3 F32` triples.
+public readVec3Array = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R array 3 F32 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "accessor index out of bounds"
+    /ctrl/assert 'TypeMismatch (acc.accessor_type == .vec3). "expected VEC3 accessor"
+    raw = local readAccessorFloats R doc acc_idx
+    defer raw.deinit ()
+    sl = raw.slice ()
+    cnt = USize acc.count
+    out = local (/mem/ArrayList R array 3 F32).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity cnt
+    i = local USize 0
+    while i < cnt.
+        out.append [sl[i * 3], sl[i * 3 + 1], sl[i * 3 + 2]]
+        i <- i + 1
+    out
+
+;;; Read a `VEC4` accessor into an `ArrayList R /math/Vec4`.
+public readVec4Array = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R /math/Vec4 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "accessor index out of bounds"
+    /ctrl/assert 'TypeMismatch (acc.accessor_type == .vec4). "expected VEC4 accessor"
+    raw = local readAccessorFloats R doc acc_idx
+    defer raw.deinit ()
+    sl = raw.slice ()
+    cnt = USize acc.count
+    out = local (/mem/ArrayList R /math/Vec4).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity cnt
+    i = local USize 0
+    while i < cnt.
+        out.append [sl[i * 4], sl[i * 4 + 1], sl[i * 4 + 2], sl[i * 4 + 3]]
+        i <- i + 1
+    out
+
+;;; Read a `MAT4` accessor into column-major `/math/Mat4` values.
+public readMat4Array = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R /math/Mat4 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "accessor index out of bounds"
+    /ctrl/assert 'TypeMismatch (acc.accessor_type == .mat4). "expected MAT4 accessor"
+    raw = local readAccessorFloats R doc acc_idx
+    defer raw.deinit ()
+    sl = raw.slice ()
+    cnt = USize acc.count
+    out = local (/mem/ArrayList R /math/Mat4).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity cnt
+    i = local USize 0
+    while i < cnt.
+        b = i * 16
+        out.append. /math/Mat4.fromCols
+            [sl[b + 0], sl[b + 1], sl[b + 2], sl[b + 3]]
+            [sl[b + 4], sl[b + 5], sl[b + 6], sl[b + 7]]
+            [sl[b + 8], sl[b + 9], sl[b + 10], sl[b + 11]]
+            [sl[b + 12], sl[b + 13], sl[b + 14], sl[b + 15]]
+        i <- i + 1
+    out
+
+;;; Read a `COLOR_0` accessor (`VEC3` RGB promoted to `alpha = 1.0`, or `VEC4` RGBA).
+public readColorsRgba = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R /math/Vec4 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "accessor index out of bounds"
+    /ctrl/assert 'TypeMismatch (acc.accessor_type == .vec3 or acc.accessor_type == .vec4).
+        "COLOR_0 accessor must be VEC3 or VEC4"
+    raw = local readAccessorFloats R doc acc_idx
+    defer raw.deinit ()
+    sl = raw.slice ()
+    cnt = USize acc.count
+    out = local (/mem/ArrayList R /math/Vec4).empty
+    unwind defer out.deinit ()
+    out.ensureCapacity cnt
+    if acc.accessor_type == .vec3.
+        i = local USize 0
+        while i < cnt.
+            out.append [sl[i * 3], sl[i * 3 + 1], sl[i * 3 + 2], 1.0]
+            i <- i + 1
+    else
+        i = local USize 0
+        while i < cnt.
+            out.append [sl[i * 4], sl[i * 4 + 1], sl[i * 4 + 2], sl[i * 4 + 3]]
+            i <- i + 1
+    out
+
+;;; Read a `SCALAR` index accessor (`U8`, `U16`, or `U32`) into an `ArrayList R U32`.
+public readIndicesU32 = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R U32 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "index accessor out of bounds"
+    /ctrl/assert 'TypeMismatch (acc.accessor_type == .scalar). "index accessor must be SCALAR"
+    /ctrl/assert 'TypeMismatch (acc.component_type == .u8 or acc.component_type == .u16 or acc.component_type == .u32).
+        "index accessor componentType must be U8, U16, or U32"
+    cnt = USize acc.count
+    elem_bytes = gt/componentByteSize acc.component_type
+
+    out = local (/mem/ArrayList R U32).empty
+    unwind defer out.deinit ()
+    out.resizeFill cnt 0
+    dst = out.slice ()
+
+    when acc.buffer_view is val bv_idx, cnt > 0.
+        bv = doc.buffer_views.get (USize bv_idx) catch /ctrl/fail 'InvalidIndex "index bufferView out of bounds"
+        bv_bytes = doc.bufferViewBytes bv_idx
+        off0 = USize acc.byte_offset
+        stride = resolveStrideAndCheck bv off0 cnt elem_bytes
+        i = local USize 0
+        while i < cnt.
+            dst[i] <- readCompU32 bv_bytes (off0 + i * stride) acc.component_type
+            i <- i + 1
+
+    when acc.sparse is val sp_idx.
+        sp = doc.sparse_accessors.get (USize sp_idx) catch /ctrl/fail 'InvalidIndex "sparse accessor out of bounds"
+        scnt = USize sp.count
+        when scnt > 0.
+            idx_bv = doc.buffer_views.get (USize sp.indices_buffer_view)
+                catch /ctrl/fail 'InvalidIndex "sparse indices bufferView out of bounds"
+            idx_bytes = doc.bufferViewBytes sp.indices_buffer_view
+            idx_cs = gt/componentByteSize sp.indices_component_type
+            idx_off = USize sp.indices_byte_offset
+            idx_stride = resolveStrideAndCheck idx_bv idx_off scnt idx_cs
+
+            val_bv = doc.buffer_views.get (USize sp.values_buffer_view)
+                catch /ctrl/fail 'InvalidIndex "sparse values bufferView out of bounds"
+            val_bytes = doc.bufferViewBytes sp.values_buffer_view
+            val_off = USize sp.values_byte_offset
+            val_stride = resolveStrideAndCheck val_bv val_off scnt elem_bytes
+
+            si = local USize 0
+            while si < scnt.
+                target_elem = USize (readCompU32 idx_bytes (idx_off + si * idx_stride) sp.indices_component_type)
+                /ctrl/assert 'OutOfBounds (target_elem < cnt). "sparse index target out of bounds"
+                dst[target_elem] <- readCompU32 val_bytes (val_off + si * val_stride) acc.component_type
+                si <- si + 1
+
+    out
+
+;;; Read a `JOINTS_0` `VEC4` accessor (`U8` or `U16`) into 4-element `U16` arrays.
+public readJointsU16 = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R array 4 U16 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "joints accessor out of bounds"
+    /ctrl/assert 'TypeMismatch (acc.accessor_type == .vec4). "JOINTS_0 accessor must be VEC4"
+    /ctrl/assert 'TypeMismatch (acc.component_type == .u8 or acc.component_type == .u16).
+        "JOINTS_0 componentType must be U8 or U16"
+    cnt = USize acc.count
+    cs = gt/componentByteSize acc.component_type
+    elem_bytes = 4 * cs
+
+    out = local (/mem/ArrayList R array 4 U16).empty
+    unwind defer out.deinit ()
+    out.resizeFill cnt [U16 0, U16 0, U16 0, U16 0]
+    dst = out.slice ()
+
+    when acc.buffer_view is val bv_idx, cnt > 0.
+        bv = doc.buffer_views.get (USize bv_idx) catch /ctrl/fail 'InvalidIndex "joints bufferView out of bounds"
+        bv_bytes = doc.bufferViewBytes bv_idx
+        off0 = USize acc.byte_offset
+        stride = resolveStrideAndCheck bv off0 cnt elem_bytes
+        i = local USize 0
+        while i < cnt.
+            eoff = off0 + i * stride
+            j0 = /instr/castWrap U16 (readCompU32 bv_bytes (eoff + 0 * cs) acc.component_type)
+            j1 = /instr/castWrap U16 (readCompU32 bv_bytes (eoff + 1 * cs) acc.component_type)
+            j2 = /instr/castWrap U16 (readCompU32 bv_bytes (eoff + 2 * cs) acc.component_type)
+            j3 = /instr/castWrap U16 (readCompU32 bv_bytes (eoff + 3 * cs) acc.component_type)
+            dst[i] <- [j0, j1, j2, j3]
+            i <- i + 1
+
+    out
+
+;;; Read a `WEIGHTS_0` `VEC4` accessor (`F32`, normalized `U8`, or normalized `U16`) and normalize non-zero rows.
+public readWeights = fun
+    R: Region
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> /mem/ArrayList R /math/Vec4 with [
+    /mem/Read Rd
+    /mem/Read Rdoc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ws = local readVec4Array R doc acc_idx
+    sl = ws.slice ()
+    i = local USize 0
+    while i < sl.len.
+        w = sl[i]
+        sum = w[0] + w[1] + w[2] + w[3]
+        when sum > 1.0e-6.
+            inv = 1.0 / sum
+            sl[i] <- [w[0] * inv, w[1] * inv, w[2] * inv, w[3] * inv]
+        i <- i + 1
+    ws

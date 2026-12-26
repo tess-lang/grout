@@ -1,0 +1,1140 @@
+;;; Core glTF 2.0 and GLB v2 data model, enums, generational `GltfId`, flat arena `GltfDocument R`,
+;;; unpacked geometry (`GltfVertex`, `GltfMeshData R`), and scene/skin evaluation outputs.
+
+;;; Maximum number of concurrently resident glTF documents in a `GltfStore`.
+public max_gltf_docs : USize = 64
+
+;;; Sentinel index indicating an absent optional glTF index in packed/ABI records.
+public gltf_none : U32 = 0xFFFF_FFFF
+
+;;; Little-endian GLB v2 header magic (`"glTF"`).
+public glb_magic : U32 = 0x46546C67
+
+;;; Supported GLB container version (`2`).
+public glb_version : U32 = 2
+
+;;; Little-endian GLB JSON chunk type (`"JSON"`).
+public glb_chunk_json : U32 = 0x4E4F534A
+
+;;; Little-endian GLB binary buffer chunk type (`"BIN\0"`).
+public glb_chunk_bin : U32 = 0x004E4942
+
+;;; Generational 32-bit handle identifying a host-resident glTF document inside `GltfStore` (`0` is invalid).
+public GltfId = newtype U32 with
+    ;;; Sentinel invalid glTF document identifier (`0`).
+    invalid = Self 0
+
+    ;;; Pack a zero-based `slot` and 16-bit `generation` into a valid `GltfId`.
+    make = fun slot: U32, generation: U32 -> Self.
+        s = (slot + 1) band 0xFFFF
+        g = (if generation == 0. U32 1 else generation) band 0xFFFF
+        Self ((g bshl 16) bor s)
+
+    ;;; Return the raw 32-bit integer value.
+    raw = fun self: Self -> U32.
+        U32 self
+
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool.
+        U32 self != 0
+
+    ;;; Return the zero-based slot index (undefined for `invalid`).
+    slot = fun self: Self -> USize.
+        raw_slot = U32 self band 0xFFFF
+        if raw_slot == 0. 0 else USize (raw_slot - 1)
+
+    ;;; Return the 16-bit generation tag.
+    generation = fun self: Self -> U32.
+        (U32 self bshr 16) band 0xFFFF
+
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+    instance /ops/Ord Self.
+        lt = fun a, b. U32 a < U32 b
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+        eql = fun a, b. U32 a == U32 b
+
+;;; glTF 2.0 accessor component scalar storage type matching WebGL/OpenGL enum codes.
+public ComponentType = enum [/attr/backing U16] {
+    ;;; Signed 8-bit integer (`5120`).
+    .i8 = 5120
+    ;;; Unsigned 8-bit integer (`5121`).
+    .u8 = 5121
+    ;;; Signed 16-bit integer (`5122`).
+    .i16 = 5122
+    ;;; Unsigned 16-bit integer (`5123`).
+    .u16 = 5123
+    ;;; Unsigned 32-bit integer (`5125`).
+    .u32 = 5125
+    ;;; 32-bit IEEE 754 floating-point (`5126`).
+    .f32 = 5126
+}
+
+;;; Return byte size of one scalar component of `ct`.
+public componentByteSize = fun ct: ComponentType -> USize.
+    match ct.
+        .i8 | .u8 => 1
+        .i16 | .u16 => 2
+        .u32 | .f32 => 4
+
+;;; Convert a numeric glTF `componentType` code into `ComponentType`, or `null` when unknown.
+public componentTypeFromU32 = fun code: U32 -> opt ComponentType.
+    if code == 5120. .i8
+    else if code == 5121. .u8
+    else if code == 5122. .i16
+    else if code == 5123. .u16
+    else if code == 5125. .u32
+    else if code == 5126. .f32
+    else null
+
+;;; glTF 2.0 accessor element dimensionality.
+public AccessorType = enum [/attr/backing U8] {
+    ;;; Single scalar component (`1`).
+    .scalar = 0
+    ;;; Two-component vector (`2`).
+    .vec2 = 1
+    ;;; Three-component vector (`3`).
+    .vec3 = 2
+    ;;; Four-component vector (`4`).
+    .vec4 = 3
+    ;;; 2x2 column-major matrix (`4`).
+    .mat2 = 4
+    ;;; 3x3 column-major matrix (`9`).
+    .mat3 = 5
+    ;;; 4x4 column-major matrix (`16`).
+    .mat4 = 6
+}
+
+;;; Return the number of scalar components per element for `at`.
+public accessorComponentCount = fun at: AccessorType -> USize.
+    match at.
+        .scalar => 1
+        .vec2 => 2
+        .vec3 => 3
+        .vec4 => 4
+        .mat2 => 4
+        .mat3 => 9
+        .mat4 => 16
+
+;;; Parse a glTF accessor `"type"` string into `AccessorType`.
+public accessorTypeFromStr = fun s: str $R -> opt AccessorType with [/mem/Read R].
+    if /mem/eql s "SCALAR". .scalar
+    else if /mem/eql s "VEC2". .vec2
+    else if /mem/eql s "VEC3". .vec3
+    else if /mem/eql s "VEC4". .vec4
+    else if /mem/eql s "MAT2". .mat2
+    else if /mem/eql s "MAT3". .mat3
+    else if /mem/eql s "MAT4". .mat4
+    else null
+
+;;; Return the canonical glTF `"type"` string for `at`.
+public accessorTypeName = fun at: AccessorType -> str 'Constant.
+    match at.
+        .scalar => "SCALAR"
+        .vec2 => "VEC2"
+        .vec3 => "VEC3"
+        .vec4 => "VEC4"
+        .mat2 => "MAT2"
+        .mat3 => "MAT3"
+        .mat4 => "MAT4"
+
+;;; Return the packed byte size of one element of `(at, ct)`, accounting for glTF matrix column padding.
+public accessorElementByteSize = fun at: AccessorType, ct: ComponentType -> USize.
+    cs = componentByteSize ct
+    match at.
+        .mat2 => if cs == 1. 8 else if cs == 2. 8 else 16
+        .mat3 => if cs == 1. 12 else if cs == 2. 24 else 36
+        _ => accessorComponentCount at * cs
+
+;;; glTF 2.0 primitive rendering topology mode.
+public PrimitiveMode = enum [/attr/backing U8] {
+    ;;; Individual point primitives (`0`).
+    .points = 0
+    ;;; Independent line segments (`1`).
+    .lines = 1
+    ;;; Closed line loop (`2`).
+    .line_loop = 2
+    ;;; Connected line strip (`3`).
+    .line_strip = 3
+    ;;; Independent triangles (`4`, default).
+    .triangles = 4
+    ;;; Connected triangle strip (`5`).
+    .triangle_strip = 5
+    ;;; Triangle fan sharing vertex 0 (`6`).
+    .triangle_fan = 6
+}
+
+;;; glTF 2.0 material alpha rendering mode.
+public AlphaMode = enum [/attr/backing U8] {
+    ;;; Fully opaque material ignoring alpha (`"OPAQUE"`).
+    .opaque = 0
+    ;;; Binary alpha cutout using `alpha_cutoff` (`"MASK"`).
+    .mask = 1
+    ;;; Standard alpha transparency blending (`"BLEND"`).
+    .blend = 2
+}
+
+;;; glTF 2.0 sampler magnification/minification filter mode.
+public FilterMode = enum [/attr/backing U16] {
+    ;;; Unspecified host default (`0`).
+    .unspecified = 0
+    ;;; Point sampling (`9728`).
+    .nearest = 9728
+    ;;; Linear filtering (`9729`).
+    .linear = 9729
+    ;;; Nearest texel from nearest mip level (`9984`).
+    .nearest_mipmap_nearest = 9984
+    ;;; Linear texel from nearest mip level (`9985`).
+    .linear_mipmap_nearest = 9985
+    ;;; Nearest texel interpolated across mip levels (`9986`).
+    .nearest_mipmap_linear = 9986
+    ;;; Trilinear mipmap filtering (`9987`).
+    .linear_mipmap_linear = 9987
+}
+
+;;; glTF 2.0 texture coordinate wrapping mode.
+public WrapMode = enum [/attr/backing U16] {
+    ;;; Clamp coordinates to edge (`33071`).
+    .clamp_to_edge = 33071
+    ;;; Mirror-repeat coordinates (`33648`).
+    .mirrored_repeat = 33648
+    ;;; Tile / repeat coordinates (`10497`, default).
+    .repeat = 10497
+}
+
+;;; glTF 2.0 animation sampler interpolation algorithm.
+public Interpolation = enum [/attr/backing U8] {
+    ;;; Linear interpolation (slerp for rotations).
+    .linear = 0
+    ;;; Constant hold until the next keyframe.
+    .step = 1
+    ;;; Cubic Hermite spline with explicit in/out tangents.
+    .cubic_spline = 2
+}
+
+;;; Target property animated by a glTF 2.0 animation channel.
+public AnimPath = enum [/attr/backing U8] {
+    ;;; Node local translation (`Vec3`).
+    .translation = 0
+    ;;; Node local unit quaternion rotation (`Vec4` xyzw).
+    .rotation = 1
+    ;;; Node local non-uniform scale (`Vec3`).
+    .scale = 2
+    ;;; Morph target weight vector (`F32[]`).
+    .weights = 3
+}
+
+;;; glTF 2.0 camera projection kind.
+public CameraKind = enum [/attr/backing U8] {
+    ;;; Perspective projection (`"perspective"`).
+    .perspective = 0
+    ;;; Orthographic projection (`"orthographic"`).
+    .orthographic = 1
+}
+
+;;; Optional GPU buffer binding target hint on a glTF buffer view.
+public BufferTarget = enum [/attr/backing U16] {
+    ;;; Unspecified buffer target (`0`).
+    .none = 0
+    ;;; Vertex attribute buffer (`34962`).
+    .array_buffer = 34962
+    ;;; Element index buffer (`34963`).
+    .element_array_buffer = 34963
+}
+
+;;; Recognized glTF 2.0 vertex attribute semantics.
+public AttributeSemantic = enum [/attr/backing U8] {
+    ;;; Vertex position (`POSITION`).
+    .position = 0
+    ;;; Vertex normal (`NORMAL`).
+    .normal = 1
+    ;;; Vertex tangent with bitangent sign (`TANGENT`).
+    .tangent = 2
+    ;;; Primary texture coordinate set (`TEXCOORD_0`).
+    .texcoord_0 = 3
+    ;;; Secondary texture coordinate set (`TEXCOORD_1`).
+    .texcoord_1 = 4
+    ;;; Primary vertex color set (`COLOR_0`).
+    .color_0 = 5
+    ;;; Primary skin joint indices (`JOINTS_0`).
+    .joints_0 = 6
+    ;;; Primary skin joint weights (`WEIGHTS_0`).
+    .weights_0 = 7
+    ;;; Other or application-specific custom attribute.
+    .custom = 8
+}
+
+;;; Contiguous byte span referencing a UTF-8 string in `GltfDocument.strings`.
+public StrSpan = struct {
+    ;;; Starting byte offset in `GltfDocument.strings`.
+    .start: U32 = 0
+    ;;; Byte length of the string.
+    .len: U32 = 0
+}
+
+;;; Contiguous byte span referencing raw binary data in `GltfDocument.bin_data`.
+public ByteSpan = struct {
+    ;;; Starting byte offset in `GltfDocument.bin_data`.
+    .start: U32 = 0
+    ;;; Byte length of the binary range.
+    .len: U32 = 0
+}
+
+;;; Contiguous index range referencing a flat array inside `GltfDocument`.
+public IndexSpan = struct {
+    ;;; Starting index in the target flat table.
+    .start: U32 = 0
+    ;;; Number of entries in the range.
+    .len: U32 = 0
+}
+
+;;; Binary buffer record in a glTF 2.0 document.
+public Buffer = struct {
+    ;;; Optional buffer name in `GltfDocument.strings`.
+    .name: StrSpan = StrSpan{}
+    ;;; Optional URI string in `GltfDocument.strings`.
+    .uri: StrSpan = StrSpan{}
+    ;;; Declared byte length of the buffer.
+    .byte_length: U32 = 0
+    ;;; Resolved byte payload span in `GltfDocument.bin_data`.
+    .data: ByteSpan = ByteSpan{}
+    ;;; Whether `data` was resolved (GLB BIN chunk, `data:` URI, or external URI resolver).
+    .resolved: Bool = false
+}
+
+;;; Contiguous slice of a glTF `Buffer` with optional interleaved element stride.
+public BufferView = struct {
+    ;;; Optional buffer view name.
+    .name: StrSpan = StrSpan{}
+    ;;; Index into `GltfDocument.buffers`.
+    .buffer: U32 = 0
+    ;;; Starting byte offset inside the referenced buffer.
+    .byte_offset: U32 = 0
+    ;;; Byte length of the view.
+    .byte_length: U32 = 0
+    ;;; Interleaved stride in bytes (`0` means tightly packed).
+    .byte_stride: U32 = 0
+    ;;; Optional WebGL/OpenGL buffer target hint.
+    .target: BufferTarget = .none
+}
+
+;;; Sparse override storage attached to a glTF `Accessor`.
+public SparseAccessor = struct {
+    ;;; Number of sparse elements that replace base accessor values.
+    .count: U32 = 0
+    ;;; Buffer view holding sparse element indices.
+    .indices_buffer_view: U32 = 0
+    ;;; Byte offset within `indices_buffer_view`.
+    .indices_byte_offset: U32 = 0
+    ;;; Component type of sparse indices (`.u8`, `.u16`, or `.u32`).
+    .indices_component_type: ComponentType = .u16
+    ;;; Buffer view holding replacement element values.
+    .values_buffer_view: U32 = 0
+    ;;; Byte offset within `values_buffer_view`.
+    .values_byte_offset: U32 = 0
+}
+
+;;; Typed view into a `BufferView` (or zero-filled/sparse virtual array).
+public Accessor = struct {
+    ;;; Optional accessor name.
+    .name: StrSpan = StrSpan{}
+    ;;; Optional index into `GltfDocument.buffer_views` (`null` means zero-initialized base data).
+    .buffer_view: opt U32 = null
+    ;;; Starting byte offset relative to `buffer_view`.
+    .byte_offset: U32 = 0
+    ;;; Scalar storage type.
+    .component_type: ComponentType = .f32
+    ;;; Whether integer components are normalized to `[0, 1]` or `[-1, 1]`.
+    .normalized: Bool = false
+    ;;; Number of elements in the accessor.
+    .count: U32 = 0
+    ;;; Element dimensionality (`SCALAR`, `VEC2..4`, `MAT2..4`).
+    .accessor_type: AccessorType = .scalar
+    ;;; Optional index into `GltfDocument.sparse_accessors`.
+    .sparse: opt U32 = null
+    ;;; Whether `min_vals` was specified in JSON.
+    .has_min: Bool = false
+    ;;; Whether `max_vals` was specified in JSON.
+    .has_max: Bool = false
+    ;;; Per-component minimum values (up to 16 components).
+    .min_vals: array 16 F32 = [F32 0.0] ** 16
+    ;;; Per-component maximum values (up to 16 components).
+    .max_vals: array 16 F32 = [F32 0.0] ** 16
+}
+
+;;; UV transform from the `KHR_texture_transform` extension.
+public TextureTransform = struct {
+    ;;; Whether `KHR_texture_transform` was present on the texture info.
+    .present: Bool = false
+    ;;; UV translation offset `[u, v]`.
+    .offset: /math/Vec2 = [0.0, 0.0]
+    ;;; Counter-clockwise UV rotation in radians.
+    .rotation: F32 = 0.0
+    ;;; UV scale multiplier `[su, sv]`.
+    .scale: /math/Vec2 = [1.0, 1.0]
+    ;;; Optional texture coordinate set override.
+    .tex_coord: opt U32 = null
+}
+
+;;; Reference to a glTF texture and UV coordinate set.
+public TextureInfo = struct {
+    ;;; Index into `GltfDocument.textures`.
+    .index: U32 = 0
+    ;;; Texture coordinate set index (`0` for `TEXCOORD_0`, `1` for `TEXCOORD_1`).
+    .tex_coord: U32 = 0
+    ;;; Optional `KHR_texture_transform` parameters.
+    .transform: TextureTransform = TextureTransform{}
+}
+
+;;; Normal map texture reference with scalar normal strength.
+public NormalTextureInfo = struct {
+    ;;; Base texture index, coordinate set, and UV transform.
+    .info: TextureInfo = TextureInfo{}
+    ;;; Tangent-space X/Y normal scale multiplier (`1.0` default).
+    .scale: F32 = 1.0
+}
+
+;;; Ambient occlusion texture reference with scalar strength.
+public OcclusionTextureInfo = struct {
+    ;;; Base texture index, coordinate set, and UV transform.
+    .info: TextureInfo = TextureInfo{}
+    ;;; Occlusion multiplier in `[0, 1]` (`1.0` default).
+    .strength: F32 = 1.0
+}
+
+;;; Core glTF 2.0 PBR metallic-roughness material parameters.
+public PbrMetallicRoughness = struct {
+    ;;; Linear RGBA base color multiplier (`[1, 1, 1, 1]` default).
+    .base_color_factor: /math/Vec4 = [1.0, 1.0, 1.0, 1.0]
+    ;;; Optional base color texture reference (sRGB encoded).
+    .base_color_texture: opt TextureInfo = null
+    ;;; Metallic factor in `[0, 1]` (`1.0` default).
+    .metallic_factor: F32 = 1.0
+    ;;; Roughness factor in `[0, 1]` (`1.0` default).
+    .roughness_factor: F32 = 1.0
+    ;;; Optional metallic-roughness texture reference (G=roughness, B=metallic, linear).
+    .metallic_roughness_texture: opt TextureInfo = null
+}
+
+;;; Complete glTF 2.0 material definition including standard Khronos PBR extensions.
+public Material = struct {
+    ;;; Optional material name.
+    .name: StrSpan = StrSpan{}
+    ;;; Metallic-roughness PBR parameters.
+    .pbr: PbrMetallicRoughness = PbrMetallicRoughness{}
+    ;;; Optional tangent-space normal map.
+    .normal_texture: opt NormalTextureInfo = null
+    ;;; Optional ambient occlusion texture (R channel).
+    .occlusion_texture: opt OcclusionTextureInfo = null
+    ;;; Optional emissive texture (sRGB encoded).
+    .emissive_texture: opt TextureInfo = null
+    ;;; Linear RGB emissive factor (`[0, 0, 0]` default).
+    .emissive_factor: /math/Vec3 = [0.0, 0.0, 0.0]
+    ;;; `KHR_materials_emissive_strength` HDR multiplier (`1.0` default).
+    .emissive_strength: F32 = 1.0
+    ;;; Alpha compositing mode (`.opaque`, `.mask`, `.blend`).
+    .alpha_mode: AlphaMode = .opaque
+    ;;; Alpha threshold used when `alpha_mode == .mask` (`0.5` default).
+    .alpha_cutoff: F32 = 0.5
+    ;;; Whether back-face culling is disabled for this material.
+    .double_sided: Bool = false
+    ;;; Whether `KHR_materials_unlit` is enabled on this material.
+    .unlit: Bool = false
+}
+
+;;; Texture sampler filtering and wrapping configuration.
+public Sampler = struct {
+    ;;; Optional sampler name.
+    .name: StrSpan = StrSpan{}
+    ;;; Magnification filter.
+    .mag_filter: FilterMode = .unspecified
+    ;;; Minification filter.
+    .min_filter: FilterMode = .unspecified
+    ;;; Horizontal U wrapping mode.
+    .wrap_s: WrapMode = .repeat
+    ;;; Vertical V wrapping mode.
+    .wrap_t: WrapMode = .repeat
+}
+
+;;; glTF texture binding an image source and optional sampler.
+public Texture = struct {
+    ;;; Optional texture name.
+    .name: StrSpan = StrSpan{}
+    ;;; Optional index into `GltfDocument.samplers`.
+    .sampler: opt U32 = null
+    ;;; Optional index into `GltfDocument.images` (standard PNG/JPEG source).
+    .source: opt U32 = null
+    ;;; Optional KTX2 image index from `KHR_texture_basisu`.
+    .basisu_source: opt U32 = null
+}
+
+;;; Embedded or external image asset referenced by glTF textures.
+public GltfImage = struct {
+    ;;; Optional image name.
+    .name: StrSpan = StrSpan{}
+    ;;; Optional URI string in `GltfDocument.strings`.
+    .uri: StrSpan = StrSpan{}
+    ;;; Optional MIME type string (e.g. `"image/png"`, `"image/jpeg"`, `"image/ktx2"`).
+    .mime_type: StrSpan = StrSpan{}
+    ;;; Optional index into `GltfDocument.buffer_views` for embedded binary images.
+    .buffer_view: opt U32 = null
+    ;;; Resolved image bytes span in `GltfDocument.bin_data` (when loaded from `data:` URI or resolver).
+    .data: ByteSpan = ByteSpan{}
+    ;;; Whether image bytes are available either via `buffer_view` or `data`.
+    .resolved: Bool = false
+}
+
+;;; One vertex attribute binding on a `MeshPrimitive` or `MorphTarget`.
+public PrimitiveAttribute = struct {
+    ;;; Semantic classification of this attribute.
+    .semantic: AttributeSemantic = .custom
+    ;;; Raw glTF attribute key in `GltfDocument.strings` (e.g. `"POSITION"`, `"_CUSTOM"`).
+    .name: StrSpan = StrSpan{}
+    ;;; Index into `GltfDocument.accessors`.
+    .accessor: U32 = 0
+}
+
+;;; Morph target delta attribute range on a `MeshPrimitive`.
+public MorphTarget = struct {
+    ;;; Range into `GltfDocument.morph_attributes` (`POSITION`/`NORMAL`/`TANGENT` deltas).
+    .attributes: IndexSpan = IndexSpan{}
+}
+
+;;; Single renderable geometry primitive within a glTF `Mesh`.
+public MeshPrimitive = struct {
+    ;;; Range into `GltfDocument.primitive_attributes`.
+    .attributes: IndexSpan = IndexSpan{}
+    ;;; Optional index into `GltfDocument.accessors` for element indices.
+    .indices: opt U32 = null
+    ;;; Optional index into `GltfDocument.materials`.
+    .material: opt U32 = null
+    ;;; Topology mode (`.triangles` default).
+    .mode: PrimitiveMode = .triangles
+    ;;; Range into `GltfDocument.morph_targets`.
+    .targets: IndexSpan = IndexSpan{}
+}
+
+;;; Named collection of `MeshPrimitive`s and optional default morph target weights.
+public Mesh = struct {
+    ;;; Optional mesh name.
+    .name: StrSpan = StrSpan{}
+    ;;; Range into `GltfDocument.primitives`.
+    .primitives: IndexSpan = IndexSpan{}
+    ;;; Range into `GltfDocument.weights` for default morph target weights.
+    .weights: IndexSpan = IndexSpan{}
+}
+
+;;; Perspective camera parameters.
+public CameraPerspective = struct {
+    ;;; Optional viewport aspect ratio (`width / height`; `0.0` means derive from viewport).
+    .aspect_ratio: F32 = 0.0
+    ;;; Vertical field of view in radians.
+    .yfov: F32 = 0.78539816
+    ;;; Optional far clipping plane distance (`0.0` means infinite far plane).
+    .zfar: F32 = 0.0
+    ;;; Near clipping plane distance (`> 0`).
+    .znear: F32 = 0.1
+}
+
+;;; Orthographic camera parameters.
+public CameraOrthographic = struct {
+    ;;; Horizontal half-width magnification (`xmag`).
+    .xmag: F32 = 1.0
+    ;;; Vertical half-height magnification (`ymag`).
+    .ymag: F32 = 1.0
+    ;;; Far clipping plane distance.
+    .zfar: F32 = 100.0
+    ;;; Near clipping plane distance.
+    .znear: F32 = 0.1
+}
+
+;;; glTF 2.0 camera definition.
+public Camera = struct {
+    ;;; Optional camera name.
+    .name: StrSpan = StrSpan{}
+    ;;; Projection mode (`.perspective` or `.orthographic`).
+    .kind: CameraKind = .perspective
+    ;;; Perspective parameters (active when `kind == .perspective`).
+    .perspective: CameraPerspective = CameraPerspective{}
+    ;;; Orthographic parameters (active when `kind == .orthographic`).
+    .orthographic: CameraOrthographic = CameraOrthographic{}
+}
+
+;;; Local decomposed translation, unit quaternion rotation, and scale transform.
+public NodeTrs = struct {
+    ;;; Local translation vector.
+    .translation: /math/Vec3 = [0.0, 0.0, 0.0]
+    ;;; Local unit quaternion rotation `[x, y, z, w]`.
+    .rotation: /math/Quat = /math/Quat.identity
+    ;;; Local non-uniform scale vector.
+    .scale: /math/Vec3 = [1.0, 1.0, 1.0]
+}
+
+;;; Scene graph node in a glTF 2.0 document.
+public Node = struct {
+    ;;; Optional node name.
+    .name: StrSpan = StrSpan{}
+    ;;; Local TRS transform (decomposed from `matrix` when `has_matrix` is `true`).
+    .trs: NodeTrs = NodeTrs{}
+    ;;; Whether an explicit 4x4 column-major `matrix` was authored in JSON.
+    .has_matrix: Bool = false
+    ;;; Authored local 4x4 column-major matrix (identity when `has_matrix == false`).
+    .matrix: /math/Mat4 = /math/Mat4.identity
+    ;;; Range into `GltfDocument.node_children`.
+    .children: IndexSpan = IndexSpan{}
+    ;;; Optional parent node index populated during validation (`null` for root nodes).
+    .parent: opt U32 = null
+    ;;; Optional index into `GltfDocument.meshes`.
+    .mesh: opt U32 = null
+    ;;; Optional index into `GltfDocument.cameras`.
+    .camera: opt U32 = null
+    ;;; Optional index into `GltfDocument.skins`.
+    .skin: opt U32 = null
+    ;;; Optional range into `GltfDocument.weights` overriding default mesh morph weights.
+    .weights: IndexSpan = IndexSpan{}
+}
+
+;;; Root scene listing top-level node indices.
+public Scene = struct {
+    ;;; Optional scene name.
+    .name: StrSpan = StrSpan{}
+    ;;; Range into `GltfDocument.scene_nodes`.
+    .nodes: IndexSpan = IndexSpan{}
+}
+
+;;; Skeletal skin binding joint nodes and optional inverse bind matrices.
+public Skin = struct {
+    ;;; Optional skin name.
+    .name: StrSpan = StrSpan{}
+    ;;; Optional `MAT4` accessor index for inverse bind matrices.
+    .inverse_bind_matrices: opt U32 = null
+    ;;; Optional skeleton root node index.
+    .skeleton: opt U32 = null
+    ;;; Range into `GltfDocument.skin_joints` listing joint node indices.
+    .joints: IndexSpan = IndexSpan{}
+}
+
+;;; Keyframe timestamp and output value accessor pair inside an `Animation`.
+public AnimationSampler = struct {
+    ;;; Scalar `F32` timestamp accessor index (strictly increasing seconds).
+    .input: U32 = 0
+    ;;; Output value accessor index.
+    .output: U32 = 0
+    ;;; Interpolation algorithm (`.linear`, `.step`, `.cubic_spline`).
+    .interpolation: Interpolation = .linear
+}
+
+;;; Binding from an `AnimationSampler` to a specific node and transform/weight path.
+public AnimationChannel = struct {
+    ;;; Sampler index relative to the owning `Animation.samplers`.
+    .sampler: U32 = 0
+    ;;; Optional target node index (`null` channels are ignored per glTF 2.0 spec).
+    .target_node: opt U32 = null
+    ;;; Animated property path (`.translation`, `.rotation`, `.scale`, `.weights`).
+    .target_path: AnimPath = .translation
+}
+
+;;; Named keyframe animation clip.
+public Animation = struct {
+    ;;; Optional animation clip name.
+    .name: StrSpan = StrSpan{}
+    ;;; Range into `GltfDocument.anim_samplers`.
+    .samplers: IndexSpan = IndexSpan{}
+    ;;; Range into `GltfDocument.anim_channels`.
+    .channels: IndexSpan = IndexSpan{}
+}
+
+;;; Flat, single-deinit parsed glTF 2.0 document allocated in region `R`.
+public GltfDocument = fun R: Region -> Type.
+    newtype struct {
+        ;;; Asset format version string (e.g. `"2.0"`).
+        .asset_version: StrSpan = StrSpan{}
+        ;;; Optional asset generator string.
+        .asset_generator: StrSpan = StrSpan{}
+        ;;; Optional asset copyright string.
+        .asset_copyright: StrSpan = StrSpan{}
+        ;;; Optional default scene index (`scene` property in glTF root).
+        .default_scene: opt U32 = null
+        ;;; Flat UTF-8 string pool backing all `StrSpan` fields.
+        .strings: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Flat binary payload pool backing all resolved `ByteSpan` ranges.
+        .bin_data: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Binary buffer descriptors.
+        .buffers: /mem/ArrayList R Buffer = (/mem/ArrayList R Buffer).empty
+        ;;; Buffer view descriptors.
+        .buffer_views: /mem/ArrayList R BufferView = (/mem/ArrayList R BufferView).empty
+        ;;; Typed accessors.
+        .accessors: /mem/ArrayList R Accessor = (/mem/ArrayList R Accessor).empty
+        ;;; Sparse accessor overrides.
+        .sparse_accessors: /mem/ArrayList R SparseAccessor = (/mem/ArrayList R SparseAccessor).empty
+        ;;; Texture samplers.
+        .samplers: /mem/ArrayList R Sampler = (/mem/ArrayList R Sampler).empty
+        ;;; Embedded or external image descriptors.
+        .images: /mem/ArrayList R GltfImage = (/mem/ArrayList R GltfImage).empty
+        ;;; Texture bindings.
+        .textures: /mem/ArrayList R Texture = (/mem/ArrayList R Texture).empty
+        ;;; PBR materials.
+        .materials: /mem/ArrayList R Material = (/mem/ArrayList R Material).empty
+        ;;; Named meshes.
+        .meshes: /mem/ArrayList R Mesh = (/mem/ArrayList R Mesh).empty
+        ;;; Flattened mesh primitives.
+        .primitives: /mem/ArrayList R MeshPrimitive = (/mem/ArrayList R MeshPrimitive).empty
+        ;;; Flattened primitive attribute bindings.
+        .primitive_attributes: /mem/ArrayList R PrimitiveAttribute = (/mem/ArrayList R PrimitiveAttribute).empty
+        ;;; Flattened morph target descriptors.
+        .morph_targets: /mem/ArrayList R MorphTarget = (/mem/ArrayList R MorphTarget).empty
+        ;;; Flattened morph target delta attribute bindings.
+        .morph_attributes: /mem/ArrayList R PrimitiveAttribute = (/mem/ArrayList R PrimitiveAttribute).empty
+        ;;; Flattened default mesh and node morph weights.
+        .weights: /mem/ArrayList R F32 = (/mem/ArrayList R F32).empty
+        ;;; Cameras.
+        .cameras: /mem/ArrayList R Camera = (/mem/ArrayList R Camera).empty
+        ;;; Scene graph nodes.
+        .nodes: /mem/ArrayList R Node = (/mem/ArrayList R Node).empty
+        ;;; Flattened child node index lists.
+        .node_children: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        ;;; Root scenes.
+        .scenes: /mem/ArrayList R Scene = (/mem/ArrayList R Scene).empty
+        ;;; Flattened scene root node index lists.
+        .scene_nodes: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        ;;; Skeletal skins.
+        .skins: /mem/ArrayList R Skin = (/mem/ArrayList R Skin).empty
+        ;;; Flattened skin joint node index lists.
+        .skin_joints: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        ;;; Named animation clips.
+        .animations: /mem/ArrayList R Animation = (/mem/ArrayList R Animation).empty
+        ;;; Flattened animation samplers.
+        .anim_samplers: /mem/ArrayList R AnimationSampler = (/mem/ArrayList R AnimationSampler).empty
+        ;;; Flattened animation channels.
+        .anim_channels: /mem/ArrayList R AnimationChannel = (/mem/ArrayList R AnimationChannel).empty
+        ;;; Declared `extensionsUsed` names.
+        .extensions_used: /mem/ArrayList R StrSpan = (/mem/ArrayList R StrSpan).empty
+        ;;; Declared `extensionsRequired` names.
+        .extensions_required: /mem/ArrayList R StrSpan = (/mem/ArrayList R StrSpan).empty
+    } with
+        ;;; Empty unparsed glTF document with zero heap allocations.
+        empty = Self{}
+
+        ;;; Release all flat arena buffers owned by this document.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.strings.deinit ()
+            self.bin_data.deinit ()
+            self.buffers.deinit ()
+            self.buffer_views.deinit ()
+            self.accessors.deinit ()
+            self.sparse_accessors.deinit ()
+            self.samplers.deinit ()
+            self.images.deinit ()
+            self.textures.deinit ()
+            self.materials.deinit ()
+            self.meshes.deinit ()
+            self.primitives.deinit ()
+            self.primitive_attributes.deinit ()
+            self.morph_targets.deinit ()
+            self.morph_attributes.deinit ()
+            self.weights.deinit ()
+            self.cameras.deinit ()
+            self.nodes.deinit ()
+            self.node_children.deinit ()
+            self.scenes.deinit ()
+            self.scene_nodes.deinit ()
+            self.skins.deinit ()
+            self.skin_joints.deinit ()
+            self.animations.deinit ()
+            self.anim_samplers.deinit ()
+            self.anim_channels.deinit ()
+            self.extensions_used.deinit ()
+            self.extensions_required.deinit ()
+
+        ;;; Borrow the UTF-8 string slice referenced by `span`.
+        strSlice = fun self: ptr $Rs Self, span: StrSpan -> str R with [/mem/Read Rs].
+            when span.len == 0. return /mem/emptySlice R U8
+            all = self.strings.slice ()
+            s = USize span.start
+            e = s + USize span.len
+            if e <= all.len. all[s ..< e] else /mem/emptySlice R U8
+
+        ;;; Borrow the raw binary slice referenced by `span`.
+        byteSlice = fun self: ptr $Rs Self, span: ByteSpan -> str R with [/mem/Read Rs].
+            when span.len == 0. return /mem/emptySlice R U8
+            all = self.bin_data.slice ()
+            s = USize span.start
+            e = s + USize span.len
+            if e <= all.len. all[s ..< e] else /mem/emptySlice R U8
+
+        ;;; Borrow the resolved byte slice for buffer `buf_idx`, unwinding `/ctrl/Err` if unresolved or out of range.
+        bufferBytes = fun self: ptr $Rs Self, buf_idx: U32 -> str R with [
+            /mem/Read Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            b = self.buffers.get (USize buf_idx) catch /ctrl/fail 'InvalidIndex "buffer index out of bounds"
+            /ctrl/assert 'UnresolvedBuffer b.resolved. "glTF buffer data is not resolved"
+            self.byteSlice b.data
+
+        ;;; Borrow the byte slice of `buffer_views[bv_idx]`, bounds-checked against its backing buffer.
+        bufferViewBytes = fun self: ptr $Rs Self, bv_idx: U32 -> str R with [
+            /mem/Read Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            bv = self.buffer_views.get (USize bv_idx) catch /ctrl/fail 'InvalidIndex "bufferView index out of bounds"
+            buf = self.bufferBytes bv.buffer
+            off = USize bv.byte_offset
+            len = USize bv.byte_length
+            /ctrl/assert 'OutOfBounds (off <= buf.len and len <= buf.len - off).
+                "bufferView range exceeds backing buffer length"
+            buf[off ..< off + len]
+
+        ;;; Borrow the encoded image bytes for `images[img_idx]` (via `bufferView` or resolved `data`), or empty slice if unresolved.
+        imageBytes = fun self: ptr $Rs Self, img_idx: U32 -> str R with [
+            /mem/Read Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            img = self.images.get (USize img_idx) catch /ctrl/fail 'InvalidIndex "image index out of bounds"
+            match img.buffer_view.
+                val bv => self.bufferViewBytes bv
+                null => if img.resolved. self.byteSlice img.data else /mem/emptySlice R U8
+
+        ;;; Borrow the slice of primitives belonging to `meshes[mesh_idx]`.
+        meshPrimitives = fun self: ptr $Rs Self, mesh_idx: U32 -> ptr R slice MeshPrimitive with [
+            /mem/Read Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            m = self.meshes.get (USize mesh_idx) catch /ctrl/fail 'InvalidIndex "mesh index out of bounds"
+            all = self.primitives.slice ()
+            s = USize m.primitives.start
+            e = s + USize m.primitives.len
+            /ctrl/assert 'OutOfBounds (e <= all.len). "mesh primitive range out of bounds"
+            all[s ..< e]
+
+        ;;; Borrow the vertex attribute bindings of `prim`.
+        primitiveAttrs = fun self: ptr $Rs Self, prim: MeshPrimitive -> ptr R slice PrimitiveAttribute
+            with [/mem/Read Rs].
+                all = self.primitive_attributes.slice ()
+                s = USize prim.attributes.start
+                e = s + USize prim.attributes.len
+                if e <= all.len. all[s ..< e] else /mem/emptySlice R PrimitiveAttribute
+
+        ;;; Look up the accessor index for a standard `AttributeSemantic` on `prim`, or `null` if absent.
+        findPrimitiveAttr = fun self: ptr $Rs Self, prim: MeshPrimitive, sem: AttributeSemantic -> opt U32
+            with [/mem/Read Rs, /mem/Read R].
+                attrs = self.primitiveAttrs prim
+                i = local USize 0
+                while i < attrs.len.
+                    when attrs[i].semantic == sem. return attrs[i].accessor
+                    i <- i + 1
+                null
+
+        ;;; Borrow the morph target descriptors of `prim`.
+        primitiveMorphTargets = fun self: ptr $Rs Self, prim: MeshPrimitive -> ptr R slice MorphTarget
+            with [/mem/Read Rs].
+                all = self.morph_targets.slice ()
+                s = USize prim.targets.start
+                e = s + USize prim.targets.len
+                if e <= all.len. all[s ..< e] else /mem/emptySlice R MorphTarget
+
+        ;;; Borrow the attribute bindings of a `MorphTarget`.
+        morphTargetAttrs = fun self: ptr $Rs Self, mt: MorphTarget -> ptr R slice PrimitiveAttribute
+            with [/mem/Read Rs].
+                all = self.morph_attributes.slice ()
+                s = USize mt.attributes.start
+                e = s + USize mt.attributes.len
+                if e <= all.len. all[s ..< e] else /mem/emptySlice R PrimitiveAttribute
+
+        ;;; Borrow the child node index slice for `node`.
+        nodeChildren = fun self: ptr $Rs Self, node: Node -> ptr R slice U32 with [/mem/Read Rs].
+            all = self.node_children.slice ()
+            s = USize node.children.start
+            e = s + USize node.children.len
+            if e <= all.len. all[s ..< e] else /mem/emptySlice R U32
+
+        ;;; Borrow the root node index slice for `scenes[scene_idx]`.
+        sceneNodes = fun self: ptr $Rs Self, scene_idx: U32 -> ptr R slice U32 with [
+            /mem/Read Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            sc = self.scenes.get (USize scene_idx) catch /ctrl/fail 'InvalidIndex "scene index out of bounds"
+            all = self.scene_nodes.slice ()
+            s = USize sc.nodes.start
+            e = s + USize sc.nodes.len
+            /ctrl/assert 'OutOfBounds (e <= all.len). "scene node range out of bounds"
+            all[s ..< e]
+
+        ;;; Borrow the joint node index slice for `skins[skin_idx]`.
+        skinJoints = fun self: ptr $Rs Self, skin_idx: U32 -> ptr R slice U32 with [
+            /mem/Read Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            sk = self.skins.get (USize skin_idx) catch /ctrl/fail 'InvalidIndex "skin index out of bounds"
+            all = self.skin_joints.slice ()
+            s = USize sk.joints.start
+            e = s + USize sk.joints.len
+            /ctrl/assert 'OutOfBounds (e <= all.len). "skin joint range out of bounds"
+            all[s ..< e]
+
+        ;;; Borrow the samplers slice for `animations[anim_idx]`.
+        animationSamplers = fun self: ptr $Rs Self, anim_idx: U32 -> ptr R slice AnimationSampler with [
+            /mem/Read Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            an = self.animations.get (USize anim_idx) catch /ctrl/fail 'InvalidIndex "animation index out of bounds"
+            all = self.anim_samplers.slice ()
+            s = USize an.samplers.start
+            e = s + USize an.samplers.len
+            /ctrl/assert 'OutOfBounds (e <= all.len). "animation sampler range out of bounds"
+            all[s ..< e]
+
+        ;;; Borrow the channels slice for `animations[anim_idx]`.
+        animationChannels = fun self: ptr $Rs Self, anim_idx: U32 -> ptr R slice AnimationChannel with [
+            /mem/Read Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            an = self.animations.get (USize anim_idx) catch /ctrl/fail 'InvalidIndex "animation index out of bounds"
+            all = self.anim_channels.slice ()
+            s = USize an.channels.start
+            e = s + USize an.channels.len
+            /ctrl/assert 'OutOfBounds (e <= all.len). "animation channel range out of bounds"
+            all[s ..< e]
+
+        ;;; Return the active scene index (`default_scene`, or `0` if scenes exist, else `null`).
+        activeSceneIndex = fun self: ptr $Rs Self -> opt U32 with [/mem/Read Rs].
+            match self.default_scene.
+                val s => s
+                null => if self.scenes.len () > 0. U32 0 else null
+
+        ;;; Resolve the preferred image index for `textures[tex_idx]` (`KHR_texture_basisu` first, then `source`).
+        textureImageIndex = fun self: ptr $Rs Self, tex_idx: U32 -> opt U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            t = self.textures.get (USize tex_idx) catch return null
+            match t.basisu_source.
+                val bi => bi
+                null => t.source
+
+;;; Axis-aligned 3D bounding box.
+public GltfAabb = newtype struct {
+    ;;; Minimum corner `[x, y, z]`.
+    .min: /math/Vec3 = [1.0e30, 1.0e30, 1.0e30]
+    ;;; Maximum corner `[x, y, z]`.
+    .max: /math/Vec3 = [-1.0e30, -1.0e30, -1.0e30]
+} with
+    ;;; Empty inverted bounding box ready for point expansion.
+    empty = Self{}
+
+    ;;; Return `true` when at least one point has been included.
+    isValid = fun self: Self -> Bool.
+        self.min[0] <= self.max[0] and self.min[1] <= self.max[1] and self.min[2] <= self.max[2]
+
+    ;;; Expand this AABB in place to enclose point `p`.
+    expandPoint = fun self: ptr $Rs Self, p: /math/Vec3 -> () with [/mem/ReadWrite Rs].
+        self.min <- [
+            /math/min self.min[0] p[0]
+            /math/min self.min[1] p[1]
+            /math/min self.min[2] p[2]
+        ]
+        self.max <- [
+            /math/max self.max[0] p[0]
+            /math/max self.max[1] p[1]
+            /math/max self.max[2] p[2]
+        ]
+
+    ;;; Expand this AABB in place to enclose `other` (no-op if `other` is empty).
+    expandAabb = fun self: ptr $Rs Self, other: Self -> () with [/mem/ReadWrite Rs].
+        when other.isValid ().
+            self.expandPoint other.min
+            self.expandPoint other.max
+
+    ;;; Return the center point of the AABB (`[0, 0, 0]` when empty).
+    center = fun self: Self -> /math/Vec3.
+        if not self.isValid (). [0.0, 0.0, 0.0]
+        else (self.min + self.max) * 0.5
+
+    ;;; Return the half-extents of the AABB (`[0, 0, 0]` when empty).
+    extents = fun self: Self -> /math/Vec3.
+        if not self.isValid (). [0.0, 0.0, 0.0]
+        else (self.max - self.min) * 0.5
+
+    ;;; Return the bounding sphere radius around `center ()`.
+    radius = fun self: Self -> F32.
+        /math/length (self.extents ())
+
+    ;;; Return a new AABB enclosing all 8 corners of `self` transformed by `m`.
+    transform = fun self: Self, m: /math/Mat4 -> Self.
+        unless self.isValid (). return empty
+        out = local empty
+        ix = local U32 0
+        while ix < 2.
+            cx = if ix == 0. self.min[0] else self.max[0]
+            iy = local U32 0
+            while iy < 2.
+                cy = if iy == 0. self.min[1] else self.max[1]
+                iz = local U32 0
+                while iz < 2.
+                    cz = if iz == 0. self.min[2] else self.max[2]
+                    tp = m.mulVec [cx, cy, cz, 1.0]
+                    out.expandPoint [tp[0], tp[1], tp[2]]
+                    iz <- iz + 1
+                iy <- iy + 1
+            ix <- ix + 1
+        out
+
+;;; Full unpacked vertex produced by `extractPrimitiveGeometry`.
+public GltfVertex = struct {
+    ;;; Local-space vertex position.
+    .position: /math/Vec3 = [0.0, 0.0, 0.0]
+    ;;; Unit surface normal (synthesized if absent in source primitive).
+    .normal: /math/Vec3 = [0.0, 1.0, 0.0]
+    ;;; Unit tangent `(tx, ty, tz)` plus handedness sign `w` (`+1` or `-1`).
+    .tangent: /math/Vec4 = [1.0, 0.0, 0.0, 1.0]
+    ;;; Primary texture coordinate (`TEXCOORD_0`).
+    .uv0: /math/Vec2 = [0.0, 0.0]
+    ;;; Secondary texture coordinate (`TEXCOORD_1`).
+    .uv1: /math/Vec2 = [0.0, 0.0]
+    ;;; Linear RGBA vertex color (`[1, 1, 1, 1]` default).
+    .color: /math/Vec4 = [1.0, 1.0, 1.0, 1.0]
+    ;;; Up to four skin joint indices (`JOINTS_0`).
+    .joints: array 4 U16 = [0, 0, 0, 0]
+    ;;; Up to four normalized skin joint weights (`WEIGHTS_0`).
+    .weights: /math/Vec4 = [0.0, 0.0, 0.0, 0.0]
+}
+
+;;; Compact 64-byte C-ABI render vertex transferred across `"grout.gltf"` boundary calls.
+public GltfPackedVertex = struct {
+    ;;; Position X, Y, Z and primary U coordinate.
+    .pos_u: array 4 F32 = [0.0, 0.0, 0.0, 0.0]
+    ;;; Normal X, Y, Z and primary V coordinate.
+    .norm_v: array 4 F32 = [0.0, 1.0, 0.0, 0.0]
+    ;;; Tangent X, Y, Z and bitangent sign W.
+    .tangent: array 4 F32 = [1.0, 0.0, 0.0, 1.0]
+    ;;; Linear RGBA vertex color.
+    .color: array 4 F32 = [1.0, 1.0, 1.0, 1.0]
+}
+
+;;; Compact 64-byte C-ABI material summary transferred across `"grout.gltf"` boundary calls.
+public GltfMaterialPacked = struct {
+    ;;; Linear RGBA base color factor.
+    .base_color_factor: array 4 F32 = [1.0, 1.0, 1.0, 1.0]
+    ;;; Linear RGB emissive factor (pre-multiplied by `emissive_strength`) and alpha cutoff in slot 3.
+    .emissive_cutoff: array 4 F32 = [0.0, 0.0, 0.0, 0.5]
+    ;;; Metallic factor, roughness factor, normal scale, occlusion strength.
+    .pbr_scalars: array 4 F32 = [1.0, 1.0, 1.0, 1.0]
+    ;;; Resolved image indices (`base_color`, `metallic_roughness`, `normal`, `emissive`; `-1` if absent).
+    .image_indices: array 4 I32 = [-1, -1, -1, -1]
+    ;;; Alpha mode (`0=opaque`, `1=mask`, `2=blend`).
+    .alpha_mode: U8 = 0
+    ;;; Non-zero when `double_sided` is enabled.
+    .double_sided: U8 = 0
+    ;;; Non-zero when `KHR_materials_unlit` is enabled.
+    .unlit: U8 = 0
+    ;;; Reserved padding byte.
+    .pad: U8 = 0
+    ;;; Resolved occlusion image index (`-1` if absent).
+    .occlusion_image: I32 = -1
+    ;;; Base color sampler wrap S/T packed flags (`0` default repeat).
+    .sampler_flags: U32 = 0
+    ;;; Explicit tail padding to 80 bytes.
+    .pad2: U32 = 0
+}
+
+;;; Unpacked, triangulated geometry for one glTF `MeshPrimitive`.
+public GltfMeshData = fun R: Region -> Type.
+    newtype struct {
+        ;;; Unpacked per-vertex attributes.
+        .vertices: /mem/ArrayList R GltfVertex = (/mem/ArrayList R GltfVertex).empty
+        ;;; Triangulated `U32` vertex indices (length is a multiple of 3 for triangle primitives).
+        .indices: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        ;;; Local-space bounding box of `vertices`.
+        .aabb: GltfAabb = GltfAabb.empty
+        ;;; Optional material index from the source primitive.
+        .material: opt U32 = null
+        ;;; Original primitive topology mode.
+        .mode: PrimitiveMode = .triangles
+        ;;; `true` when `NORMAL` was present in the source glTF (rather than auto-generated).
+        .has_normals: Bool = false
+        ;;; `true` when `TANGENT` was present in the source glTF (rather than auto-generated).
+        .has_tangents: Bool = false
+        ;;; `true` when `TEXCOORD_0` was present.
+        .has_uv0: Bool = false
+        ;;; `true` when `COLOR_0` was present.
+        .has_colors: Bool = false
+        ;;; `true` when both `JOINTS_0` and `WEIGHTS_0` were present.
+        .has_joints: Bool = false
+    } with
+        ;;; Empty geometry record with zero allocations.
+        empty = Self{}
+
+        ;;; Release vertex and index buffers.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.vertices.deinit ()
+            self.indices.deinit ()
+
+        ;;; Return triangle count (`indices.len / 3`).
+        triangleCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.indices.len () / 3
+
+;;; Evaluated per-node local TRS, local matrices, world matrices, and morph weights for a document.
+public GltfPose = fun R: Region -> Type.
+    newtype struct {
+        ;;; Current local TRS per node (updated by animation sampling).
+        .local_trs: /mem/ArrayList R NodeTrs = (/mem/ArrayList R NodeTrs).empty
+        ;;; Current local 4x4 matrix per node.
+        .local_matrices: /mem/ArrayList R /math/Mat4 = (/mem/ArrayList R /math/Mat4).empty
+        ;;; Evaluated world-space 4x4 matrix per node.
+        .world_matrices: /mem/ArrayList R /math/Mat4 = (/mem/ArrayList R /math/Mat4).empty
+        ;;; Whether a node currently uses its authored `Node.matrix` rather than `local_trs`.
+        .use_matrix: /mem/ArrayList R Bool = (/mem/ArrayList R Bool).empty
+        ;;; Evaluated per-node morph weights (indexed by `morph_offsets[node] .. +morph_counts[node]`).
+        .morph_weights: /mem/ArrayList R F32 = (/mem/ArrayList R F32).empty
+        ;;; Starting offset into `morph_weights` for each node.
+        .morph_offsets: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        ;;; Number of morph weights for each node.
+        .morph_counts: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+    } with
+        ;;; Empty pose with zero allocations.
+        empty = Self{}
+
+        ;;; Release all pose arrays.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.local_trs.deinit ()
+            self.local_matrices.deinit ()
+            self.world_matrices.deinit ()
+            self.use_matrix.deinit ()
+            self.morph_weights.deinit ()
+            self.morph_offsets.deinit ()
+            self.morph_counts.deinit ()
+
+        ;;; Borrow the evaluated morph weight slice for `node_idx`.
+        nodeWeights = fun self: ptr $Rs Self, node_idx: U32 -> ptr R slice F32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            idx = USize node_idx
+            when idx >= self.morph_offsets.len (). return /mem/emptySlice R F32
+            off = USize (self.morph_offsets.get idx catch 0)
+            cnt = USize (self.morph_counts.get idx catch 0)
+            all = self.morph_weights.slice ()
+            if off + cnt <= all.len. all[off ..< off + cnt] else /mem/emptySlice R F32
+
+;;; Evaluated joint skinning matrices (`inv(meshWorld) * jointWorld * inverseBindMatrix`) for one skin.
+public GltfSkinPalette = fun R: Region -> Type.
+    newtype struct {
+        ;;; Final skinning matrices indexed by joint order in `Skin.joints`.
+        .matrices: /mem/ArrayList R /math/Mat4 = (/mem/ArrayList R /math/Mat4).empty
+    } with
+        ;;; Empty skin palette.
+        empty = Self{}
+
+        ;;; Release the joint matrix array.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, /mem/Alloc R].
+            self.matrices.deinit ()

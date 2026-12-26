@@ -1,0 +1,184 @@
+;;; Layer 2 freestanding glTF 2.0 and GLB v2 parsing, geometry processing, scene/skin/animation
+;;; evaluation, writing, and multi-host boundary module (`/grout/gltf`).
+;;;
+;;; Provides:
+;;; - Flat, single-deinit `GltfDocument R`, full glTF 2.0 enums/PBR/camera/skin/animation data model, and generational `GltfId`
+;;; - Pure-Tess RFC 4648 Base64 codec, `data:` URI parser, and relative URI normalization (`base64`)
+;;; - Validating glTF 2.0 JSON and GLB v2 binary parser (`parseGlb`, `parseGltf`, `parseGltfWithResolver`, `parseAuto`) with `KHR_texture_transform`, `KHR_materials_unlit`, `KHR_materials_emissive_strength`, and `KHR_texture_basisu`
+;;; - Complete accessor decoding (`I8`/`U8`/`I16`/`U16`/`U32`/`F32`, normalized integers, interleaved `byteStride`, sparse accessors)
+;;; - Mesh geometry extraction, strip/fan triangulation, automatic smooth normal & Lengyel tangent generation, morph targets, and CPU linear-blend skinning
+;;; - Scene hierarchy evaluation, TRS <-> `Mat4` decomposition, camera projection, joint inverse-bind palettes, and `STEP`/`LINEAR`/`CUBICSPLINE` animation sampling
+;;; - Ergonomic `GltfBuilder R` and spec-compliant `.glb`/`.gltf` writers (`encodeGlb`, `encodeGltfJson`)
+;;; - First-class bridges for `/grout/image` (sRGB/linear inference + mipmaps), `/grout/ecs` (`spawnSceneIntoWorld`), `/grout/gfx` (`gltf_pbr_shader`), generational `GltfStore R`, and compiler-lowered `GroutGltf` (`"grout.gltf"`).
+
+;;; Version tag of the `/grout/gltf` module contract.
+public module_version : U32 = 1
+
+;;; Core glTF 2.0 data model, generational `GltfId`, `GltfDocument R`, and evaluation output types submodule.
+public types = ~/gltf/types
+;;; Pure-Tess Base64 codec, `data:` URI parser, and relative URI path helper submodule.
+public base64 = ~/gltf/base64
+;;; Validating glTF 2.0 JSON and GLB v2 parser submodule.
+public parser = ~/gltf/parser
+;;; Bounds-checked typed accessor and sparse-override reader submodule.
+public accessor = ~/gltf/accessor
+;;; Mesh geometry unpacking, triangulation, normal/tangent synthesis, morphing, and CPU skinning submodule.
+public geometry = ~/gltf/geometry
+;;; Scene transforms, camera projections, skeletal skin palettes, and animation sampling submodule.
+public scene = ~/gltf/scene
+;;; glTF 2.0 / GLB v2 binary & JSON writer and `GltfBuilder R` submodule.
+public writer = ~/gltf/writer
+;;; `/grout/image` texture decoding, color-space inference, and mipmap bridge submodule.
+public image_bridge = ~/gltf/image_bridge
+;;; `/grout/ecs` scene hierarchy spawning and transform propagation bridge submodule.
+public ecs_bridge = ~/gltf/ecs_bridge
+;;; Host-side generational `GltfStore R` and `AssetServer` loader submodule.
+public store = ~/gltf/store
+;;; Compiler-lowered `GroutGltf` boundary effect and portable `/grout/gfx` PBR shader submodule.
+public contract = ~/gltf/contract
+
+public max_gltf_docs = ~/gltf/types/max_gltf_docs
+public gltf_none = ~/gltf/types/gltf_none
+public glb_magic = ~/gltf/types/glb_magic
+public glb_version = ~/gltf/types/glb_version
+public glb_chunk_json = ~/gltf/types/glb_chunk_json
+public glb_chunk_bin = ~/gltf/types/glb_chunk_bin
+public GltfId = ~/gltf/types/GltfId
+public ComponentType = ~/gltf/types/ComponentType
+public componentByteSize = ~/gltf/types/componentByteSize
+public componentTypeFromU32 = ~/gltf/types/componentTypeFromU32
+public AccessorType = ~/gltf/types/AccessorType
+public accessorComponentCount = ~/gltf/types/accessorComponentCount
+public accessorTypeFromStr = ~/gltf/types/accessorTypeFromStr
+public accessorTypeName = ~/gltf/types/accessorTypeName
+public accessorElementByteSize = ~/gltf/types/accessorElementByteSize
+public PrimitiveMode = ~/gltf/types/PrimitiveMode
+public AlphaMode = ~/gltf/types/AlphaMode
+public FilterMode = ~/gltf/types/FilterMode
+public WrapMode = ~/gltf/types/WrapMode
+public Interpolation = ~/gltf/types/Interpolation
+public AnimPath = ~/gltf/types/AnimPath
+public CameraKind = ~/gltf/types/CameraKind
+public BufferTarget = ~/gltf/types/BufferTarget
+public AttributeSemantic = ~/gltf/types/AttributeSemantic
+public StrSpan = ~/gltf/types/StrSpan
+public ByteSpan = ~/gltf/types/ByteSpan
+public IndexSpan = ~/gltf/types/IndexSpan
+public Buffer = ~/gltf/types/Buffer
+public BufferView = ~/gltf/types/BufferView
+public SparseAccessor = ~/gltf/types/SparseAccessor
+public Accessor = ~/gltf/types/Accessor
+public TextureTransform = ~/gltf/types/TextureTransform
+public TextureInfo = ~/gltf/types/TextureInfo
+public NormalTextureInfo = ~/gltf/types/NormalTextureInfo
+public OcclusionTextureInfo = ~/gltf/types/OcclusionTextureInfo
+public PbrMetallicRoughness = ~/gltf/types/PbrMetallicRoughness
+public Material = ~/gltf/types/Material
+public Sampler = ~/gltf/types/Sampler
+public Texture = ~/gltf/types/Texture
+public GltfImage = ~/gltf/types/GltfImage
+public PrimitiveAttribute = ~/gltf/types/PrimitiveAttribute
+public MorphTarget = ~/gltf/types/MorphTarget
+public MeshPrimitive = ~/gltf/types/MeshPrimitive
+public Mesh = ~/gltf/types/Mesh
+public CameraPerspective = ~/gltf/types/CameraPerspective
+public CameraOrthographic = ~/gltf/types/CameraOrthographic
+public Camera = ~/gltf/types/Camera
+public NodeTrs = ~/gltf/types/NodeTrs
+public Node = ~/gltf/types/Node
+public Scene = ~/gltf/types/Scene
+public Skin = ~/gltf/types/Skin
+public AnimationSampler = ~/gltf/types/AnimationSampler
+public AnimationChannel = ~/gltf/types/AnimationChannel
+public Animation = ~/gltf/types/Animation
+public GltfDocument = ~/gltf/types/GltfDocument
+public GltfAabb = ~/gltf/types/GltfAabb
+public GltfVertex = ~/gltf/types/GltfVertex
+public GltfPackedVertex = ~/gltf/types/GltfPackedVertex
+public GltfMaterialPacked = ~/gltf/types/GltfMaterialPacked
+public GltfMeshData = ~/gltf/types/GltfMeshData
+public GltfPose = ~/gltf/types/GltfPose
+public GltfSkinPalette = ~/gltf/types/GltfSkinPalette
+
+public decodeBase64Into = ~/gltf/base64/decodeBase64Into
+public decodeBase64 = ~/gltf/base64/decodeBase64
+public encodeBase64Into = ~/gltf/base64/encodeBase64Into
+public encodeBase64 = ~/gltf/base64/encodeBase64
+public DataUriHeader = ~/gltf/base64/DataUriHeader
+public isDataUri = ~/gltf/base64/isDataUri
+public parseDataUriHeader = ~/gltf/base64/parseDataUriHeader
+public percentDecodeInto = ~/gltf/base64/percentDecodeInto
+public decodeDataUriInto = ~/gltf/base64/decodeDataUriInto
+public resolveRelativeUri = ~/gltf/base64/resolveRelativeUri
+
+public isGlb = ~/gltf/parser/isGlb
+public parseGlb = ~/gltf/parser/parseGlb
+public parseGltfWithResolver = ~/gltf/parser/parseGltfWithResolver
+public parseGltf = ~/gltf/parser/parseGltf
+public parseAuto = ~/gltf/parser/parseAuto
+
+public readAccessorFloats = ~/gltf/accessor/readAccessorFloats
+public readScalarsF32 = ~/gltf/accessor/readScalarsF32
+public readVec2Array = ~/gltf/accessor/readVec2Array
+public readVec3Array = ~/gltf/accessor/readVec3Array
+public readVec4Array = ~/gltf/accessor/readVec4Array
+public readMat4Array = ~/gltf/accessor/readMat4Array
+public readColorsRgba = ~/gltf/accessor/readColorsRgba
+public readIndicesU32 = ~/gltf/accessor/readIndicesU32
+public readJointsU16 = ~/gltf/accessor/readJointsU16
+public readWeights = ~/gltf/accessor/readWeights
+
+public generateNormals = ~/gltf/geometry/generateNormals
+public generateTangents = ~/gltf/geometry/generateTangents
+public extractPrimitiveGeometry = ~/gltf/geometry/extractPrimitiveGeometry
+public applyMorphTargets = ~/gltf/geometry/applyMorphTargets
+public applySkinning = ~/gltf/geometry/applySkinning
+public packVertex = ~/gltf/geometry/packVertex
+public evaluateSceneBounds = ~/gltf/geometry/evaluateSceneBounds
+
+public composeTrsMat4 = ~/gltf/scene/composeTrsMat4
+public decomposeMat4 = ~/gltf/scene/decomposeMat4
+public mat4Inverse = ~/gltf/scene/mat4Inverse
+public quatSlerp = ~/gltf/scene/quatSlerp
+public initPose = ~/gltf/scene/initPose
+public resetPose = ~/gltf/scene/resetPose
+public updateWorldTransforms = ~/gltf/scene/updateWorldTransforms
+public evaluateSceneTransforms = ~/gltf/scene/evaluateSceneTransforms
+public cameraProjectionMat4 = ~/gltf/scene/cameraProjectionMat4
+public evaluateSkinMatrices = ~/gltf/scene/evaluateSkinMatrices
+public animationDuration = ~/gltf/scene/animationDuration
+public sampleAnimation = ~/gltf/scene/sampleAnimation
+
+public encodeGlb = ~/gltf/writer/encodeGlb
+public encodeGltfJson = ~/gltf/writer/encodeGltfJson
+public GltfBuilder = ~/gltf/writer/GltfBuilder
+
+public inferImageColorSpace = ~/gltf/image_bridge/inferImageColorSpace
+public decodeGltfImage = ~/gltf/image_bridge/decodeGltfImage
+
+public GltfNodeName = ~/gltf/ecs_bridge/GltfNodeName
+public GltfLocalTransform = ~/gltf/ecs_bridge/GltfLocalTransform
+public GltfWorldTransform = ~/gltf/ecs_bridge/GltfWorldTransform
+public GltfMeshRef = ~/gltf/ecs_bridge/GltfMeshRef
+public GltfCameraRef = ~/gltf/ecs_bridge/GltfCameraRef
+public GltfEcsHandles = ~/gltf/ecs_bridge/GltfEcsHandles
+public registerGltfComponents = ~/gltf/ecs_bridge/registerGltfComponents
+public spawnSceneIntoWorld = ~/gltf/ecs_bridge/spawnSceneIntoWorld
+public syncGltfWorldTransforms = ~/gltf/ecs_bridge/syncGltfWorldTransforms
+
+public GltfStore = ~/gltf/store/GltfStore
+
+public gltf_batch_max_tris = ~/gltf/contract/gltf_batch_max_tris
+public gltf_batch_max_verts = ~/gltf/contract/gltf_batch_max_verts
+public GroutGltf = ~/gltf/contract/GroutGltf
+public loadAssetGltf = ~/gltf/contract/loadAssetGltf
+public runWithGltfStore = ~/gltf/contract/runWithGltfStore
+public GltfDrawHeader = ~/gltf/contract/GltfDrawHeader
+public GltfBatchVertex = ~/gltf/contract/GltfBatchVertex
+public GltfDrawBatchUniform = ~/gltf/contract/GltfDrawBatchUniform
+public gltf_pbr_shader = ~/gltf/contract/gltf_pbr_shader
+public mat4ToCols = ~/gltf/contract/mat4ToCols
+public readHostMaterial = ~/gltf/contract/readHostMaterial
+public readHostNodeMatrix = ~/gltf/contract/readHostNodeMatrix
+public readHostSceneBounds = ~/gltf/contract/readHostSceneBounds
+public uploadHostGltfImageToGfx = ~/gltf/contract/uploadHostGltfImageToGfx

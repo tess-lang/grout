@@ -20,6 +20,7 @@ const modeWaveBtn = document.getElementById("mode-wave");
 const modeUiBtn = document.getElementById("mode-ui");
 const modeAudioBtn = document.getElementById("mode-audio");
 const modeImageBtn = document.getElementById("mode-image");
+const modeGltfBtn = document.getElementById("mode-gltf");
 const hintText = document.getElementById("hint-text");
 const audioStage = document.getElementById("audio-stage");
 const audioRadar = document.getElementById("audio-radar");
@@ -64,8 +65,8 @@ async function initGraphics(targetCanvas, preferWebGl2) {
   const gl = targetCanvas.getContext("webgl2", {
     alpha: true,
     premultipliedAlpha: true,
-    antialias: false,
-    depth: false,
+    antialias: true,
+    depth: true,
     stencil: false,
   });
   if (!gl) {
@@ -83,7 +84,15 @@ async function main() {
     const gfx = await initGraphics(canvas, preferWebGl2);
     const modeParam = params.get("mode");
     let activeMode =
-      modeParam === "ui" ? "ui" : modeParam === "audio" ? "audio" : modeParam === "image" ? "image" : "wave";
+      modeParam === "ui"
+        ? "ui"
+        : modeParam === "audio"
+          ? "audio"
+          : modeParam === "image"
+            ? "image"
+            : modeParam === "gltf"
+              ? "gltf"
+              : "wave";
     let host = null;
     let rafId = 0;
     let orbitActive = false;
@@ -266,7 +275,9 @@ async function main() {
               ? "UI Quads"
               : mode === "image"
                 ? "Active Texture"
-                : "ECS Entities";
+                : mode === "gltf"
+                  ? "Active glTF Model"
+                  : "ECS Entities";
       }
       if (labelEnergy) {
         labelEnergy.textContent =
@@ -276,7 +287,9 @@ async function main() {
               ? "Batches / Clicks"
               : mode === "image"
                 ? "Mip Levels Uploaded"
-                : "Ticks / Energy";
+                : mode === "gltf"
+                  ? "Triangles / Rigs"
+                  : "Ticks / Energy";
       }
       if (labelShader) {
         labelShader.innerHTML =
@@ -286,11 +299,12 @@ async function main() {
               ? "Translated GLSL ES 300 (<code>tess.shaders</code> → <code>naga.wasm</code>)"
               : "Translated WGSL (<code>tess.shaders</code> → <code>naga.wasm</code>)";
       }
-      if (modeWaveBtn && modeUiBtn && modeAudioBtn && modeImageBtn) {
+      if (modeWaveBtn && modeUiBtn && modeAudioBtn && modeImageBtn && modeGltfBtn) {
         modeWaveBtn.className = mode === "wave" ? "badge ok" : "badge";
         modeUiBtn.className = mode === "ui" ? "badge ok" : "badge";
         modeAudioBtn.className = mode === "audio" ? "badge ok" : "badge";
         modeImageBtn.className = mode === "image" ? "badge ok" : "badge";
+        modeGltfBtn.className = mode === "gltf" ? "badge ok" : "badge";
       }
       if (hintText) {
         hintText.innerHTML =
@@ -300,7 +314,9 @@ async function main() {
               ? "Interactive Slate SDF UI · Click buttons, drag slider, scroll list, type into text input"
               : mode === "image"
                 ? "Khronos KTX2 (7 rainbow mips) · PNG · Progressive JPEG · BMP via <code>grout_image_host.wasm</code> · <kbd>1</kbd>–<kbd>4</kbd> Format · <kbd>Space</kbd> Pause mip sweep"
-                : "Move pointer to warp ripples · <kbd>Space</kbd> Pause / Resume · <kbd>R</kbd> Reset clock";
+                : mode === "gltf"
+                  ? "Khronos glTF 2.0 (BoxTextured · BoxAnimated · RiggedSimple) via <code>grout_gltf_host.wasm</code> · Drag orbit · Scroll zoom · <kbd>1</kbd>–<kbd>3</kbd> Model · <kbd>Space</kbd> Pause · <kbd>R</kbd> Reset"
+                  : "Move pointer to warp ripples · <kbd>Space</kbd> Pause / Resume · <kbd>R</kbd> Reset clock";
       }
 
       host = await TessWebHost.create({
@@ -308,6 +324,7 @@ async function main() {
         audioMixerUrlOrBytes: "./grout_audio_mixer.wasm",
         audioWorkletUrl: "./audio_worklet.mjs",
         imageHostUrlOrBytes: "./grout_image_host.wasm",
+        gltfHostUrlOrBytes: "./grout_gltf_host.wasm",
         backend: gfx.backend,
         device: gfx.device,
         context: gfx.context,
@@ -323,7 +340,9 @@ async function main() {
             ? "./ui_demo_mod.wasm"
             : mode === "image"
               ? "./image_demo_mod.wasm"
-              : "./demo_mod.wasm";
+              : mode === "gltf"
+                ? "./gltf_demo_mod.wasm"
+                : "./demo_mod.wasm";
       await host.loadMod(wasmUrl, { ownerId: 101, depRank: 0 });
 
       if (mode === "wave") {
@@ -354,6 +373,8 @@ async function main() {
         drawAudioRadar();
       } else if (mode === "image") {
         statHook.textContent = "KTX2 · PNG · JPG · BMP";
+      } else if (mode === "gltf") {
+        statHook.textContent = "GLB · PBR · Skinning";
       } else {
         statHook.textContent = "Slate SDF";
       }
@@ -418,6 +439,13 @@ async function main() {
           const tot = host.guest?.exports?.total_mips_uploaded ? host.guest.exports.total_mips_uploaded() >>> 0 : 0;
           statEntities.textContent = `${names[slot] ?? "IMG"} ${iw}×${ih}`;
           statEnergy.textContent = `${frameRes} mips (${tot} total)`;
+        } else if (activeMode === "gltf") {
+          const names = ["BoxTextured", "BoxAnimated", "RiggedSimple"];
+          const slot = host.guest?.exports?.active_gltf_slot ? host.guest.exports.active_gltf_slot() >>> 0 : 0;
+          const anims = host.guest?.exports?.active_gltf_animations ? host.guest.exports.active_gltf_animations() >>> 0 : 0;
+          const skins = host.guest?.exports?.active_gltf_skins ? host.guest.exports.active_gltf_skins() >>> 0 : 0;
+          statEntities.textContent = names[slot] ?? "glTF";
+          statEnergy.textContent = `${frameRes} tris · ${anims} anim · ${skins} skin`;
         } else {
           const m = host.readDemoMetrics();
           if (m) {
@@ -457,6 +485,10 @@ async function main() {
     modeImageBtn?.addEventListener("click", (e) => {
       e.currentTarget?.blur?.();
       loadMode("image");
+    });
+    modeGltfBtn?.addEventListener("click", (e) => {
+      e.currentTarget?.blur?.();
+      loadMode("gltf");
     });
     await loadMode(activeMode);
   } catch (err) {

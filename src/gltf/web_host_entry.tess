@@ -1,0 +1,362 @@
+;;; Standalone freestanding `wasm32` glTF 2.0 host entry point (`grout_gltf_host.wasm`).
+;;;
+;;; Compiled into `grout/tess-out/web-host/grout_gltf_host.wasm` so browser and Node.js hosts
+;;; implement `"grout.gltf"` using the exact same pure-Tess parser, accessor decoder, geometry
+;;; processor, and scene/skin/animation evaluator as native desktop hosts.
+
+gt = ~/gltf/types
+geo = ~/gltf/geometry
+scn = ~/gltf/scene
+st = ~/gltf/store
+
+private g_heap_mem = shared (array 16777216 U8) undefined
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+private g_store = shared (st/GltfStore 'Shared) undefined
+private g_initialized = shared false
+private g_xfer_buf = shared (opt str 'Shared) null
+private g_out_buf = shared (/mem/ArrayList 'Shared U8) undefined
+
+private withAlloc = fun
+    body: fun -> $O with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize grout_gltf_host heap"
+        g_heap_ready <- true
+    g_heap_alloc.run body
+
+private ensureInit = fun -> () with [/mem/ReadWrite 'Shared].
+    unless g_initialized.
+        g_store <- (st/GltfStore 'Shared).init ()
+        g_out_buf <- (/mem/ArrayList 'Shared U8).empty
+        g_initialized <- true
+
+;;; Initialize (or re-initialize) the freestanding Wasm glTF host store.
+public grout_gltf_init = fun -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        withAlloc fun.
+            when g_initialized.
+                g_store.deinit ()
+                g_out_buf.deinit ()
+                when g_xfer_buf is val prev.
+                    /mem/free prev
+                    g_xfer_buf <- null
+                g_initialized <- false
+            g_store <- (st/GltfStore 'Shared).init ()
+            g_out_buf <- (/mem/ArrayList 'Shared U8).empty
+            g_initialized <- true
+            U32 1
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Allocate or resize the linear-memory transfer buffer and return its byte offset (`0` on error).
+public grout_gltf_alloc = fun byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        withAlloc fun.
+            when g_xfer_buf is val prev.
+                /mem/free prev
+                g_xfer_buf <- null
+            when byte_len == 0. return U32 0
+            sl = /mem/allocZeroed 'Shared U8 (USize byte_len)
+            g_xfer_buf <- sl
+            /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize sl.ptr))
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Return linear-memory pointer of the most recent staged output buffer (`g_out_buf`).
+public grout_gltf_out_ptr = fun -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return U32 0
+    sl = g_out_buf.slice ()
+    when sl.len == 0. return U32 0
+    /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize sl.ptr))
+
+;;; Parse `byte_len` bytes previously copied into `grout_gltf_alloc`, returning a generational `GltfId`.
+public grout_gltf_parse_bytes = fun byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        n = USize byte_len
+        xb = g_xfer_buf orelse return U32 0
+        when n == 0 or n > xb.len. return U32 0
+        id = withAlloc fun. g_store.loadBytes xb[0 ..< n]
+        id.raw ()
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Unload `gltf_id` and reclaim its resident allocations.
+public grout_gltf_unload = fun gltf_id: U32 -> () with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        _ = withAlloc fun. g_store.unload (gt/GltfId gltf_id)
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+;;; Return scene count of `gltf_id`.
+public grout_gltf_scene_count = fun gltf_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.getDocPtr (gt/GltfId gltf_id).
+        val dp => /instr/castWrap U32 (dp.scenes.len ())
+        null => 0
+
+;;; Return default scene index of `gltf_id`.
+public grout_gltf_default_scene = fun gltf_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.getDocPtr (gt/GltfId gltf_id).
+        val dp => dp.activeSceneIndex () orelse U32 0
+        null => 0
+
+;;; Return node count of `gltf_id`.
+public grout_gltf_node_count = fun gltf_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.getDocPtr (gt/GltfId gltf_id).
+        val dp => /instr/castWrap U32 (dp.nodes.len ())
+        null => 0
+
+;;; Return mesh count of `gltf_id`.
+public grout_gltf_mesh_count = fun gltf_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.getDocPtr (gt/GltfId gltf_id).
+        val dp => /instr/castWrap U32 (dp.meshes.len ())
+        null => 0
+
+;;; Return primitive count of `(gltf_id, mesh_idx)`.
+public grout_gltf_primitive_count = fun gltf_id: U32, mesh_idx: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.getDocPtr (gt/GltfId gltf_id).
+        val dp => do
+            prims = dp.meshPrimitives mesh_idx catch return U32 0
+            /instr/castWrap U32 prims.len
+        null => 0
+
+;;; Return material count of `gltf_id`.
+public grout_gltf_material_count = fun gltf_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.getDocPtr (gt/GltfId gltf_id).
+        val dp => /instr/castWrap U32 (dp.materials.len ())
+        null => 0
+
+;;; Return image count of `gltf_id`.
+public grout_gltf_image_count = fun gltf_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.getDocPtr (gt/GltfId gltf_id).
+        val dp => /instr/castWrap U32 (dp.images.len ())
+        null => 0
+
+;;; Return skin count of `gltf_id`.
+public grout_gltf_skin_count = fun gltf_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.getDocPtr (gt/GltfId gltf_id).
+        val dp => /instr/castWrap U32 (dp.skins.len ())
+        null => 0
+
+;;; Return animation count of `gltf_id`.
+public grout_gltf_animation_count = fun gltf_id: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    match g_store.getDocPtr (gt/GltfId gltf_id).
+        val dp => /instr/castWrap U32 (dp.animations.len ())
+        null => 0
+
+;;; Return material index of `(gltf_id, mesh_idx, prim_idx)`, or `-1`.
+public grout_gltf_primitive_material = fun gltf_id: U32, mesh_idx: U32, prim_idx: U32 -> I32
+    with [/mem/Read 'Shared].
+        unless g_initialized. return -1
+        match g_store.getDocPtr (gt/GltfId gltf_id).
+            val dp => do
+                prims = dp.meshPrimitives mesh_idx catch return I32 -1
+                when USize prim_idx >= prims.len. return I32 -1
+                match prims[USize prim_idx].material.
+                    val mi => /instr/castWrap I32 mi
+                    null => I32 -1
+            null => I32 -1
+
+;;; Return unpacked vertex count of `(gltf_id, mesh_idx, prim_idx)`.
+public grout_gltf_primitive_vertex_count = fun gltf_id: U32, mesh_idx: U32, prim_idx: U32 -> U32
+    with [/mem/ReadWrite 'Shared].
+        do
+            ensureInit ()
+            withAlloc fun.
+                match g_store.getPrimitiveDataPtr (gt/GltfId gltf_id) mesh_idx prim_idx.
+                    val md => /instr/castWrap U32 (md.vertices.len ())
+                    null => U32 0
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Return triangulated index count of `(gltf_id, mesh_idx, prim_idx)`.
+public grout_gltf_primitive_index_count = fun gltf_id: U32, mesh_idx: U32, prim_idx: U32 -> U32
+    with [/mem/ReadWrite 'Shared].
+        do
+            ensureInit ()
+            withAlloc fun.
+                match g_store.getPrimitiveDataPtr (gt/GltfId gltf_id) mesh_idx prim_idx.
+                    val md => /instr/castWrap U32 (md.indices.len ())
+                    null => U32 0
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Stage packed `GltfPackedVertex` bytes of `(gltf_id, mesh_idx, prim_idx)` into `g_out_buf`, returning byte length.
+public grout_gltf_stage_primitive_vertices = fun gltf_id: U32, mesh_idx: U32, prim_idx: U32 -> U32
+    with [/mem/ReadWrite 'Shared].
+        do
+            ensureInit ()
+            withAlloc fun.
+                md = g_store.getPrimitiveDataPtr (gt/GltfId gltf_id) mesh_idx prim_idx orelse return U32 0
+                verts = md.vertices.slice ()
+                vsz = /refl/sizeOf gt/GltfPackedVertex
+                g_out_buf.clear ()
+                g_out_buf.ensureCapacity (verts.len * vsz)
+                i = local USize 0
+                while i < verts.len.
+                    pv = local geo/packVertex verts[i]
+                    g_out_buf.appendSlice (/unsafe/eraseAction (/mem/asBytes @pv))
+                    i <- i + 1
+                /instr/castWrap U32 (g_out_buf.len ())
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Stage triangulated little-endian `U32` index bytes of `(gltf_id, mesh_idx, prim_idx)` into `g_out_buf`.
+public grout_gltf_stage_primitive_indices = fun gltf_id: U32, mesh_idx: U32, prim_idx: U32 -> U32
+    with [/mem/ReadWrite 'Shared].
+        do
+            ensureInit ()
+            withAlloc fun.
+                md = g_store.getPrimitiveDataPtr (gt/GltfId gltf_id) mesh_idx prim_idx orelse return U32 0
+                inds = md.indices.slice ()
+                g_out_buf.clear ()
+                g_out_buf.ensureCapacity (inds.len * 4)
+                i = local USize 0
+                while i < inds.len.
+                    /bits/appendLeU32 @g_out_buf inds[i]
+                    i <- i + 1
+                /instr/castWrap U32 (g_out_buf.len ())
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Stage 24-byte scene bounds `[min_xyz, max_xyz]` into `g_out_buf`, returning byte length (`24` or `0`).
+public grout_gltf_stage_scene_bounds = fun gltf_id: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        withAlloc fun.
+            bb = g_store.sceneBounds (gt/GltfId gltf_id)
+            unless bb.isValid (). return U32 0
+            arr = local [bb.min[0], bb.min[1], bb.min[2], bb.max[0], bb.max[1], bb.max[2]]
+            g_out_buf.clear ()
+            g_out_buf.appendSlice (/unsafe/eraseAction (/mem/asBytes @arr))
+            /instr/castWrap U32 (g_out_buf.len ())
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Stage `GltfMaterialPacked` bytes for `(gltf_id, mat_idx)` into `g_out_buf`, returning byte length.
+public grout_gltf_stage_material = fun gltf_id: U32, mat_idx: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        withAlloc fun.
+            mp = local g_store.readMaterialPacked (gt/GltfId gltf_id) mat_idx orelse return U32 0
+            g_out_buf.clear ()
+            g_out_buf.appendSlice (/unsafe/eraseAction (/mem/asBytes @mp))
+            /instr/castWrap U32 (g_out_buf.len ())
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Return byte length of embedded image `(gltf_id, img_idx)`.
+public grout_gltf_image_byte_len = fun gltf_id: U32, img_idx: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    /instr/castWrap U32 (g_store.imageBytes (gt/GltfId gltf_id) img_idx).len
+
+;;; Return linear-memory pointer to embedded image `(gltf_id, img_idx)` bytes.
+public grout_gltf_image_ptr = fun gltf_id: U32, img_idx: U32 -> U32 with [/mem/Read 'Shared].
+    unless g_initialized. return 0
+    sl = g_store.imageBytes (gt/GltfId gltf_id) img_idx
+    when sl.len == 0. return U32 0
+    /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize sl.ptr))
+
+;;; Return animation duration in seconds for `(gltf_id, anim_idx)`.
+public grout_gltf_animation_duration = fun gltf_id: U32, anim_idx: U32 -> F32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        withAlloc fun.
+            dp = g_store.getDocPtr (gt/GltfId gltf_id) orelse return F32 0.0
+            scn/animationDuration 'Shared dp anim_idx
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> F32. 0.0
+
+;;; Evaluate rest (`anim_idx < 0`) or animated pose at `time_sec`, returning `1` on success.
+public grout_gltf_evaluate_pose = fun
+    gltf_id: U32
+    scene_idx: U32
+    anim_idx: I32
+    time_sec: F32
+    looping: U32
+-> U32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        ok = withAlloc fun.
+            g_store.evaluatePose (gt/GltfId gltf_id) scene_idx anim_idx time_sec (looping != 0)
+        if ok. U32 1 else U32 0
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Return mesh index of `nodes[node_idx]`, or `-1`.
+public grout_gltf_node_mesh = fun gltf_id: U32, node_idx: U32 -> I32 with [/mem/Read 'Shared].
+    unless g_initialized. return -1
+    dp = g_store.getDocPtr (gt/GltfId gltf_id) orelse return -1
+    when USize node_idx >= dp.nodes.len (). return -1
+    nd = dp.nodes.get (USize node_idx) catch return -1
+    match nd.mesh.
+        val mi => /instr/castWrap I32 mi
+        null => -1
+
+;;; Return skin index of `nodes[node_idx]`, or `-1`.
+public grout_gltf_node_skin = fun gltf_id: U32, node_idx: U32 -> I32 with [/mem/Read 'Shared].
+    unless g_initialized. return -1
+    dp = g_store.getDocPtr (gt/GltfId gltf_id) orelse return -1
+    when USize node_idx >= dp.nodes.len (). return -1
+    nd = dp.nodes.get (USize node_idx) catch return -1
+    match nd.skin.
+        val si => /instr/castWrap I32 si
+        null => -1
+
+;;; Stage 64-byte column-major world `Mat4` of `nodes[node_idx]` into `g_out_buf`, returning byte length.
+public grout_gltf_stage_node_matrix = fun gltf_id: U32, node_idx: U32 -> U32 with [/mem/ReadWrite 'Shared].
+    do
+        ensureInit ()
+        withAlloc fun.
+            pp = g_store.getPosePtr (gt/GltfId gltf_id) orelse return U32 0
+            wm = pp.world_matrices.slice ()
+            when USize node_idx >= wm.len. return U32 0
+            m = wm[USize node_idx]
+            arr = local [
+                m.cols[0][0], m.cols[0][1], m.cols[0][2], m.cols[0][3]
+                m.cols[1][0], m.cols[1][1], m.cols[1][2], m.cols[1][3]
+                m.cols[2][0], m.cols[2][1], m.cols[2][2], m.cols[2][3]
+                m.cols[3][0], m.cols[3][1], m.cols[3][2], m.cols[3][3]
+            ]
+            g_out_buf.clear ()
+            g_out_buf.appendSlice (/unsafe/eraseAction (/mem/asBytes @arr))
+            /instr/castWrap U32 (g_out_buf.len ())
+    where
+        /ctrl/Err => fun _: /ctrl/Error -> U32. 0
+
+;;; Evaluate skinned/morphed packed vertices for `(node_idx, prim_idx)` into `g_out_buf`, returning byte length.
+public grout_gltf_stage_skinned_vertices = fun gltf_id: U32, node_idx: U32, prim_idx: U32 -> U32
+    with [/mem/ReadWrite 'Shared].
+        do
+            ensureInit ()
+            withAlloc fun.
+                packed = local (/mem/ArrayList 'Shared gt/GltfPackedVertex).empty
+                defer packed.deinit ()
+                ok = g_store.evaluateNodePrimitivePacked (gt/GltfId gltf_id) node_idx prim_idx @packed
+                unless ok. return U32 0
+                sl = packed.slice ()
+                vsz = /refl/sizeOf gt/GltfPackedVertex
+                g_out_buf.clear ()
+                g_out_buf.ensureCapacity (sl.len * vsz)
+                i = local USize 0
+                while i < sl.len.
+                    pv = local sl[i]
+                    g_out_buf.appendSlice (/unsafe/eraseAction (/mem/asBytes @pv))
+                    i <- i + 1
+                /instr/castWrap U32 (g_out_buf.len ())
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> U32. 0

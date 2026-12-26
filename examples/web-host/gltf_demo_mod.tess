@@ -1,0 +1,551 @@
+;;; Dual-target portable 3D glTF 2.0 PBR viewer demo (`gltf_demo_mod.tess`) exercising
+;;; `GroutGltf` (`"grout.gltf"`), `GroutImage` (`"grout.image"`), `GroutGfx` (`"grout.gfx"`),
+;;; and `GroutWindow`/`GroutInput` across WebGPU, WebGL2, and trusted native hosts.
+;;;
+;;; Embeds three official KhronosGroup `glTF-Sample-Assets` `.glb` fixtures:
+;;; - Slot 0: `khronos_box_textured.glb` (textured PBR cube with embedded PNG + generated mipmaps)
+;;; - Slot 1: `khronos_box_animated.glb` (hierarchical node keyframe animation with 2 PBR materials)
+;;; - Slot 2: `khronos_rigged_simple.glb` (skeletal 2-joint skinning animation evaluated per frame)
+
+gfx = ~/gfx
+img = ~/image
+gltf = ~/gltf
+win = ~/window
+
+private sample_box_textured : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_box_textured.glb"
+private sample_box_animated : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_box_animated.glb"
+private sample_rigged_simple : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_rigged_simple.glb"
+
+private g_heap_mem = shared (array 2097152 U8) undefined
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+
+private DrawChunk = struct {
+    .node_idx: U32 = 0
+    .mesh_idx: U32 = 0
+    .prim_idx: U32 = 0
+    .is_skinned: Bool = false
+    .first_tri: U32 = 0
+    .tri_count: U32 = 0
+    .base_color: /math/Vec4 = [1.0, 1.0, 1.0, 1.0]
+    .metallic: F32 = 0.0
+    .roughness: F32 = 0.7
+    .emissive: /math/Vec3 = [0.0, 0.0, 0.0]
+    .has_tex: Bool = false
+    .unlit: Bool = false
+    .double_sided: Bool = false
+    .chunk_slot: U32 = 0
+    .bind_group: gfx/BindGroupHandle = gfx/BindGroupHandle.invalid
+}
+
+private LoadedSlot = struct {
+    .gltf_id: gltf/GltfId = gltf/GltfId.invalid
+    .center: /math/Vec3 = [0.0, 0.0, 0.0]
+    .radius: F32 = 1.0
+    .mesh_count: U32 = 0
+    .tri_count: U32 = 0
+    .anim_count: U32 = 0
+    .skin_count: U32 = 0
+    .anim_duration: F32 = 0.0
+    .textures: array 8 gfx/TextureHandle = [gfx/TextureHandle.invalid] ** 8
+    .tex_count: U32 = 0
+    .ubo: gfx/BufferHandle = gfx/BufferHandle.invalid
+    .chunk_start: U32 = 0
+    .chunk_count: U32 = 0
+}
+
+private g_shader = shared gfx/ShaderHandle.invalid
+private g_pipe_cull = shared gfx/PipelineHandle.invalid
+private g_pipe_double = shared gfx/PipelineHandle.invalid
+private g_sampler = shared gfx/SamplerHandle.invalid
+private g_white_tex = shared gfx/TextureHandle.invalid
+
+private g_slots = shared (array 3 LoadedSlot) undefined
+private g_chunks = shared (array 64 DrawChunk) undefined
+private g_chunk_total = shared U32 0
+private g_batch_scratch = shared gltf/GltfDrawBatchUniform undefined
+
+private g_active_slot = shared U32 0
+private g_anim_time = shared F32 0.0
+private g_orbit_yaw = shared F32 0.65
+private g_orbit_pitch = shared F32 0.35
+private g_orbit_zoom = shared F32 1.0
+private g_paused = shared false
+private g_dragging = shared false
+private g_last_mx = shared F32 0.0
+private g_last_my = shared F32 0.0
+
+private withModHeap = fun
+    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize gltf_demo_mod heap"
+        g_heap_ready <- true
+    g_heap_alloc.run body
+
+private packBatchVertices = fun
+    verts: ptr $Rv slice gltf/GltfPackedVertex
+    inds: ptr $Ri slice U32
+    first_tri: U32
+    tri_count: U32
+    batch: ptr $Rb gltf/GltfDrawBatchUniform
+-> () with [/mem/Read Rv, /mem/Read Ri, /mem/ReadWrite Rb].
+    ti = local U32 0
+    while ti < tri_count.
+        base_i = USize (first_tri + ti) * 3
+        k = local USize 0
+        while k < 3.
+            vi = USize inds[base_i + k]
+            out_i = USize ti * 3 + k
+            when vi < verts.len, out_i < gltf/gltf_batch_max_verts.
+                pv = verts[vi]
+                batch.verts[out_i] <- gltf/GltfBatchVertex{
+                    .pos_u = [pv.pos_u[0], pv.pos_u[1], pv.pos_u[2], pv.pos_u[3]]
+                    .norm_v = [pv.norm_v[0], pv.norm_v[1], pv.norm_v[2], pv.norm_v[3]]
+                }
+            k <- k + 1
+        ti <- ti + 1
+
+private loadModelSlot = fun
+    slot_idx: USize
+    bytes: str 'Constant
+-> () with [
+    gltf/GroutGltf
+    img/GroutImage
+    gfx/GroutGfx
+    /mem/ReadWrite 'Shared
+    /mem/Alloc 'Shared
+    /ctrl/Err
+].
+    id = gltf/GroutGltf.parseBytes bytes
+    /ctrl/assert 'GltfLoadFailed (id.isValid ()). "GroutGltf.parseBytes failed on embedded sample"
+
+    sc = gltf/GroutGltf.defaultScene id
+    _ = gltf/GroutGltf.evaluatePose id sc -1 0.0 true
+    bb = gltf/readHostSceneBounds id
+    center = if bb.isValid (). bb.center () else /math/vec3 0.0 0.0 0.0
+    rad = /math/max (F32 0.25) (if bb.isValid (). bb.radius () else F32 1.0)
+
+    slot = local LoadedSlot{
+        .gltf_id = id
+        .center = center
+        .radius = rad
+        .mesh_count = gltf/GroutGltf.meshCount id
+        .anim_count = gltf/GroutGltf.animationCount id
+        .skin_count = gltf/GroutGltf.skinCount id
+        .chunk_start = g_chunk_total
+    }
+    when slot.anim_count > 0.
+        slot.anim_duration <- gltf/GroutGltf.animationDuration id 0
+
+    ;; Upload embedded images through `GroutImage` -> `GroutGfx`.
+    n_imgs = /math/min (U32 8) (gltf/GroutGltf.imageCount id)
+    ii = local U32 0
+    while ii < n_imgs.
+        when gltf/GroutGltf.imageByteLen id ii > 0.
+            slot.textures[USize ii] <- gltf/uploadHostGltfImageToGfx 'Shared id ii true
+        ii <- ii + 1
+    slot.tex_count <- n_imgs
+
+    ;; First pass: count draw chunks across all mesh-bearing nodes.
+    n_nodes = gltf/GroutGltf.nodeCount id
+    chunk_count = local U32 0
+    ni = local U32 0
+    while ni < n_nodes.
+        mi_i = gltf/GroutGltf.nodeMesh id ni
+        when mi_i >= 0.
+            mi = /instr/castWrap U32 mi_i
+            np = gltf/GroutGltf.primitiveCount id mi
+            pi = local U32 0
+            while pi < np.
+                ic = gltf/GroutGltf.primitiveIndexCount id mi pi
+                tris = ic / 3
+                slot.tri_count <- slot.tri_count + tris
+                when tris > 0.
+                    n_c = (tris + /instr/castWrap U32 gltf/gltf_batch_max_tris - 1) / /instr/castWrap U32 gltf/gltf_batch_max_tris
+                    chunk_count <- chunk_count + n_c
+                pi <- pi + 1
+        ni <- ni + 1
+
+    chunk_stride = /instr/castWrap U32 (/refl/sizeOf gltf/GltfDrawBatchUniform)
+    total_ubo_bytes = /math/max (U32 1) chunk_count * chunk_stride
+    slot.ubo <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
+        .size_bytes = total_ubo_bytes
+        .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
+    }
+
+    ;; Second pass: populate initial batch vertices and create one BindGroup per chunk.
+    vbuf = local (/mem/ArrayList 'Shared U8).empty
+    defer vbuf.deinit ()
+    ibuf = local (/mem/ArrayList 'Shared U8).empty
+    defer ibuf.deinit ()
+
+    local_chunk = local U32 0
+    ni <- 0
+    while ni < n_nodes.
+        mi_i = gltf/GroutGltf.nodeMesh id ni
+        sk_i = gltf/GroutGltf.nodeSkin id ni
+        when mi_i >= 0.
+            mi = /instr/castWrap U32 mi_i
+            np = gltf/GroutGltf.primitiveCount id mi
+            pi = local U32 0
+            while pi < np.
+                vc = USize (gltf/GroutGltf.primitiveVertexCount id mi pi)
+                ic = USize (gltf/GroutGltf.primitiveIndexCount id mi pi)
+                tris = /instr/castWrap U32 (ic / 3)
+                when vc > 0, tris > 0.
+                    vsz = /refl/sizeOf gltf/GltfPackedVertex
+                    vbuf.resizeFill (vc * vsz) 0
+                    ibuf.resizeFill (ic * 4) 0
+                    _ = gltf/GroutGltf.readPrimitiveVertices id mi pi (vbuf.slice ())
+                    _ = gltf/GroutGltf.readPrimitiveIndices id mi pi (ibuf.slice ())
+
+                    v_sl = /unsafe/eraseAction do
+                        bp: ptr 'Shared buffer gltf/GltfPackedVertex = /refl/bitCast (vbuf.slice ()).ptr
+                        bp[0 ..< vc]
+                    i_sl = /unsafe/eraseAction do
+                        bp: ptr 'Shared buffer U32 = /refl/bitCast (ibuf.slice ()).ptr
+                        bp[0 ..< ic]
+
+                    mat_i = gltf/GroutGltf.primitiveMaterial id mi pi
+                    mp = if mat_i >= 0.
+                        gltf/readHostMaterial id (/instr/castWrap U32 mat_i) orelse gltf/GltfMaterialPacked{}
+                    else
+                        gltf/GltfMaterialPacked{}
+
+                    tex_h = local g_white_tex
+                    has_tex = local false
+                    when mp.image_indices[0] >= 0.
+                        ti_u = USize (/instr/castWrap U32 mp.image_indices[0])
+                        when ti_u < 8, slot.textures[ti_u].isValid ().
+                            tex_h <- slot.textures[ti_u]
+                            has_tex <- true
+
+                    first_t = local U32 0
+                    while first_t < tris and g_chunk_total < 64.
+                        tc = /math/min (/instr/castWrap U32 gltf/gltf_batch_max_tris) (tris - first_t)
+                        packBatchVertices v_sl i_sl first_t tc @g_batch_scratch
+                        byte_off = local_chunk * chunk_stride
+                        gfx/GroutGfx.writeBuffer slot.ubo byte_off (/unsafe/eraseAction (/mem/asBytes @g_batch_scratch))
+
+                        entries = local [
+                            gfx/BindEntry{ .binding = 0, .kind = .uniform_buffer, .resource_id = slot.ubo.raw (), .offset = byte_off, .size = chunk_stride }
+                            gfx/BindEntry{ .binding = 1, .kind = .sampled_texture, .resource_id = tex_h.raw () }
+                            gfx/BindEntry{ .binding = 2, .kind = .sampler, .resource_id = g_sampler.raw () }
+                        ]
+                        bg = gfx/GroutGfx.createBindGroup 0 (@entries)[..]
+                        g_chunks[USize g_chunk_total] <- DrawChunk{
+                            .node_idx = ni
+                            .mesh_idx = mi
+                            .prim_idx = pi
+                            .is_skinned = sk_i >= 0
+                            .first_tri = first_t
+                            .tri_count = tc
+                            .base_color = [mp.base_color_factor[0], mp.base_color_factor[1], mp.base_color_factor[2], mp.base_color_factor[3]]
+                            .metallic = mp.pbr_scalars[0]
+                            .roughness = mp.pbr_scalars[1]
+                            .emissive = [mp.emissive_cutoff[0], mp.emissive_cutoff[1], mp.emissive_cutoff[2]]
+                            .has_tex = has_tex
+                            .unlit = mp.unlit != 0
+                            .double_sided = mp.double_sided != 0
+                            .chunk_slot = local_chunk
+                            .bind_group = bg
+                        }
+                        g_chunk_total <- g_chunk_total + 1
+                        local_chunk <- local_chunk + 1
+                        first_t <- first_t + tc
+                pi <- pi + 1
+        ni <- ni + 1
+
+    slot.chunk_count <- local_chunk
+    g_slots[slot_idx] <- slot
+
+;;; Register PBR shader, create depth-enabled pipelines, and load all 3 Khronos sample `.glb` models.
+public on_load = fun -> () with [
+    gltf/GroutGltf
+    img/GroutImage
+    gfx/GroutGfx
+    win/GroutWindow
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    win/GroutWindow.setTitle "Tess Grout — 3D glTF 2.0 PBR & Skinning Demo"
+    g_active_slot <- 0
+    g_anim_time <- 0.0
+    g_orbit_yaw <- 0.65
+    g_orbit_pitch <- 0.35
+    g_orbit_zoom <- 1.0
+    g_paused <- false
+    g_dragging <- false
+    g_chunk_total <- 0
+
+    g_shader <- gfx/registerShaderBlob gltf/gltf_pbr_shader.blob
+    g_pipe_cull <- gfx/GroutGfx.createRenderPipeline gfx/RenderPipelineDesc{
+        .shader = g_shader
+        .color_format = .surface_preferred
+        .topology = .triangle_list
+        .blend = .opaque
+        .cull = .back
+        .depth_test = true
+        .depth_write = true
+    }
+    g_pipe_double <- gfx/GroutGfx.createRenderPipeline gfx/RenderPipelineDesc{
+        .shader = g_shader
+        .color_format = .surface_preferred
+        .topology = .triangle_list
+        .blend = .opaque
+        .cull = .none
+        .depth_test = true
+        .depth_write = true
+    }
+    g_sampler <- gfx/GroutGfx.createSampler gfx/SamplerDesc{
+        .min_filter = .linear
+        .mag_filter = .linear
+        .address_u = .repeat
+        .address_v = .repeat
+    }
+    g_white_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
+        .width = 1
+        .height = 1
+        .format = .rgba8_unorm
+        .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
+        .mip_levels = 1
+    }
+    white_px = local [U8 255, U8 255, U8 255, U8 255]
+    gfx/GroutGfx.writeTexture g_white_tex 1 1 (@white_px)[..]
+
+    withModHeap fun.
+        loadModelSlot 0 sample_box_textured
+        loadModelSlot 1 sample_box_animated
+        loadModelSlot 2 sample_rigged_simple
+
+;;; Switch active glTF model slot (`0=BoxTextured`, `1=BoxAnimated`, `2=RiggedSimple`).
+public select_gltf_slot = fun slot: U32 -> () with [/mem/ReadWrite 'Shared].
+    when slot < 3.
+        g_active_slot <- slot
+        g_anim_time <- 0.0
+
+;;; Toggle animation and turntable orbit playback.
+public toggle_gltf_pause = fun -> U32 with [/mem/ReadWrite 'Shared].
+    g_paused <- not g_paused
+    if g_paused. 1 else 0
+
+;;; Return active glTF model slot index (`0..2`).
+public active_gltf_slot = fun -> U32 with [/mem/Read 'Shared].
+    g_active_slot
+
+;;; Return triangle count of the active glTF model.
+public active_gltf_triangles = fun -> U32 with [/mem/Read 'Shared].
+    g_slots[USize g_active_slot].tri_count
+
+;;; Return animation clip count of the active glTF model.
+public active_gltf_animations = fun -> U32 with [/mem/Read 'Shared].
+    g_slots[USize g_active_slot].anim_count
+
+;;; Return skin count of the active glTF model.
+public active_gltf_skins = fun -> U32 with [/mem/Read 'Shared].
+    g_slots[USize g_active_slot].skin_count
+
+;;; Step orbit camera, evaluate active glTF animation/skinning, upload headers, and draw 3D scene.
+public on_frame = fun dt: F32, _elapsed: F32 -> U32 with [
+    gltf/GroutGltf
+    gfx/GroutGfx
+    win/GroutInput
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    when win/GroutInput.isKeyPressed win/key_1. select_gltf_slot 0
+    when win/GroutInput.isKeyPressed win/key_2. select_gltf_slot 1
+    when win/GroutInput.isKeyPressed win/key_3. select_gltf_slot 2
+    when win/GroutInput.isKeyPressed win/key_space. g_paused <- not g_paused
+    when win/GroutInput.isKeyPressed win/key_r.
+        g_orbit_yaw <- 0.65
+        g_orbit_pitch <- 0.35
+        g_orbit_zoom <- 1.0
+        g_anim_time <- 0.0
+
+    mx = win/GroutInput.mouseX ()
+    my = win/GroutInput.mouseY ()
+    mdown = win/GroutInput.isMouseDown win/mouse_left
+    if mdown.
+        when g_dragging.
+            g_orbit_yaw <- g_orbit_yaw - (mx - g_last_mx) * 0.008
+            g_orbit_pitch <- /math/clamp (g_orbit_pitch + (my - g_last_my) * 0.008) (F32 -1.35) (F32 1.35)
+        g_dragging <- true
+        g_last_mx <- mx
+        g_last_my <- my
+    else
+        g_dragging <- false
+
+    sy = win/GroutInput.scrollY ()
+    when /math/abs sy > 0.001.
+        g_orbit_zoom <- /math/clamp (g_orbit_zoom * (1.0 - sy * 0.08)) (F32 0.45) (F32 3.0)
+
+    unless g_paused.
+        g_anim_time <- g_anim_time + dt
+        unless g_dragging.
+            g_orbit_yaw <- g_orbit_yaw + dt * 0.45
+
+    slot = g_slots[USize g_active_slot]
+    id = slot.gltf_id
+    sc = gltf/GroutGltf.defaultScene id
+    anim_i: I32 = if slot.anim_count > 0. 0 else -1
+    _ = gltf/GroutGltf.evaluatePose id sc anim_i g_anim_time true
+
+    sw = /refl/convert F32 (/math/max (U32 1) (gfx/GroutGfx.surfaceWidth ()))
+    sh = /refl/convert F32 (/math/max (U32 1) (gfx/GroutGfx.surfaceHeight ()))
+    aspect = sw / sh
+
+    dist = slot.radius * 2.85 * g_orbit_zoom
+    cp = /math/cos g_orbit_pitch
+    eye: /math/Vec3 = [
+        slot.center[0] + dist * cp * /math/sin g_orbit_yaw
+        slot.center[1] + dist * /math/sin g_orbit_pitch
+        slot.center[2] + dist * cp * /math/cos g_orbit_yaw
+    ]
+    view = /math/Mat4.lookAt eye slot.center [0.0, 1.0, 0.0]
+    proj = /math/Mat4.perspective (/math/radians (F32 45.0)) aspect 0.05 (dist * 10.0)
+    vp = proj.mul view
+
+    chunk_stride = /instr/castWrap U32 (/refl/sizeOf gltf/GltfDrawBatchUniform)
+    hdr_sz = /instr/castWrap U32 (/refl/sizeOf gltf/GltfDrawHeader)
+
+    withModHeap fun.
+        vbuf = local (/mem/ArrayList 'Shared U8).empty
+        defer vbuf.deinit ()
+        ibuf = local (/mem/ArrayList 'Shared U8).empty
+        defer ibuf.deinit ()
+
+        ci = local U32 0
+        while ci < slot.chunk_count.
+            ch = g_chunks[USize (slot.chunk_start + ci)]
+            world_m = gltf/readHostNodeMatrix id ch.node_idx
+            mvp = vp.mul world_m
+            hdr = gltf/GltfDrawHeader{
+                .mvp = gltf/mat4ToCols mvp
+                .model = gltf/mat4ToCols world_m
+                .base_color = ch.base_color
+                .pbr_params = [ch.metallic, ch.roughness, 0.5, if ch.unlit. 1.0 else 0.0]
+                .emissive_flags = [ch.emissive[0], ch.emissive[1], ch.emissive[2], if ch.has_tex. 1.0 else 0.0]
+                .light_dir = [0.55, 0.78, 0.42, 2.6]
+                .camera_pos = [eye[0], eye[1], eye[2], 1.0]
+                .ambient_sky = [0.34, 0.44, 0.62, 1.0]
+                .ambient_ground = [0.11, 0.12, 0.16, 0.0]
+            }
+            byte_off = ch.chunk_slot * chunk_stride
+            if ch.is_skinned.
+                vc = USize (gltf/GroutGltf.primitiveVertexCount id ch.mesh_idx ch.prim_idx)
+                ic = USize (gltf/GroutGltf.primitiveIndexCount id ch.mesh_idx ch.prim_idx)
+                vsz = /refl/sizeOf gltf/GltfPackedVertex
+                vbuf.resizeFill (vc * vsz) 0
+                ibuf.resizeFill (ic * 4) 0
+                _ = gltf/GroutGltf.readSkinnedPrimitiveVertices id ch.node_idx ch.prim_idx (vbuf.slice ())
+                _ = gltf/GroutGltf.readPrimitiveIndices id ch.mesh_idx ch.prim_idx (ibuf.slice ())
+                v_sl = /unsafe/eraseAction do
+                    bp: ptr 'Shared buffer gltf/GltfPackedVertex = /refl/bitCast (vbuf.slice ()).ptr
+                    bp[0 ..< vc]
+                i_sl = /unsafe/eraseAction do
+                    bp: ptr 'Shared buffer U32 = /refl/bitCast (ibuf.slice ()).ptr
+                    bp[0 ..< ic]
+                g_batch_scratch.header <- hdr
+                packBatchVertices v_sl i_sl ch.first_tri ch.tri_count @g_batch_scratch
+                gfx/GroutGfx.writeBuffer slot.ubo byte_off (/unsafe/eraseAction (/mem/asBytes @g_batch_scratch))
+            else
+                hdr_loc = local hdr
+                gfx/GroutGfx.writeBuffer slot.ubo byte_off (/unsafe/eraseAction (/mem/asBytes @hdr_loc))
+            ci <- ci + 1
+
+    _ = hdr_sz
+    pass_desc = gfx/RenderPassDesc{
+        .target = gfx/TextureHandle.swapchain
+        .load_op = .clear
+        .store_op = .store
+        .clear_r = 0.03
+        .clear_g = 0.05
+        .clear_b = 0.10
+        .clear_a = 1.0
+    }
+    gfx/withRenderPass pass_desc fun.
+        ci = local U32 0
+        while ci < slot.chunk_count.
+            ch = g_chunks[USize (slot.chunk_start + ci)]
+            gfx/GroutGfx.setPipeline (if ch.double_sided. g_pipe_double else g_pipe_cull)
+            gfx/GroutGfx.setBindGroup 0 ch.bind_group
+            gfx/GroutGfx.draw (ch.tri_count * 3) 1 0 0
+            ci <- ci + 1
+
+    slot.tri_count
+
+;;; Release all GPU and host glTF resources cleanly on mod unload.
+public on_unload = fun -> () with [gltf/GroutGltf, gfx/GroutGfx, /mem/ReadWrite 'Shared].
+    ci = local U32 0
+    while ci < g_chunk_total.
+        when g_chunks[USize ci].bind_group.isValid ().
+            gfx/GroutGfx.destroyBindGroup g_chunks[USize ci].bind_group
+        g_chunks[USize ci].bind_group <- gfx/BindGroupHandle.invalid
+        ci <- ci + 1
+    g_chunk_total <- 0
+
+    si = local USize 0
+    while si < 3.
+        when g_slots[si].ubo.isValid (). gfx/GroutGfx.destroyBuffer g_slots[si].ubo
+        ti = local USize 0
+        while ti < 8.
+            when g_slots[si].textures[ti].isValid (). gfx/GroutGfx.destroyTexture g_slots[si].textures[ti]
+            g_slots[si].textures[ti] <- gfx/TextureHandle.invalid
+            ti <- ti + 1
+        when g_slots[si].gltf_id.isValid (). gltf/GroutGltf.unload g_slots[si].gltf_id
+        g_slots[si].gltf_id <- gltf/GltfId.invalid
+        g_slots[si].ubo <- gfx/BufferHandle.invalid
+        si <- si + 1
+
+    when g_white_tex.isValid (). gfx/GroutGfx.destroyTexture g_white_tex
+    when g_sampler.isValid (). gfx/GroutGfx.destroySampler g_sampler
+    when g_pipe_cull.isValid (). gfx/GroutGfx.destroyPipeline g_pipe_cull
+    when g_pipe_double.isValid (). gfx/GroutGfx.destroyPipeline g_pipe_double
+    when g_shader.isValid (). gfx/GroutGfx.destroyShader g_shader
+
+private parity_heap = shared (array 8388608 U8) undefined
+
+test gltf_demo_mod_trusted_native_plugin_parity = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    fl = local (/mem/FreeListAllocator 'Shared).empty
+    /testing/expect. fl.initSlice parity_heap[..]
+    fl.run fun.
+        gst = local (gltf/GltfStore 'Shared).init ()
+        defer gst.deinit ()
+        ist = local (img/ImageStore 'Shared).init ()
+        defer ist.deinit ()
+        rec = local (gfx/GfxRecorder 'Shared).init 960 540
+        defer rec.deinit ()
+        ws = local win/WindowState{ .width = 960, .height = 540 }
+        inp = local win/InputState{}
+
+        gltf/runWithGltfStore @gst fun.
+            img/runWithImageStore @ist fun.
+                gfx/runWithGfxRecorder @rec fun.
+                    win/runWithWindowState @ws fun.
+                        win/runWithInputState @inp fun.
+                            on_load ()
+                            /testing/expectEqual (U32 3) (gst.activeCount ())
+                            /testing/expect. active_gltf_triangles () == 12
+                            t0 = on_frame 0.016 0.016
+                            /testing/expectEqual (U32 12) t0
+                            /testing/expect. rec.draw_count >= 1
+
+                            select_gltf_slot 1
+                            /testing/expectEqual (U32 1) (active_gltf_animations ())
+                            _ = on_frame 0.25 0.266
+
+                            select_gltf_slot 2
+                            /testing/expectEqual (U32 1) (active_gltf_skins ())
+                            /testing/expectEqual (U32 1) (active_gltf_animations ())
+                            t2 = on_frame 0.25 0.516
+                            /testing/expect. t2 > 0
+
+                            on_unload ()
+                            /testing/expectEqual (U32 0) (gst.activeCount ())

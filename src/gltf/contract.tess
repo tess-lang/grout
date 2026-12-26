@@ -1,0 +1,494 @@
+;;; Compiler-lowered boundary effect (`"grout.gltf"`), `GltfStore` handler, portable `.spirv32`
+;;; PBR metallic-roughness shader, and `/grout/gfx` + `/grout/image` chunked 3D renderer helpers.
+
+gt = ~/gltf/types
+geo = ~/gltf/geometry
+scn = ~/gltf/scene
+store = ~/gltf/store
+gfx = ~/gfx
+img = ~/image
+asset = ~/asset
+
+;;; Maximum triangles packed into one `std140` `GltfDrawBatchUniform` chunk (`384` vertices).
+public gltf_batch_max_tris : USize = 128
+
+;;; Maximum vertices packed into one `std140` `GltfDrawBatchUniform` chunk (`128 * 3`).
+public gltf_batch_max_verts : USize = 384
+
+;;; Compiler-lowered boundary effect (`"grout.gltf"`) enabling Wasm mods to offload `.glb`/`.gltf`
+;;; parsing, geometry unpacking, skeletal animation/skinning, and embedded image extraction to the host `GltfStore`.
+public GroutGltf = effect [/attr/abi "grout.gltf"].
+    ;;; Auto-detect `.glb` or `.gltf` bytes and parse into a host `GltfId` (`invalid` on error).
+    parseBytes : fun bytes: str $R -> gt/GltfId with [/mem/Read R]
+    ;;; Release host glTF document `id`.
+    unload : fun id: gt/GltfId -> ()
+    ;;; Return scene count of `id`.
+    sceneCount : fun id: gt/GltfId -> U32
+    ;;; Return default scene index (`0` if none explicitly set).
+    defaultScene : fun id: gt/GltfId -> U32
+    ;;; Return node count of `id`.
+    nodeCount : fun id: gt/GltfId -> U32
+    ;;; Return mesh count of `id`.
+    meshCount : fun id: gt/GltfId -> U32
+    ;;; Return primitive count of `meshes[mesh_idx]`.
+    primitiveCount : fun id: gt/GltfId, mesh_idx: U32 -> U32
+    ;;; Return material count of `id`.
+    materialCount : fun id: gt/GltfId -> U32
+    ;;; Return image count of `id`.
+    imageCount : fun id: gt/GltfId -> U32
+    ;;; Return skin count of `id`.
+    skinCount : fun id: gt/GltfId -> U32
+    ;;; Return animation clip count of `id`.
+    animationCount : fun id: gt/GltfId -> U32
+    ;;; Return material index of `(mesh_idx, prim_idx)`, or `-1` when untextured/default.
+    primitiveMaterial : fun id: gt/GltfId, mesh_idx: U32, prim_idx: U32 -> I32
+    ;;; Return unpacked vertex count of `(mesh_idx, prim_idx)`.
+    primitiveVertexCount : fun id: gt/GltfId, mesh_idx: U32, prim_idx: U32 -> U32
+    ;;; Return triangulated `U32` index count of `(mesh_idx, prim_idx)`.
+    primitiveIndexCount : fun id: gt/GltfId, mesh_idx: U32, prim_idx: U32 -> U32
+    ;;; Copy packed `GltfPackedVertex` bytes (64 B/vertex) of `(mesh_idx, prim_idx)` into `dst`, returning bytes written.
+    readPrimitiveVertices : fun id: gt/GltfId, mesh_idx: U32, prim_idx: U32, dst: str $R -> U32
+        with [/mem/Write R]
+    ;;; Copy triangulated little-endian `U32` index bytes of `(mesh_idx, prim_idx)` into `dst`, returning bytes written.
+    readPrimitiveIndices : fun id: gt/GltfId, mesh_idx: U32, prim_idx: U32, dst: str $R -> U32
+        with [/mem/Write R]
+    ;;; Write 24 bytes (`min[3], max[3]` `F32`) of the current evaluated scene AABB into `dst`.
+    readSceneBounds : fun id: gt/GltfId, dst: str $R -> Bool with [/mem/Write R]
+    ;;; Write `GltfMaterialPacked` bytes for `materials[mat_idx]` into `dst`.
+    readMaterial : fun id: gt/GltfId, mat_idx: U32, dst: str $R -> Bool with [/mem/Write R]
+    ;;; Return byte length of embedded image `img_idx` (`0` if invalid/unresolved).
+    imageByteLen : fun id: gt/GltfId, img_idx: U32 -> U32
+    ;;; Copy raw PNG/JPEG/BMP/KTX2 bytes of `images[img_idx]` into `dst`, returning bytes copied.
+    readImageBytes : fun id: gt/GltfId, img_idx: U32, dst: str $R -> U32 with [/mem/Write R]
+    ;;; Return duration in seconds of `animations[anim_idx]`.
+    animationDuration : fun id: gt/GltfId, anim_idx: U32 -> F32
+    ;;; Evaluate rest (`anim_idx < 0`) or animated pose at `time_sec` on `scenes[scene_idx]`.
+    evaluatePose : fun id: gt/GltfId, scene_idx: U32, anim_idx: I32, time_sec: F32, looping: Bool -> Bool
+    ;;; Return mesh index attached to `nodes[node_idx]`, or `-1` if none.
+    nodeMesh : fun id: gt/GltfId, node_idx: U32 -> I32
+    ;;; Return skin index attached to `nodes[node_idx]`, or `-1` if none.
+    nodeSkin : fun id: gt/GltfId, node_idx: U32 -> I32
+    ;;; Copy 64 bytes (column-major `Mat4`) of the evaluated world matrix of `nodes[node_idx]` into `dst`.
+    readNodeWorldMatrix : fun id: gt/GltfId, node_idx: U32, dst: str $R -> Bool with [/mem/Write R]
+    ;;; Evaluate morphing + skeletal skinning for `(node_idx, prim_idx)` and copy packed `GltfPackedVertex` bytes into `dst`.
+    readSkinnedPrimitiveVertices : fun id: gt/GltfId, node_idx: U32, prim_idx: U32, dst: str $R -> U32
+        with [/mem/Write R]
+
+;;; Parse an `/grout/asset/AssetBytes` view through `GroutGltf`.
+public loadAssetGltf = fun view: asset/AssetBytes $Rm -> gt/GltfId with [
+    GroutGltf
+    /mem/Read Rm
+].
+    match view.
+        .embedded s => GroutGltf.parseBytes s
+        .owned s => GroutGltf.parseBytes s
+
+private copyStructToSlice = fun val_in: $T, dst: str $R -> Bool with [/mem/Write R].
+    sz = /refl/sizeOf T
+    when dst.len < sz. return false
+    loc = local val_in
+    src = /unsafe/eraseAction (/mem/asBytes @loc)
+    /mem/move dst[0 ..< sz] src
+    true
+
+;;; Discharge `GroutGltf` directly against a freestanding `GltfStore Rm` (zero `/host/Interop`).
+public runWithGltfStore = fun
+    st: ptr $Rs (store/GltfStore $Rm)
+    body: fun -> $Out with [GroutGltf, ...$Rest]
+-> Out with [/mem/ReadWrite Rs, /mem/ReadWrite Rm, /mem/Alloc Rm, ...Rest].
+    do body () where
+        GroutGltf.parseBytes bytes => do
+            st.loadBytes bytes catch gt/GltfId.invalid
+        GroutGltf.unload id => do
+            _ = st.unload id
+        GroutGltf.sceneCount id => do
+            match st.getDocPtr id.
+                val dp => /instr/castWrap U32 (dp.scenes.len ())
+                null => 0
+        GroutGltf.defaultScene id => do
+            match st.getDocPtr id.
+                val dp => dp.activeSceneIndex () orelse U32 0
+                null => 0
+        GroutGltf.nodeCount id => do
+            match st.getDocPtr id.
+                val dp => /instr/castWrap U32 (dp.nodes.len ())
+                null => 0
+        GroutGltf.meshCount id => do
+            match st.getDocPtr id.
+                val dp => /instr/castWrap U32 (dp.meshes.len ())
+                null => 0
+        GroutGltf.primitiveCount id mesh_idx => do
+            match st.getDocPtr id.
+                val dp => do
+                    prims = dp.meshPrimitives mesh_idx catch return U32 0
+                    /instr/castWrap U32 prims.len
+                null => 0
+        GroutGltf.materialCount id => do
+            match st.getDocPtr id.
+                val dp => /instr/castWrap U32 (dp.materials.len ())
+                null => 0
+        GroutGltf.imageCount id => do
+            match st.getDocPtr id.
+                val dp => /instr/castWrap U32 (dp.images.len ())
+                null => 0
+        GroutGltf.skinCount id => do
+            match st.getDocPtr id.
+                val dp => /instr/castWrap U32 (dp.skins.len ())
+                null => 0
+        GroutGltf.animationCount id => do
+            match st.getDocPtr id.
+                val dp => /instr/castWrap U32 (dp.animations.len ())
+                null => 0
+        GroutGltf.primitiveMaterial id mesh_idx prim_idx => do
+            match st.getDocPtr id.
+                val dp => do
+                    prims = dp.meshPrimitives mesh_idx catch return I32 -1
+                    when USize prim_idx >= prims.len. return I32 -1
+                    match prims[USize prim_idx].material.
+                        val mi => /instr/castWrap I32 mi
+                        null => I32 -1
+                null => I32 -1
+        GroutGltf.primitiveVertexCount id mesh_idx prim_idx => do
+            md_opt = st.getPrimitiveDataPtr id mesh_idx prim_idx catch null
+            match md_opt.
+                val md => /instr/castWrap U32 (md.vertices.len ())
+                null => 0
+        GroutGltf.primitiveIndexCount id mesh_idx prim_idx => do
+            md_opt = st.getPrimitiveDataPtr id mesh_idx prim_idx catch null
+            match md_opt.
+                val md => /instr/castWrap U32 (md.indices.len ())
+                null => 0
+        GroutGltf.readPrimitiveVertices id mesh_idx prim_idx dst => do
+            md_opt = st.getPrimitiveDataPtr id mesh_idx prim_idx catch null
+            match md_opt.
+                val md => do
+                    verts = md.vertices.slice ()
+                    vsz = /refl/sizeOf gt/GltfPackedVertex
+                    max_v = /math/min verts.len (dst.len / vsz)
+                    i = local USize 0
+                    while i < max_v.
+                        pv = local geo/packVertex verts[i]
+                        raw = /unsafe/eraseAction (/mem/asBytes @pv)
+                        /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
+                        i <- i + 1
+                    /instr/castWrap U32 (max_v * vsz)
+                null => 0
+        GroutGltf.readPrimitiveIndices id mesh_idx prim_idx dst => do
+            md_opt = st.getPrimitiveDataPtr id mesh_idx prim_idx catch null
+            match md_opt.
+                val md => do
+                    inds = md.indices.slice ()
+                    max_i = /math/min inds.len (dst.len / 4)
+                    i = local USize 0
+                    while i < max_i.
+                        /bits/writeLeU32 dst (i * 4) inds[i]
+                        i <- i + 1
+                    /instr/castWrap U32 (max_i * 4)
+                null => 0
+        GroutGltf.readSceneBounds id dst => do
+            when dst.len < 24. return false
+            bb = st.sceneBounds id catch gt/GltfAabb.empty
+            unless bb.isValid (). return false
+            arr = [bb.min[0], bb.min[1], bb.min[2], bb.max[0], bb.max[1], bb.max[2]]
+            copyStructToSlice arr dst
+        GroutGltf.readMaterial id mat_idx dst => do
+            match st.readMaterialPacked id mat_idx.
+                val mp => copyStructToSlice mp dst
+                null => false
+        GroutGltf.imageByteLen id img_idx => do
+            sl = st.imageBytes id img_idx
+            /instr/castWrap U32 sl.len
+        GroutGltf.readImageBytes id img_idx dst => do
+            sl = st.imageBytes id img_idx
+            n = /math/min sl.len dst.len
+            when n > 0. /mem/move dst[0 ..< n] sl[0 ..< n]
+            /instr/castWrap U32 n
+        GroutGltf.animationDuration id anim_idx => do
+            match st.getDocPtr id.
+                val dp => scn/animationDuration Rm dp anim_idx catch F32 0.0
+                null => F32 0.0
+        GroutGltf.evaluatePose id scene_idx anim_idx time_sec looping => do
+            st.evaluatePose id scene_idx anim_idx time_sec looping catch false
+        GroutGltf.nodeMesh id node_idx => do
+            match st.getDocPtr id.
+                val dp => do
+                    when USize node_idx >= dp.nodes.len (). return I32 -1
+                    nd = dp.nodes.get (USize node_idx) catch unreachable
+                    match nd.mesh.
+                        val mi => /instr/castWrap I32 mi
+                        null => I32 -1
+                null => I32 -1
+        GroutGltf.nodeSkin id node_idx => do
+            match st.getDocPtr id.
+                val dp => do
+                    when USize node_idx >= dp.nodes.len (). return I32 -1
+                    nd = dp.nodes.get (USize node_idx) catch unreachable
+                    match nd.skin.
+                        val si => /instr/castWrap I32 si
+                        null => I32 -1
+                null => I32 -1
+        GroutGltf.readNodeWorldMatrix id node_idx dst => do
+            when dst.len < 64. return false
+            match st.getPosePtr id.
+                val pp => do
+                    wm = pp.world_matrices.slice ()
+                    when USize node_idx >= wm.len. return false
+                    m = wm[USize node_idx]
+                    arr = [
+                        m.cols[0][0], m.cols[0][1], m.cols[0][2], m.cols[0][3]
+                        m.cols[1][0], m.cols[1][1], m.cols[1][2], m.cols[1][3]
+                        m.cols[2][0], m.cols[2][1], m.cols[2][2], m.cols[2][3]
+                        m.cols[3][0], m.cols[3][1], m.cols[3][2], m.cols[3][3]
+                    ]
+                    copyStructToSlice arr dst
+                null => false
+        GroutGltf.readSkinnedPrimitiveVertices id node_idx prim_idx dst => do
+            packed = local (/mem/ArrayList Rm gt/GltfPackedVertex).empty
+            defer packed.deinit ()
+            ok = st.evaluateNodePrimitivePacked id node_idx prim_idx @packed catch false
+            unless ok. return U32 0
+            sl = packed.slice ()
+            vsz = /refl/sizeOf gt/GltfPackedVertex
+            max_v = /math/min sl.len (dst.len / vsz)
+            i = local USize 0
+            while i < max_v.
+                pv = local sl[i]
+                raw = /unsafe/eraseAction (/mem/asBytes @pv)
+                /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
+                i <- i + 1
+            /instr/castWrap U32 (max_v * vsz)
+
+;;; 256-byte `std140` per-draw transform, material, and lighting header at the start of `GltfDrawBatchUniform`.
+public GltfDrawHeader = struct [/attr/std140] {
+    ;;; Column-major Model-View-Projection matrix (`cols[0..3]`).
+    .mvp: array 4 vec 4 F32 = [
+        [1.0, 0.0, 0.0, 0.0]
+        [0.0, 1.0, 0.0, 0.0]
+        [0.0, 0.0, 1.0, 0.0]
+        [0.0, 0.0, 0.0, 1.0]
+    ]
+    ;;; Column-major World Model matrix (`cols[0..3]`).
+    .model: array 4 vec 4 F32 = [
+        [1.0, 0.0, 0.0, 0.0]
+        [0.0, 1.0, 0.0, 0.0]
+        [0.0, 0.0, 1.0, 0.0]
+        [0.0, 0.0, 0.0, 1.0]
+    ]
+    ;;; Linear RGBA base color factor.
+    .base_color: vec 4 F32 = [1.0, 1.0, 1.0, 1.0]
+    ;;; `[metallic, roughness, alpha_cutoff, unlit_flag]`.
+    .pbr_params: vec 4 F32 = [0.0, 0.7, 0.5, 0.0]
+    ;;; `[emissive_r, emissive_g, emissive_b, has_base_tex]`.
+    .emissive_flags: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
+    ;;; Normalized directional light vector `[lx, ly, lz, intensity]`.
+    .light_dir: vec 4 F32 = [0.577, 0.72, 0.39, 2.4]
+    ;;; World-space camera eye position `[cx, cy, cz, exposure]`.
+    .camera_pos: vec 4 F32 = [0.0, 1.0, 3.0, 1.0]
+    ;;; Sky hemisphere ambient RGB + strength.
+    .ambient_sky: vec 4 F32 = [0.32, 0.42, 0.58, 1.0]
+    ;;; Ground hemisphere ambient RGB + alpha_mask flag.
+    .ambient_ground: vec 4 F32 = [0.10, 0.11, 0.14, 0.0]
+    ;;; Explicit 16-byte tail alignment padding (256 bytes total).
+    .pad: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
+}
+
+;;; 32-byte `std140` vertex entry inside `GltfDrawBatchUniform`.
+public GltfBatchVertex = struct [/attr/std140] {
+    ;;; Local position `[x, y, z]` and primary texture U coordinate.
+    .pos_u: vec 4 F32 = [0.0, 0.0, 0.0, 0.0]
+    ;;; Local normal `[nx, ny, nz]` and primary texture V coordinate.
+    .norm_v: vec 4 F32 = [0.0, 1.0, 0.0, 0.0]
+}
+
+;;; 12,544-byte `std140` uniform batch block (256-byte aligned, <= 16 KiB WebGL2 UBO minimum)
+;;; carrying draw/material uniforms plus up to 128 triangles (384 vertices).
+public GltfDrawBatchUniform = struct [/attr/std140] {
+    ;;; Per-draw transform, material, and lighting header.
+    .header: GltfDrawHeader = GltfDrawHeader{}
+    ;;; Vertex stream for up to 128 triangles (`384` vertices).
+    .verts: array 384 GltfBatchVertex = [GltfBatchVertex{}] ** 384
+}
+
+;;; Portable inline `.spirv32` metallic-roughness PBR shader compatible with Vulkan, WebGPU (WGSL), and WebGL2 (GLSL ES 300).
+public gltf_pbr_shader = shader.
+    private mulMat4Vec4 = fun m: array 4 vec 4 F32, v: vec 4 F32 -> vec 4 F32.
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3] * v[3]
+
+    Varyings = struct {
+        .world_pos: vec 3 F32
+        .world_norm: vec 3 F32
+        .uv: vec 2 F32
+    }
+
+    batch = shared 'Uniform [/attr/binding 0 0] GltfDrawBatchUniform
+    base_tex = shared 'UniformConstant [/attr/binding 0 1] /gpu/Image2D
+    base_samp = shared 'UniformConstant [/attr/binding 0 2] /gpu/Sampler
+
+    vertex_index = shared 'Input [/attr/builtin .vertexIndex] U32
+    position = shared 'Output [/attr/builtin .position] vec 4 F32
+    vs_out = shared 'Output Varyings
+    fs_in = shared 'Input Varyings
+    out_color = shared 'Output [/attr/location 0] vec 4 F32
+
+    public vert = fun -> () with [
+        /attr/stage .vertex
+        /mem/Read 'Uniform
+        /mem/Read 'Input
+        /mem/Write 'Output
+    ].
+        vi = vertex_index
+        bv: GltfBatchVertex = batch.verts[vi]
+        p = /math/vec4 bv.pos_u[0] bv.pos_u[1] bv.pos_u[2] 1.0
+        n = /math/vec4 bv.norm_v[0] bv.norm_v[1] bv.norm_v[2] 0.0
+
+        clip = mulMat4Vec4 batch.header.mvp p
+        wp = mulMat4Vec4 batch.header.model p
+        wn = mulMat4Vec4 batch.header.model n
+
+        position <- clip
+        vs_out <- Varyings{
+            .world_pos = /math/vec3 wp[0] wp[1] wp[2]
+            .world_norm = /math/normalize (/math/vec3 wn[0] wn[1] wn[2])
+            .uv = /math/vec2 bv.pos_u[3] bv.norm_v[3]
+        }
+
+    public frag = fun -> () with [
+        /attr/stage .fragment
+        /mem/Read 'Uniform
+        /mem/Read 'Input
+        /mem/Read 'UniformConstant
+        /mem/Write 'Output
+    ].
+        v: Varyings = fs_in
+        tex = /gpu/sample2d base_tex base_samp v.uv
+        h: GltfDrawHeader = batch.header
+
+        has_tex = h.emissive_flags[3] > 0.5
+        t_col = if has_tex. tex else /math/vec4 1.0 1.0 1.0 1.0
+        base = /math/vec4
+            (h.base_color[0] * t_col[0])
+            (h.base_color[1] * t_col[1])
+            (h.base_color[2] * t_col[2])
+            (h.base_color[3] * t_col[3])
+
+        when h.pbr_params[3] > 0.5.
+            out_color <- base
+            return
+
+        n = /math/normalize v.world_norm
+        view_dir = /math/normalize (/math/vec3 h.camera_pos[0] h.camera_pos[1] h.camera_pos[2] - v.world_pos)
+        l = /math/normalize (/math/vec3 h.light_dir[0] h.light_dir[1] h.light_dir[2])
+        half_v = /math/normalize (l + view_dir)
+
+        ndotl = /math/max (/math/dot n l) 0.0
+        ndotv = /math/max (/math/dot n view_dir) 0.001
+        ndoth = /math/max (/math/dot n half_v) 0.0
+        vdoth = /math/max (/math/dot view_dir half_v) 0.0
+
+        metallic = /math/clamp h.pbr_params[0] 0.0 1.0
+        rough = /math/clamp h.pbr_params[1] 0.06 1.0
+        a = rough * rough
+        a2 = a * a
+
+        ;; GGX normal distribution + Smith visibility + Fresnel-Schlick.
+        denom_d = ndoth * ndoth * (a2 - 1.0) + 1.0
+        ndf = a2 / (/math/max (3.14159265 * denom_d * denom_d) 0.0001)
+        k = (rough + 1.0) * (rough + 1.0) * 0.125
+        gv = ndotv / (ndotv * (1.0 - k) + k)
+        gl = ndotl / (ndotl * (1.0 - k) + k)
+        g_vis = gv * gl
+
+        albedo = /math/vec3 base[0] base[1] base[2]
+        f0 = /math/mix (/math/vec3 0.04 0.04 0.04) albedo (/math/splat 3 metallic)
+        one_m = 1.0 - vdoth
+        pow5 = one_m * one_m * one_m * one_m * one_m
+        fresnel = f0 + (/math/vec3 1.0 1.0 1.0 - f0) * /math/splat 3 pow5
+
+        spec = fresnel * /math/splat 3 (ndf * g_vis / /math/max (4.0 * ndotv * ndotl) 0.001)
+        kd = (/math/vec3 1.0 1.0 1.0 - fresnel) * /math/splat 3 (1.0 - metallic)
+        diff = kd * albedo * /math/splat 3 0.31830988
+
+        light_int = h.light_dir[3]
+        direct = (diff + spec) * /math/splat 3 (ndotl * light_int)
+
+        ;; Soft sky/ground hemisphere ambient + cool rim highlight for readable 3D silhouettes.
+        hemi_t = /math/clamp (n[1] * 0.5 + 0.5) 0.0 1.0
+        sky = /math/vec3 h.ambient_sky[0] h.ambient_sky[1] h.ambient_sky[2]
+        gnd = /math/vec3 h.ambient_ground[0] h.ambient_ground[1] h.ambient_ground[2]
+        amb = /math/mix gnd sky (/math/splat 3 hemi_t) * albedo
+
+        rim = /math/pow (1.0 - ndotv) 3.0 * 0.14
+        emissive = /math/vec3 h.emissive_flags[0] h.emissive_flags[1] h.emissive_flags[2]
+
+        hdr = direct + amb + emissive + sky * /math/splat 3 rim
+        ;; Simple Reinhard/filmic compression + sRGB gamma approximation for swapchain presentation.
+        mapped = hdr / (hdr + /math/vec3 1.0 1.0 1.0)
+        gamma = /math/vec3
+            (/math/pow (/math/max mapped[0] 0.0) 0.4545)
+            (/math/pow (/math/max mapped[1] 0.0) 0.4545)
+            (/math/pow (/math/max mapped[2] 0.0) 0.4545)
+        out_color <- /math/vec4 gamma[0] gamma[1] gamma[2] base[3]
+
+;;; Convert a column-major `/math/Mat4` into `array 4 (vec 4 F32)` for `GltfDrawHeader`.
+public mat4ToCols = fun m: /math/Mat4 -> array 4 vec 4 F32.
+    [m.cols[0], m.cols[1], m.cols[2], m.cols[3]]
+
+;;; Helper reading a `GltfMaterialPacked` from `GroutGltf` for `(id, mat_idx)`.
+public readHostMaterial = fun id: gt/GltfId, mat_idx: U32 -> opt gt/GltfMaterialPacked with [GroutGltf].
+    mp = local gt/GltfMaterialPacked{}
+    raw = /unsafe/eraseAction (/mem/asBytes @mp)
+    if GroutGltf.readMaterial id mat_idx raw. mp else null
+
+;;; Helper reading the evaluated world `Mat4` from `GroutGltf` for `(id, node_idx)`.
+public readHostNodeMatrix = fun id: gt/GltfId, node_idx: U32 -> /math/Mat4 with [GroutGltf].
+    arr = local [F32 0.0] ** 16
+    raw = /unsafe/eraseAction (/mem/asBytes @arr)
+    unless GroutGltf.readNodeWorldMatrix id node_idx raw.
+        return /math/Mat4.identity
+    /math/Mat4.fromCols
+        [arr[0], arr[1], arr[2], arr[3]]
+        [arr[4], arr[5], arr[6], arr[7]]
+        [arr[8], arr[9], arr[10], arr[11]]
+        [arr[12], arr[13], arr[14], arr[15]]
+
+;;; Helper reading the evaluated world `GltfAabb` from `GroutGltf` for `id`.
+public readHostSceneBounds = fun id: gt/GltfId -> gt/GltfAabb with [GroutGltf].
+    arr = local [F32 0.0] ** 6
+    raw = /unsafe/eraseAction (/mem/asBytes @arr)
+    unless GroutGltf.readSceneBounds id raw.
+        return gt/GltfAabb.empty
+    gt/GltfAabb{
+        .min = [arr[0], arr[1], arr[2]]
+        .max = [arr[3], arr[4], arr[5]]
+    }
+
+;;; Decode embedded image `(id, img_idx)` from `GroutGltf` through `GroutImage` and upload to `GroutGfx`.
+public uploadHostGltfImageToGfx = fun
+    R: Region
+    id: gt/GltfId
+    img_idx: U32
+    generate_mips: Bool = true
+-> gfx/TextureHandle with [
+    GroutGltf
+    img/GroutImage
+    gfx/GroutGfx
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    blen = USize (GroutGltf.imageByteLen id img_idx)
+    /ctrl/assert 'UnresolvedImage (blen > 0). "glTF image has no embedded bytes"
+    buf = local (/mem/ArrayList R U8).empty
+    defer buf.deinit ()
+    buf.resizeFill blen 0
+    got = USize (GroutGltf.readImageBytes id img_idx (buf.slice ()))
+    /ctrl/assert 'UnresolvedImage (got > 0). "failed to read glTF embedded image bytes"
+
+    img_id = img/GroutImage.decodeAuto (buf.slice ())[0 ..< got]
+    /ctrl/assert 'ImageDecodeFailed (img_id.isValid ()). "GroutImage.decodeAuto failed on glTF texture"
+    defer img/GroutImage.unload img_id
+
+    when generate_mips.
+        _ = img/GroutImage.generateMipmaps img_id .lanczos3
+
+    img/uploadHostImageToGfx R img_id

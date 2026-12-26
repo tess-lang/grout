@@ -1,7 +1,7 @@
 ;;; Root entry point of the Layer 2 `grout` portable app package.
 ;;;
 ;;; Re-exports `/grout/ecs`, `/grout/asset`, `/grout/mod`, `/grout/app`, `/grout/reload`, `/grout/gfx`,
-;;; `/grout/window`, `/grout/ui`, `/grout/audio`, and `/grout/image`, and tracks the package version.
+;;; `/grout/window`, `/grout/ui`, `/grout/audio`, `/grout/image`, and `/grout/gltf`, and tracks the package version.
 
 ;;; Semantic version string of the `grout` package.
 public grout_version : str 'Constant = "0.1.0"
@@ -16,3 +16,4 @@ public window = ~/window
 public ui = ~/ui
 public audio = ~/audio
 public image = ~/image
+public gltf = ~/gltf
