@@ -374,21 +374,38 @@ public evaluateSkinMatrices = fun
             else /math/Mat4.identity
         null => /math/Mat4.identity
 
-    ibms = local (match sk.inverse_bind_matrices.
-        val ibm_acc => acc/readMat4Array R doc ibm_acc
+    ibm_view_opt = match sk.inverse_bind_matrices.
+        val ibm_acc => acc/accessorFloatView doc ibm_acc
+        null => null
+
+    ibm_fallback = local (match sk.inverse_bind_matrices.
+        val ibm_acc => if ibm_view_opt == null. acc/readMat4Array R doc ibm_acc else (/mem/ArrayList R /math/Mat4).empty
         null => (/mem/ArrayList R /math/Mat4).empty)
-    defer ibms.deinit ()
-    ibm_sl = ibms.slice ()
+    defer ibm_fallback.deinit ()
+    ibm_sl = ibm_fallback.slice ()
 
     pal = local (gt/GltfSkinPalette R).empty
     unwind defer pal.deinit ()
     pal.matrices.ensureCapacity joints.len
 
+    mat_buf = local [F32 0.0] ** 16
     i = local USize 0
     while i < joints.len.
         ji = USize joints[i]
         jw = if ji < wmats.len. wmats[ji] else /math/Mat4.identity
-        ibm = if i < ibm_sl.len. ibm_sl[i] else /math/Mat4.identity
+        ibm = match ibm_view_opt.
+            val iv => do
+                iv_loc = local iv
+                if i < iv_loc.count and iv_loc.comps == 16.
+                    acc/readViewElemF32 @iv_loc i mat_buf[..]
+                    /math/Mat4.fromCols
+                        [mat_buf[0], mat_buf[1], mat_buf[2], mat_buf[3]]
+                        [mat_buf[4], mat_buf[5], mat_buf[6], mat_buf[7]]
+                        [mat_buf[8], mat_buf[9], mat_buf[10], mat_buf[11]]
+                        [mat_buf[12], mat_buf[13], mat_buf[14], mat_buf[15]]
+                else
+                    /math/Mat4.identity
+            null => if i < ibm_sl.len. ibm_sl[i] else /math/Mat4.identity
         pal.matrices.append ((inv_mesh.mul jw).mul ibm)
         i <- i + 1
 
@@ -414,11 +431,17 @@ public animationDuration = fun
         if inp_acc.has_max.
             dur <- /math/max dur inp_acc.max_vals[0]
         else
-            ts = local acc/readScalarsF32 RScratch doc samplers[i].input
-            defer ts.deinit ()
-            sl = ts.slice ()
-            when sl.len > 0.
-                dur <- /math/max dur sl[sl.len - 1]
+            match acc/accessorFloatView doc samplers[i].input.
+                val tv => do
+                    tv_loc = local tv
+                    when tv_loc.count > 0.
+                        dur <- /math/max dur (acc/readViewScalarF32 @tv_loc (tv_loc.count - 1))
+                null => do
+                    ts = local acc/readScalarsF32 RScratch doc samplers[i].input
+                    defer ts.deinit ()
+                    sl = ts.slice ()
+                    when sl.len > 0.
+                        dur <- /math/max dur sl[sl.len - 1]
         i <- i + 1
     dur
 
@@ -429,6 +452,17 @@ private findKeyframeSegment = fun times: ptr $Rt slice F32, t: F32 -> USize with
     while lo + 1 < hi.
         mid = lo + (hi - lo) / 2
         if times[mid] <= t. lo <- mid else hi <- mid
+    lo
+
+private findKeyframeSegmentView = fun
+    tv: ptr $Rv (acc/AccessorFloatView $R)
+    t: F32
+-> USize with [/mem/Read Rv, /mem/Read R].
+    lo = local USize 0
+    hi = local tv.count - 1
+    while lo + 1 < hi.
+        mid = lo + (hi - lo) / 2
+        if acc/readViewScalarF32 tv mid <= t. lo <- mid else hi <- mid
     lo
 
 private hermiteEval = fun v0: F32, b0: F32, v1: F32, a1: F32, dt: F32, u: F32 -> F32.
@@ -476,6 +510,11 @@ public sampleAnimation = fun
     po = pose.morph_offsets.slice ()
     pc = pose.morph_counts.slice ()
 
+    v0_buf = local [F32 0.0] ** 4
+    v1_buf = local [F32 0.0] ** 4
+    b0_buf = local [F32 0.0] ** 4
+    a1_buf = local [F32 0.0] ** 4
+
     ci = local USize 0
     while ci < channels.len.
         ch = channels[ci]
@@ -485,6 +524,102 @@ public sampleAnimation = fun
         when ni >= ltrs.len or USize ch.sampler >= samplers.len. continue
 
         samp = samplers[USize ch.sampler]
+        is_cubic = samp.interpolation == .cubic_spline
+        stride_mult: USize = if is_cubic. 3 else 1
+
+        ;; Fast zero-alloc path for non-sparse TRS channels (avoids deserializing entire keyframe buffers each frame).
+        when ch.target_path != .weights.
+            in_opt = acc/accessorFloatView doc samp.input
+            out_opt = acc/accessorFloatView doc samp.output
+            when in_opt is val in_val, out_opt is val out_val.
+                in_v = local in_val
+                out_v = local out_val
+                want_comps: USize = match ch.target_path.
+                    .translation | .scale => 3
+                    .rotation => 4
+                    .weights => 0
+                when
+                    in_v.count > 0
+                    out_v.comps == want_comps
+                    out_v.count >= in_v.count * stride_mult
+                .
+                    k0 = local USize 0
+                    k1 = local USize 0
+                    alpha = local F32 0.0
+                    dt = local F32 0.0
+                    t_first = acc/readViewScalarF32 @in_v 0
+                    t_last = if in_v.count > 1. acc/readViewScalarF32 @in_v (in_v.count - 1) else t_first
+                    if in_v.count == 1 or t_eval <= t_first.
+                        k0 <- 0
+                        k1 <- 0
+                    else if t_eval >= t_last.
+                        k0 <- in_v.count - 1
+                        k1 <- in_v.count - 1
+                    else
+                        seg = findKeyframeSegmentView @in_v t_eval
+                        k0 <- seg
+                        k1 <- seg + 1
+                        t0 = acc/readViewScalarF32 @in_v k0
+                        t1 = acc/readViewScalarF32 @in_v k1
+                        dt <- t1 - t0
+                        alpha <- if dt > 1.0e-7. (t_eval - t0) / dt else 0.0
+
+                    v0_idx = if is_cubic. k0 * 3 + 1 else k0
+                    acc/readViewElemF32 @out_v v0_idx v0_buf[0 ..< want_comps]
+                    when k0 != k1 and samp.interpolation != .step.
+                        v1_idx = if is_cubic. k1 * 3 + 1 else k1
+                        acc/readViewElemF32 @out_v v1_idx v1_buf[0 ..< want_comps]
+                        when is_cubic.
+                            acc/readViewElemF32 @out_v (k0 * 3 + 2) b0_buf[0 ..< want_comps]
+                            acc/readViewElemF32 @out_v (k1 * 3 + 0) a1_buf[0 ..< want_comps]
+
+                    match ch.target_path.
+                        .translation => do
+                            umats[ni] <- false
+                            if k0 == k1 or samp.interpolation == .step.
+                                ltrs[ni].translation <- [v0_buf[0], v0_buf[1], v0_buf[2]]
+                            else if is_cubic.
+                                ltrs[ni].translation <- [
+                                    hermiteEval v0_buf[0] b0_buf[0] v1_buf[0] a1_buf[0] dt alpha
+                                    hermiteEval v0_buf[1] b0_buf[1] v1_buf[1] a1_buf[1] dt alpha
+                                    hermiteEval v0_buf[2] b0_buf[2] v1_buf[2] a1_buf[2] dt alpha
+                                ]
+                            else
+                                p0: /math/Vec3 = [v0_buf[0], v0_buf[1], v0_buf[2]]
+                                p1: /math/Vec3 = [v1_buf[0], v1_buf[1], v1_buf[2]]
+                                ltrs[ni].translation <- /math/lerp p0 p1 (/math/splat 3 alpha)
+                        .scale => do
+                            umats[ni] <- false
+                            if k0 == k1 or samp.interpolation == .step.
+                                ltrs[ni].scale <- [v0_buf[0], v0_buf[1], v0_buf[2]]
+                            else if is_cubic.
+                                ltrs[ni].scale <- [
+                                    hermiteEval v0_buf[0] b0_buf[0] v1_buf[0] a1_buf[0] dt alpha
+                                    hermiteEval v0_buf[1] b0_buf[1] v1_buf[1] a1_buf[1] dt alpha
+                                    hermiteEval v0_buf[2] b0_buf[2] v1_buf[2] a1_buf[2] dt alpha
+                                ]
+                            else
+                                s0: /math/Vec3 = [v0_buf[0], v0_buf[1], v0_buf[2]]
+                                s1: /math/Vec3 = [v1_buf[0], v1_buf[1], v1_buf[2]]
+                                ltrs[ni].scale <- /math/lerp s0 s1 (/math/splat 3 alpha)
+                        .rotation => do
+                            umats[ni] <- false
+                            q0 = /math/Quat.fromXYZW v0_buf[0] v0_buf[1] v0_buf[2] v0_buf[3]
+                            if k0 == k1 or samp.interpolation == .step.
+                                ltrs[ni].rotation <- q0.normalize ()
+                            else if is_cubic.
+                                q = /math/Quat.fromXYZW
+                                    (hermiteEval v0_buf[0] b0_buf[0] v1_buf[0] a1_buf[0] dt alpha)
+                                    (hermiteEval v0_buf[1] b0_buf[1] v1_buf[1] a1_buf[1] dt alpha)
+                                    (hermiteEval v0_buf[2] b0_buf[2] v1_buf[2] a1_buf[2] dt alpha)
+                                    (hermiteEval v0_buf[3] b0_buf[3] v1_buf[3] a1_buf[3] dt alpha)
+                                ltrs[ni].rotation <- q.normalize ()
+                            else
+                                q1 = /math/Quat.fromXYZW v1_buf[0] v1_buf[1] v1_buf[2] v1_buf[3]
+                                ltrs[ni].rotation <- quatSlerp q0 q1 alpha
+                        .weights => ()
+                    continue
+
         times = local acc/readScalarsF32 RScratch doc samp.input
         defer times.deinit ()
         tsl = times.slice ()
@@ -493,9 +628,6 @@ public sampleAnimation = fun
         vals = local acc/readAccessorFloats RScratch doc samp.output
         defer vals.deinit ()
         vsl = vals.slice ()
-
-        is_cubic = samp.interpolation == .cubic_spline
-        stride_mult: USize = if is_cubic. 3 else 1
 
         width: USize = match ch.target_path.
             .translation | .scale => 3

@@ -34,6 +34,12 @@ private CachedBatchBindGroup = struct {
 
 private OwnedFontBytes = fun R: Region -> Type. /mem/ArrayList R U8
 
+private PreparedGlyph = struct {
+    .valid: Bool = false
+    .int_x: F32 = 0.0
+    .resolved: st/ResolvedAtlasGlyph = st/ResolvedAtlasGlyph{}
+}
+
 ;;; Input bridge translating `GroutWindow` + `GroutInput` into `/slate/core/FrameInput` and applying `FrameOutput`.
 public GroutUiInputBridge = newtype struct {
     ;;; Previous frame's mouse button bitmask for edge-triggered press/release synthesis.
@@ -190,6 +196,8 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
     .clip_stack: /mem/ArrayList R sc/Rect = (/mem/ArrayList R sc/Rect).empty
     ;;; Reusable contiguous scratch buffer for incremental `GlyphAtlas` sub-rect uploads.
     .dirty_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    ;;; Reusable per-frame resolved glyph cache avoiding duplicate atlas lookups between passes.
+    .prepared_glyphs: /mem/ArrayList R PreparedGlyph = (/mem/ArrayList R PreparedGlyph).empty
     ;;; NDC Y-axis orientation (`-1.0` for WebGPU/WebGL2 Y-up default, `+1.0` for Vulkan Y-down).
     .y_flip: F32 = -1.0
     ;;; When `true`, shader converts sRGB UI colors to linear for sRGB render targets.
@@ -306,6 +314,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         self.chunk_bytes.deinit ()
         self.clip_stack.deinit ()
         self.dirty_buf.deinit ()
+        self.prepared_glyphs.deinit ()
         self.fonts.deinit ()
         osl = self.owned_fonts.slice ()
         i = local USize 0
@@ -667,11 +676,14 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         sc_cur = local physicalScissor full_clip eff_sf eff_fb_w eff_fb_h
         glyph_quads = local U32 0
 
-        ;; Pass 1: pre-rasterize all glyphs into `atlas` / `color_atlas` and sync to GPU before quad
-        ;; emission so atlas growth or full-atlas eviction updates textures and UVs consistently.
+        ;; Pass 1: pre-rasterize all glyphs into `atlas` / `color_atlas`, caching resolved entries
+        ;; so Pass 2 avoids duplicate atlas lookups.
+        gen_before = self.atlas.generation
+        cgen_before = self.color_atlas.generation
         retried_clear = local false
         done_preraster = local false
         while not done_preraster.
+            self.prepared_glyphs.clear ()
             need_retry = local false
             pci = local USize 0
             while pci < commands.len.
@@ -687,20 +699,29 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                         int_x = /math/floor (q4_x * 0.25)
                         sub_bin = /instr/floatToIntSat U8 (q4_x - int_x * 4.0)
                         match self.fonts.ensureGlyphInAtlasesSubpixel @self.atlas @self.color_atlas gr.font_id g.glyph_id gr.font_size eff_sf sub_bin gr.color.
-                            val _ => ()
-                            null => unless retried_clear.
+                            val rg => self.prepared_glyphs.append PreparedGlyph{
+                                .valid = true
+                                .int_x = int_x
+                                .resolved = rg
+                            }
+                            null => if not retried_clear.
                                 (@self.atlas).clear ()
                                 (@self.color_atlas).clear ()
                                 retried_clear <- true
                                 need_retry <- true
                                 break
+                            else
+                                self.prepared_glyphs.append PreparedGlyph{}
                         pen_x <- pen_x + g.x_advance
                         gi <- gi + 1
                     when need_retry. break
                 pci <- pci + 1
             unless need_retry. done_preraster <- true
 
+        atlas_resized = self.atlas.generation != gen_before or self.color_atlas.generation != cgen_before
         uploads = self.syncAtlasToGpu () + self.syncColorAtlasToGpu ()
+        prep_sl = self.prepared_glyphs.slice ()
+        prep_cursor = local USize 0
 
         ;; Pass 2: lower all render commands using finalized post-resize atlas UVs and texture handle.
         ci = local USize 0
@@ -796,17 +817,16 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                     gi = local start
                     while gi < end_i.
                         g = shaped_glyphs[gi]
-                        phys_x = (pen_x + g.x_offset) * eff_sf
-                        q4_x = /math/round (phys_x * 4.0)
-                        int_x = /math/floor (q4_x * 0.25)
-                        sub_bin = /instr/floatToIntSat U8 (q4_x - int_x * 4.0)
-                        when self.fonts.ensureGlyphInAtlasesSubpixel @self.atlas @self.color_atlas gr.font_id g.glyph_id gr.font_size eff_sf sub_bin gr.color is val rg.
+                        pg = prep_sl[prep_cursor]
+                        prep_cursor <- prep_cursor + 1
+                        when pg.valid.
+                            rg = pg.resolved
                             when rg.entry.rect.w > 0 and rg.entry.rect.h > 0.
                                 qw = /refl/convert F32 rg.entry.rect.w * rg.px_scale
                                 qh = /refl/convert F32 rg.entry.rect.h * rg.px_scale
                                 snap_1to1 = not rg.entry.is_sdf and not is_baked
                                 qx = if snap_1to1.
-                                    (int_x + /refl/convert F32 rg.entry.bearing_x) / eff_sf
+                                    (pg.int_x + /refl/convert F32 rg.entry.bearing_x) / eff_sf
                                 else
                                     pen_x + g.x_offset + /refl/convert F32 rg.entry.bearing_x * rg.px_scale
                                 qy = if snap_1to1.
@@ -819,13 +839,17 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                                 gtex = if rg.entry.is_color. self.color_atlas_tex.raw ()
                                     else if rg.entry.is_sdf. self.atlas_tex.raw ()
                                     else U32 0
+                                guv = if atlas_resized.
+                                    if rg.entry.is_color. self.color_atlas.uvRect rg.entry else self.atlas.uvRect rg.entry
+                                else
+                                    rg.uv
                                 sdf_soft = if rg.entry.is_sdf.
                                     /math/clamp (0.75 / /math/max (4.0 * rg.px_scale * eff_sf) 1.0) 0.02 0.25
                                 else
                                     0.0
                                 gq = ut/UiQuadInstance{
                                     .rect = [qx, qy, qw, qh]
-                                    .uv = rg.uv
+                                    .uv = guv
                                     .fill = col_v
                                     .params = [0.0, 0.0, sdf_soft, gk]
                                 }

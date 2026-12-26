@@ -94,6 +94,80 @@ private resolveStrideAndCheck = fun
             "accessor element span exceeds bufferView byteLength"
     stride
 
+;;; Validated zero-copy view over a non-sparse, buffer-backed glTF accessor for O(1) indexed float reads.
+public AccessorFloatView = fun R: Region -> Type. struct {
+    ;;; Borrowed underlying `BufferView` bytes.
+    .bytes: str R
+    ;;; Starting byte offset of element `0` inside `bytes`.
+    .byte_offset: USize
+    ;;; Byte stride between consecutive elements.
+    .stride: USize
+    ;;; Number of elements in the accessor.
+    .count: USize
+    ;;; Number of scalar components per element (`1`, `2`, `3`, `4`, `9`, or `16`).
+    .comps: USize
+    ;;; Logical glTF accessor type.
+    .accessor_type: gt/AccessorType
+    ;;; Underlying component encoding.
+    .component_type: gt/ComponentType
+    ;;; True when integer components are normalized to `[0, 1]` or `[-1, 1]`.
+    .normalized: Bool
+}
+
+;;; Construct a validated zero-copy `AccessorFloatView` for non-sparse, buffer-backed `acc_idx`.
+;;; Returns `null` for empty, omitted-`bufferView`, or sparse accessors so callers can fall back to `readAccessorFloats`.
+public accessorFloatView = fun
+    doc: ptr $Rd (gt/GltfDocument $Rdoc)
+    acc_idx: U32
+-> opt (AccessorFloatView Rdoc) with [/mem/Read Rd, /mem/Read Rdoc, /ctrl/Err].
+    acc = doc.accessors.get (USize acc_idx) catch /ctrl/fail 'InvalidIndex "accessor index out of bounds"
+    cnt = USize acc.count
+    when cnt == 0 or acc.sparse != null. return null
+    bv_idx = acc.buffer_view orelse return null
+    bv = doc.buffer_views.get (USize bv_idx) catch /ctrl/fail 'InvalidIndex "accessor bufferView out of bounds"
+    bv_bytes = doc.bufferViewBytes bv_idx
+    comps = gt/accessorComponentCount acc.accessor_type
+    elem_bytes = gt/accessorElementByteSize acc.accessor_type acc.component_type
+    off0 = USize acc.byte_offset
+    stride = resolveStrideAndCheck bv off0 cnt elem_bytes
+    (AccessorFloatView Rdoc){
+        .bytes = bv_bytes
+        .byte_offset = off0
+        .stride = stride
+        .count = cnt
+        .comps = comps
+        .accessor_type = acc.accessor_type
+        .component_type = acc.component_type
+        .normalized = acc.normalized
+    }
+
+;;; Read scalar element `idx` from a validated `AccessorFloatView` as `F32` with zero heap allocations.
+public readViewScalarF32 = fun
+    view: ptr $Rv (AccessorFloatView $R)
+    idx: USize
+-> F32 with [/mem/Read Rv, /mem/Read R].
+    off = view.byte_offset + idx * view.stride
+    if view.component_type == .f32.
+        /refl/bitCast F32 (/bits/readLeU32 view.bytes off)
+    else
+        readCompF32 view.bytes off view.component_type view.normalized
+
+;;; Read all components of element `idx` from a validated `AccessorFloatView` into `out` with zero heap allocations.
+public readViewElemF32 = fun
+    view: ptr $Rv (AccessorFloatView $R)
+    idx: USize
+    out: ptr $Ro slice F32
+-> () with [/mem/Read Rv, /mem/Read R, /mem/Write Ro].
+    eoff = view.byte_offset + idx * view.stride
+    if view.component_type == .f32 and view.accessor_type != .mat2 and view.accessor_type != .mat3.
+        n = view.comps
+        i = local USize 0
+        while i < n.
+            out[i] <- /refl/bitCast F32 (/bits/readLeU32 view.bytes (eoff + i * 4))
+            i <- i + 1
+    else
+        readMatrixElemF32 view.bytes eoff view.accessor_type view.component_type view.normalized out
+
 ;;; Read all elements of accessor `acc_idx` as flat `F32` components (`count * component_count` floats),
 ;;; including zero-filled missing `bufferView`s and sparse accessor overrides.
 public readAccessorFloats = fun
