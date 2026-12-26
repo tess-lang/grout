@@ -389,6 +389,16 @@ test gltf_builder_glb_and_gltf_json_roundtrip = fun -> () with [/mem/ReadWrite '
         defer md2.deinit ()
         /testing/expectEqual (USize 1) (md2.triangleCount ())
 
+        ;; Verify `readVec3Array` returns `ArrayList R /math/Vec3` directly without heap corruption.
+        prims2 = doc2.meshPrimitives 0
+        pos_acc2 = doc2.findPrimitiveAttr prims2[0] .position orelse /ctrl/fail 'MissingAttribute "missing POSITION"
+        pos_vecs = local gltf/readVec3Array 'Shared @doc2 pos_acc2
+        defer pos_vecs.deinit ()
+        pvs = pos_vecs.slice ()
+        /testing/expectEqual (USize 3) pvs.len
+        /testing/expect. approxEq pvs[1][0] 1.0 1.0e-4
+        /testing/expect. approxEq pvs[2][1] 1.0 1.0e-4
+
 test gltf_ecs_bridge_asset_server_and_store_contract = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err

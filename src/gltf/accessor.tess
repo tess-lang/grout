@@ -199,12 +199,12 @@ public readVec2Array = fun
         i <- i + 1
     out
 
-;;; Read a `VEC3` accessor into tightly packed 12-byte `array 3 F32` triples.
+;;; Read a `VEC3` accessor into an `ArrayList R /math/Vec3`.
 public readVec3Array = fun
     R: Region
     doc: ptr $Rd (gt/GltfDocument $Rdoc)
     acc_idx: U32
--> /mem/ArrayList R array 3 F32 with [
+-> /mem/ArrayList R /math/Vec3 with [
     /mem/Read Rd
     /mem/Read Rdoc
     /mem/ReadWrite R
@@ -217,7 +217,7 @@ public readVec3Array = fun
     defer raw.deinit ()
     sl = raw.slice ()
     cnt = USize acc.count
-    out = local (/mem/ArrayList R array 3 F32).empty
+    out = local (/mem/ArrayList R /math/Vec3).empty
     unwind defer out.deinit ()
     out.ensureCapacity cnt
     i = local USize 0

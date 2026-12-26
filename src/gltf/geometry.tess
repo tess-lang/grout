@@ -60,12 +60,12 @@ public generateTangents = fun
             vi <- vi + 1
         return
 
-    tan1 = local (/mem/ArrayList RScratch /math/Vec4).empty
+    tan1 = local (/mem/ArrayList RScratch /math/Vec3).empty
     defer tan1.deinit ()
-    tan2 = local (/mem/ArrayList RScratch /math/Vec4).empty
+    tan2 = local (/mem/ArrayList RScratch /math/Vec3).empty
     defer tan2.deinit ()
-    tan1.resizeFill verts.len [0.0, 0.0, 0.0, 0.0]
-    tan2.resizeFill verts.len [0.0, 0.0, 0.0, 0.0]
+    tan1.resizeFill verts.len [0.0, 0.0, 0.0]
+    tan2.resizeFill verts.len [0.0, 0.0, 0.0]
     t1 = tan1.slice ()
     t2 = tan2.slice ()
 
@@ -97,8 +97,8 @@ public generateTangents = fun
             denom = s1 * r2 - s2 * r1
             when /math/abs denom > 1.0e-8.
                 inv = 1.0 / denom
-                sdir: /math/Vec4 = [(r2 * x1 - r1 * x2) * inv, (r2 * y1 - r1 * y2) * inv, (r2 * z1 - r1 * z2) * inv, 0.0]
-                tdir: /math/Vec4 = [(s1 * x2 - s2 * x1) * inv, (s1 * y2 - s2 * y1) * inv, (s1 * z2 - s2 * z1) * inv, 0.0]
+                sdir: /math/Vec3 = [(r2 * x1 - r1 * x2) * inv, (r2 * y1 - r1 * y2) * inv, (r2 * z1 - r1 * z2) * inv]
+                tdir: /math/Vec3 = [(s1 * x2 - s2 * x1) * inv, (s1 * y2 - s2 * y1) * inv, (s1 * z2 - s2 * z1) * inv]
                 t1[i0] <- t1[i0] + sdir
                 t1[i1] <- t1[i1] + sdir
                 t1[i2] <- t1[i2] + sdir
@@ -110,8 +110,8 @@ public generateTangents = fun
     vi = local USize 0
     while vi < verts.len.
         n = verts[vi].normal
-        t: /math/Vec3 = [t1[vi][0], t1[vi][1], t1[vi][2]]
-        tv2: /math/Vec3 = [t2[vi][0], t2[vi][1], t2[vi][2]]
+        t = t1[vi]
+        tv2 = t2[vi]
         ;; Gram-Schmidt orthogonalization against vertex normal.
         ortho = t - n * /math/splat 3 (/math/dot n t)
         l = /math/length ortho
@@ -201,7 +201,7 @@ public extractPrimitiveGeometry = fun
     aabb = local gt/GltfAabb.empty
     vi = local USize 0
     while vi < vcount.
-        p: /math/Vec3 = [pos_sl[vi][0], pos_sl[vi][1], pos_sl[vi][2]]
+        p = pos_sl[vi]
         verts[vi].position <- p
         aabb.expandPoint p
         vi <- vi + 1
@@ -214,8 +214,7 @@ public extractPrimitiveGeometry = fun
         n_copy = /math/min vcount nsl.len
         i = local USize 0
         while i < n_copy.
-            nv: /math/Vec3 = [nsl[i][0], nsl[i][1], nsl[i][2]]
-            verts[i].normal <- /math/normalize nv
+            verts[i].normal <- /math/normalize nsl[i]
             i <- i + 1
         mesh.has_normals <- true
 
@@ -347,8 +346,7 @@ public applyMorphTargets = fun
                         n = /math/min verts.len sl.len
                         i = local USize 0
                         while i < n.
-                            dv: /math/Vec3 = [sl[i][0], sl[i][1], sl[i][2]]
-                            verts[i].position <- verts[i].position + dv * /math/splat 3 w
+                            verts[i].position <- verts[i].position + sl[i] * /math/splat 3 w
                             i <- i + 1
                     .normal => do
                         dn = local acc/readVec3Array RScratch doc attr.accessor
@@ -357,8 +355,7 @@ public applyMorphTargets = fun
                         n = /math/min verts.len sl.len
                         i = local USize 0
                         while i < n.
-                            dv: /math/Vec3 = [sl[i][0], sl[i][1], sl[i][2]]
-                            verts[i].normal <- verts[i].normal + dv * /math/splat 3 w
+                            verts[i].normal <- verts[i].normal + sl[i] * /math/splat 3 w
                             i <- i + 1
                         touched_norm <- true
                     .tangent => do
@@ -369,8 +366,7 @@ public applyMorphTargets = fun
                         i = local USize 0
                         while i < n.
                             cur = verts[i].tangent
-                            dv: /math/Vec3 = [sl[i][0], sl[i][1], sl[i][2]]
-                            d = dv * /math/splat 3 w
+                            d = sl[i] * /math/splat 3 w
                             verts[i].tangent <- [cur[0] + d[0], cur[1] + d[1], cur[2] + d[2], cur[3]]
                             i <- i + 1
                     _ => ()
@@ -469,7 +465,7 @@ public evaluateSceneBounds = fun
                         psl = pts.slice ()
                         k = local USize 0
                         while k < psl.len.
-                            local_bb.expandPoint [psl[k][0], psl[k][1], psl[k][2]]
+                            local_bb.expandPoint psl[k]
                             k <- k + 1
                     bounds.expandAabb (local_bb.transform wmats[ni])
                 pi <- pi + 1
