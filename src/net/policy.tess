@@ -49,6 +49,10 @@ public NetPolicy = fun R: Region -> Type.
         .allow_wss: Bool = true
         ;;; Allow UDP game channel connections.
         .allow_udp: Bool = false
+        ;;; Allow binding UDP server listeners (disabled by default for sandboxed mods).
+        .allow_udp_listen: Bool = false
+        ;;; Explicit allowlist of UDP bind ports permitted for server listeners.
+        .allowed_listen_ports: /mem/ArrayList R U16 = (/mem/ArrayList R U16).empty
         ;;; Allow connecting to loopback/private/link-local/metadata IPs (SSRF defense: `false` by default).
         .allow_private_ips: Bool = false
         ;;; Maximum concurrent in-flight HTTP requests per mod.
@@ -57,6 +61,10 @@ public NetPolicy = fun R: Region -> Type.
         .max_open_ws: U32 = 4
         ;;; Maximum simultaneously connected UDP peers per mod.
         .max_udp_peers: U32 = 16
+        ;;; Maximum simultaneously bound UDP server listeners per mod.
+        .max_udp_servers: U32 = 2
+        ;;; Maximum peers accepted by each bound UDP server listener.
+        .max_peers_per_server: U32 = 32
         ;;; Maximum buffered HTTP response size in bytes (`8 MiB`).
         .max_response_bytes: USize = 8388608
         ;;; Maximum single WebSocket or UDP message size in bytes (`1 MiB`).
@@ -70,13 +78,14 @@ public NetPolicy = fun R: Region -> Type.
                 .allow_ws = false
                 .allow_wss = false
                 .allow_udp = false
+                .allow_udp_listen = false
                 .allow_private_ips = false
             }
 
         ;;; Create a secure default HTTPS/WSS policy with an empty host allowlist (caller adds allowed hosts).
         init = fun -> Self. Self{}
 
-        ;;; Create a local-development policy allowing `127.0.0.1`, `::1`, and `localhost` over HTTP/WS/UDP.
+        ;;; Create a local-development policy allowing `127.0.0.1`, `::1`, and `localhost` over HTTP/WS/UDP and loopback UDP listen.
         localhostDev = fun -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             p = local Self{
                 .allow_http = true
@@ -84,6 +93,7 @@ public NetPolicy = fun R: Region -> Type.
                 .allow_ws = true
                 .allow_wss = true
                 .allow_udp = true
+                .allow_udp_listen = true
                 .allow_private_ips = true
             }
             unwind defer p.deinit ()
@@ -105,6 +115,7 @@ public NetPolicy = fun R: Region -> Type.
                 i <- i + 1
             self.allowed_hosts.deinit ()
             self.allowed_ports.deinit ()
+            self.allowed_listen_ports.deinit ()
 
         ;;; Add a host allowlist pattern (e.g. `"api.example.com"`, `"*.example.com"`, or `"*"`).
         allowHost = fun self: ptr $Rs Self, pattern: str $Rp -> () with [
@@ -127,6 +138,15 @@ public NetPolicy = fun R: Region -> Type.
             /ctrl/Err
         ].
             self.allowed_ports.append port
+
+        ;;; Explicitly permit binding a UDP server listener on `port` (`0` allows an ephemeral OS port).
+        allowListenPort = fun self: ptr $Rs Self, port: U16 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.allowed_listen_ports.append port
 
         ;;; Return `true` when `host` matches at least one entry in `.allowed_hosts`.
         isHostAllowed = fun self: ptr $Rs Self, host: str $Rh -> Bool with [
@@ -209,3 +229,24 @@ public NetPolicy = fun R: Region -> Type.
             when net/IpAddr.parse host is val ip.
                 unless self.checkResolvedIp ip. return false
             true
+
+        ;;; Validate a UDP server bind `(bind_host, port)` against `.allow_udp_listen`, bind address, and `.allowed_listen_ports`.
+        checkUdpListen = fun self: ptr $Rs Self, bind_host: str $Rh, port: U16 -> Bool with [
+            /mem/Read Rs
+            /mem/Read Rh
+            /mem/Read R
+        ].
+            unless self.allow_udp_listen. return false
+            when bind_host.len == 0. return false
+            ip = net/IpAddr.parse bind_host orelse return false
+            ;; Restrict non-loopback binds unless host allowlist explicitly permits them.
+            unless ip.isLoopback ().
+                unless self.isHostAllowed bind_host. return false
+            lps = self.allowed_listen_ports.slice ()
+            when lps.len == 0.
+                return self.allow_private_ips
+            i = local USize 0
+            while i < lps.len.
+                when lps[i] == port. return true
+                i <- i + 1
+            false

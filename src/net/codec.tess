@@ -1,0 +1,369 @@
+;;; ECS-friendly binary packet codec, prediction input ring, and snapshot cadence helpers (`/grout/net/codec`).
+
+;;; Deterministic simulation tick counter (`U32`, wrapping modularly across 32-bit boundaries).
+public NetTick = newtype U32 with
+    ;;; Initial zero tick.
+    zero = Self 0
+    ;;; Return the raw 32-bit tick counter.
+    raw = fun self: Self -> U32. U32 self
+    ;;; Return the next tick (`self + 1`, wrapping).
+    next = fun self: Self -> Self. Self (/instr/addWrap U32 (U32 self) 1)
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+;;; Return `true` when wrapping 32-bit sequence `a` is strictly newer than `b` (RFC 1982 half-space).
+public seqGreaterThan = fun a: U32, b: U32 -> Bool.
+    a != b and /instr/subWrap U32 a b < 0x8000_0000
+
+;;; Shortest-arc linear interpolation between two yaw angles in radians across the `-pi .. pi` seam.
+public lerpAngle = fun a: F32, b: F32, t: F32 -> F32.
+    pi: F32 = 3.14159265
+    two_pi: F32 = 6.2831853
+    diff = local b - a
+    while diff > pi. diff <- diff - two_pi
+    while diff < -pi. diff <- diff + two_pi
+    a + diff * /math/clamp t 0.0 1.0
+
+;;; Growable little-endian binary packet writer backed by `/mem/ArrayList R U8`.
+public ByteWriter = fun R: Region -> Type.
+    newtype struct {
+        ;;; Backing byte buffer.
+        .buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        ;;; Create an empty packet writer.
+        init = fun -> Self. Self{}
+
+        ;;; Release the underlying byte buffer.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+        ].
+            self.buf.deinit ()
+
+        ;;; Clear all written bytes while retaining allocated capacity.
+        clear = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs].
+            self.buf.clear ()
+
+        ;;; Return the number of bytes currently written.
+        len = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.buf.len ()
+
+        ;;; Borrow the encoded packet bytes as a slice.
+        data = fun self: ptr $Rs Self -> str R with [/mem/Read Rs].
+            self.buf.slice ()
+
+        ;;; Append an unsigned 8-bit integer.
+        writeU8 = fun self: ptr $Rs Self, v: U8 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.buf.append v
+
+        ;;; Append a little-endian unsigned 16-bit integer.
+        writeU16 = fun self: ptr $Rs Self, v: U16 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            /bits/appendLeU16 (@self.buf) v
+
+        ;;; Append a little-endian unsigned 32-bit integer.
+        writeU32 = fun self: ptr $Rs Self, v: U32 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            /bits/appendLeU32 (@self.buf) v
+
+        ;;; Append a little-endian unsigned 64-bit integer.
+        writeU64 = fun self: ptr $Rs Self, v: U64 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            /bits/appendLeU64 (@self.buf) v
+
+        ;;; Append a little-endian signed 32-bit integer.
+        writeI32 = fun self: ptr $Rs Self, v: I32 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            /bits/appendLeU32 (@self.buf) (/instr/castWrap U32 v)
+
+        ;;; Append an IEEE-754 little-endian 32-bit float.
+        writeF32 = fun self: ptr $Rs Self, v: F32 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            /bits/appendLeU32 (@self.buf) (/refl/bitCast U32 v)
+
+        ;;; Append a 3D float vector (`x, y, z`).
+        writeVec3 = fun self: ptr $Rs Self, v: /math/Vec3 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.writeF32 v[0]
+            self.writeF32 v[1]
+            self.writeF32 v[2]
+
+        ;;; Append raw bytes without a length prefix.
+        writeRaw = fun self: ptr $Rs Self, data: str $Rd -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.buf.appendSlice data
+
+        ;;; Append a `U16` length-prefixed byte slice (fails with `'PayloadTooLarge` if `len > 65535`).
+        writeBytes = fun self: ptr $Rs Self, data: str $Rd -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            when data.len > 65535.
+                /ctrl/fail 'PayloadTooLarge "length-prefixed packet field exceeds 65535 bytes"
+            self.writeU16 (/instr/castWrap U16 data.len)
+            self.buf.appendSlice data
+
+        ;;; Append a `U16` length-prefixed string truncated to at most `max_bytes`.
+        writeStrBounded = fun self: ptr $Rs Self, s: str $Rd, max_bytes: USize -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            take = /math/min s.len (/math/min max_bytes (USize 65535))
+            self.writeBytes s[0 ..< take]
+
+;;; Bounds-checked little-endian binary packet reader returning `/ctrl/Err` on truncation.
+public ByteReader = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying immutable packet slice.
+        .src: str R = /mem/emptySlice R U8
+        ;;; Current byte cursor offset.
+        .pos: USize = 0
+    } with
+        ;;; Create a reader starting at offset `0` of `src`.
+        init = fun src: str R -> Self. Self{ .src = src, .pos = 0 }
+
+        ;;; Return the number of unread bytes remaining.
+        remaining = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            if self.pos <= self.src.len. self.src.len - self.pos else 0
+
+        ;;; Return `true` when all bytes have been read.
+        isEof = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs].
+            self.pos >= self.src.len
+
+        ;;; Read one unsigned 8-bit integer, failing with `'TruncatedPacket` on EOF.
+        readU8 = fun self: ptr $Rs Self -> U8 with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            when self.remaining () < 1. /ctrl/fail 'TruncatedPacket "unexpected EOF reading U8"
+            v = self.src[self.pos]
+            self.pos <- self.pos + 1
+            v
+
+        ;;; Read a little-endian unsigned 16-bit integer.
+        readU16 = fun self: ptr $Rs Self -> U16 with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            when self.remaining () < 2. /ctrl/fail 'TruncatedPacket "unexpected EOF reading U16"
+            v = /bits/readLeU16 self.src self.pos
+            self.pos <- self.pos + 2
+            v
+
+        ;;; Read a little-endian unsigned 32-bit integer.
+        readU32 = fun self: ptr $Rs Self -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            when self.remaining () < 4. /ctrl/fail 'TruncatedPacket "unexpected EOF reading U32"
+            v = /bits/readLeU32 self.src self.pos
+            self.pos <- self.pos + 4
+            v
+
+        ;;; Read a little-endian unsigned 64-bit integer.
+        readU64 = fun self: ptr $Rs Self -> U64 with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            when self.remaining () < 8. /ctrl/fail 'TruncatedPacket "unexpected EOF reading U64"
+            v = /bits/readLeU64 self.src self.pos
+            self.pos <- self.pos + 8
+            v
+
+        ;;; Read a little-endian signed 32-bit integer.
+        readI32 = fun self: ptr $Rs Self -> I32 with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            /instr/castWrap I32 (self.readU32 ())
+
+        ;;; Read an IEEE-754 little-endian 32-bit float (rejecting NaN/Inf if desired by caller).
+        readF32 = fun self: ptr $Rs Self -> F32 with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            /refl/bitCast F32 (self.readU32 ())
+
+        ;;; Read a 3D float vector (`x, y, z`).
+        readVec3 = fun self: ptr $Rs Self -> /math/Vec3 with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            x = self.readF32 ()
+            y = self.readF32 ()
+            z = self.readF32 ()
+            [x, y, z]
+
+        ;;; Read `n` raw bytes as a borrowed subslice without copying.
+        readRaw = fun self: ptr $Rs Self, n: USize -> str R with [
+            /mem/ReadWrite Rs
+            /ctrl/Err
+        ].
+            when self.remaining () < n. /ctrl/fail 'TruncatedPacket "unexpected EOF reading raw bytes"
+            start = self.pos
+            self.pos <- start + n
+            self.src[start ..< start + n]
+
+        ;;; Read a `U16` length-prefixed byte slice, enforcing `max_len` to bound untrusted input.
+        readBytes = fun self: ptr $Rs Self, max_len: USize = 65535 -> str R with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            n = USize (self.readU16 ())
+            when n > max_len. /ctrl/fail 'FieldTooLarge "length-prefixed field exceeds maximum size"
+            self.readRaw n
+
+;;; Sequenced client input entry stored in an `InputRing` for prediction reconciliation.
+public InputEntry = fun T: Type -> Type.
+    struct {
+        ;;; Client-assigned monotonically increasing input sequence number.
+        .seq: U32 = 0
+        ;;; Input payload recorded for this tick.
+        .input: T
+    }
+
+;;; Bounded history ring of unacknowledged client inputs for server-authoritative prediction replay.
+public InputRing = fun R: Region, T: Type -> Type.
+    newtype struct {
+        ;;; Ordered queue of unacknowledged inputs from oldest to newest.
+        .entries: /mem/ArrayList R (InputEntry T) = (/mem/ArrayList R (InputEntry T)).empty
+        ;;; Maximum retained unacknowledged inputs (drops oldest on overflow).
+        .max_entries: USize = 128
+    } with
+        ;;; Create a new input prediction ring retaining up to `max_entries` unacknowledged inputs.
+        init = fun max_entries: USize = 128 -> Self.
+            Self{ .max_entries = if max_entries == 0. 1 else max_entries }
+
+        ;;; Release backing storage.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+        ].
+            self.entries.deinit ()
+
+        ;;; Clear all pending inputs (e.g. on disconnect or full reset).
+        clear = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs].
+            self.entries.clear ()
+
+        ;;; Return the number of unacknowledged inputs currently buffered.
+        len = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            self.entries.len ()
+
+        ;;; Record a newly predicted input `(seq, input)`, evicting the oldest entry if full.
+        push = fun self: ptr $Rs Self, seq: U32, input: T -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            when self.entries.len () >= self.max_entries.
+                sl = self.entries.slice ()
+                i = local USize 1
+                while i < sl.len.
+                    sl[i - 1] <- sl[i]
+                    i <- i + 1
+                _ = self.entries.pop ()
+            self.entries.append (InputEntry T){ .seq = seq, .input = input }
+
+        ;;; Discard all buffered inputs with sequence `<= ack_seq` (using wrapping sequence comparison).
+        ackThrough = fun self: ptr $Rs Self, ack_seq: U32 -> USize with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+        ].
+            sl = self.entries.slice ()
+            drop = local USize 0
+            while drop < sl.len and not seqGreaterThan sl[drop].seq ack_seq.
+                drop <- drop + 1
+            when drop > 0.
+                rem = sl.len - drop
+                i = local USize 0
+                while i < rem.
+                    sl[i] <- sl[i + drop]
+                    i <- i + 1
+                k = local USize 0
+                while k < drop.
+                    _ = self.entries.pop ()
+                    k <- k + 1
+            drop
+
+        ;;; Borrow the remaining unacknowledged input entries in chronological order for replay.
+        items = fun self: ptr $Rs Self -> ptr R slice (InputEntry T) with [/mem/Read Rs].
+            self.entries.slice ()
+
+;;; Server snapshot emission cadence and client interpolation delay calculator.
+public SnapshotClock = newtype struct {
+    ;;; Authoritative simulation frequency in Hz (default `60`).
+    .sim_hz: U32 = 60
+    ;;; Snapshot broadcast frequency in Hz (default `20`).
+    .snapshot_hz: U32 = 20
+    ;;; Client remote-entity interpolation render delay in milliseconds (default `100 ms`).
+    .interp_delay_ms: U32 = 100
+} with
+    ;;; Return the fixed simulation timestep in seconds (`1.0 / sim_hz`).
+    simDt = fun self: Self -> F32.
+        hz = if self.sim_hz == 0. U32 60 else self.sim_hz
+        1.0 / /refl/convert F32 hz
+
+    ;;; Return how many simulation ticks elapse between snapshot broadcasts (`sim_hz / snapshot_hz`, minimum `1`).
+    snapshotIntervalTicks = fun self: Self -> U32.
+        shz = if self.sim_hz == 0. U32 60 else self.sim_hz
+        nhz = if self.snapshot_hz == 0. U32 20 else self.snapshot_hz
+        iv = shz / nhz
+        if iv == 0. 1 else iv
+
+    ;;; Return `true` when `tick` should emit a world state snapshot.
+    shouldEmitSnapshot = fun self: Self, tick: U32 -> Bool.
+        iv = self.snapshotIntervalTicks ()
+        tick % iv == 0
+
+    ;;; Return the interpolation render delay in seconds.
+    interpDelaySec = fun self: Self -> F32.
+        /refl/convert F32 self.interp_delay_ms / 1000.0

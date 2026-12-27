@@ -1,0 +1,332 @@
+;;; Tests for Layer 2 `/grout/net` server lifecycle, `NetServer`, policy-gated `udpListen`,
+;;; binary packet codec, and client prediction/interpolation helpers.
+
+GNet = ~/net
+net = /net
+
+private withTestHeap = fun
+    body: fun R: Region -> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err]
+-> () with [/mem/ReadWrite 'Shared, /host/Interop, /ctrl/Err].
+    if /comptime/targetArch == .wasm32.
+        wa = local /mem/WasmAllocator{}
+        wa.run fun. body 'Shared
+    else
+        (/mem/systemAllocator 'Shared).run fun. body 'Shared
+
+private tickBoth = fun
+    srv: ptr $Rs (GNet/NetServer $R)
+    c1: ptr $Rc1 (GNet/UdpChannelPeer R)
+    c2: ptr $Rc2 (GNet/UdpChannelPeer R)
+    now_ms: U64
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rc1
+    /mem/ReadWrite Rc2
+    /mem/ReadWrite R
+    /mem/Alloc R
+    net/Net R
+    /ctrl/Err
+].
+    c1.tick now_ms
+    c2.tick now_ms
+    srv.tick now_ms
+    c1.tick now_ms
+    c2.tick now_ms
+    srv.tick now_ms
+
+test net_server_multi_peer_events_broadcast_and_max_peers = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withTestHeap fun R.
+        sim = local (net/MemoryNet R).withSim net/NetSimConfig{}
+        defer sim.deinit ()
+
+        sim.run R fun.
+            scfg = GNet/ServerConfig{
+                .max_peers = 2
+                .channel_cfg = {
+                    .heartbeat_ms = 100
+                    .idle_timeout_ms = 1000
+                    .rate_bytes_per_sec = 0
+                }
+            }
+            srv = local (GNet/NetServer R).bindUdpHostPort "127.0.0.1" 9100 scfg
+            defer srv.deinit ()
+            srv_addr = srv.localAddr ()
+            /testing/expect. srv.localPort () == 9100
+            /testing/expect. srv.maxPeers () == 2
+
+            c1 = local (GNet/UdpChannelPeer R).connect srv_addr scfg.channel_cfg 10
+            defer c1.deinit ()
+            c2 = local (GNet/UdpChannelPeer R).connect srv_addr scfg.channel_cfg 10
+            defer c2.deinit ()
+
+            now = local U64 10
+            step = local U32 0
+            while step < 8.
+                tickBoth @srv @c1 @c2 now
+                now <- now + 20
+                step <- step + 1
+
+            /testing/expect. c1.isConnected ()
+            /testing/expect. c2.isConnected ()
+            /testing/expect. srv.connectedCount () == 2
+
+            ;; Collect both `.peer_connected` lifecycle events.
+            p1 = local GNet/PeerId.invalid
+            p2 = local GNet/PeerId.invalid
+            loop do
+                ev_opt = srv.pollEvent ()
+                ev = local ev_opt orelse break
+                defer ev.deinit ()
+                match ev.
+                    .peer_connected pid => do
+                        if not p1.isValid (). p1 <- pid else p2 <- pid
+                    _ => ()
+            /testing/expect. p1.isValid ()
+            /testing/expect. p2.isValid ()
+            /testing/expect. p1 != p2
+            /testing/expect. srv.isConnected p1
+            /testing/expect. srv.isConnected p2
+
+            ;; Third peer is rejected while `max_peers == 2` is full.
+            c3 = local (GNet/UdpChannelPeer R).connect srv_addr scfg.channel_cfg now
+            defer c3.deinit ()
+            k = local U32 0
+            while k < 6.
+                c3.tick now
+                srv.tick now
+                c3.tick now
+                now <- now + 25
+                k <- k + 1
+            /testing/expect. not c3.isConnected ()
+            /testing/expect. srv.connectedCount () == 2
+
+            ;; `broadcastExcept p1` delivers only to `p2`, while `broadcast` delivers to both.
+            n_ex = srv.broadcastExcept p1 0 .reliable_ordered "only-p2" now
+            /testing/expect. n_ex == 1
+            n_all = srv.broadcast 0 .reliable_ordered "hello-all" now
+            /testing/expect. n_all == 2
+
+            tickBoth @srv @c1 @c2 now
+            now <- now + 20
+            tickBoth @srv @c1 @c2 now
+
+            ;; Count messages across `c1` and `c2`: one peer received 1 message, the other 2.
+            c1_cnt = local U32 0
+            loop do
+                m_opt = c1.pollMessage ()
+                m = local m_opt orelse break
+                defer m.deinit ()
+                c1_cnt <- c1_cnt + 1
+            c2_cnt = local U32 0
+            loop do
+                m_opt = c2.pollMessage ()
+                m = local m_opt orelse break
+                defer m.deinit ()
+                c2_cnt <- c2_cnt + 1
+            /testing/expect. c1_cnt + c2_cnt == 3
+
+            ;; Disconnecting `p1` emits `.peer_disconnected`, frees a slot, and lets `c3` connect.
+            /testing/expect. srv.disconnectPeer p1 now
+            got_disc = local false
+            loop do
+                ev_opt = srv.pollEvent ()
+                ev = local ev_opt orelse break
+                defer ev.deinit ()
+                when ev is .peer_disconnected pid, pid == p1. got_disc <- true
+            /testing/expect. got_disc
+            /testing/expect. srv.connectedCount () == 1
+
+            k2 = local U32 0
+            while k2 < 10 and not c3.isConnected ().
+                c2.tick now
+                c3.tick now
+                srv.tick now
+                c3.tick now
+                now <- now + 40
+                k2 <- k2 + 1
+            /testing/expect. c3.isConnected ()
+            /testing/expect. srv.connectedCount () == 2
+
+            ;; Advancing past `idle_timeout_ms` without client ticks emits `.peer_timed_out`.
+            now <- now + 2000
+            srv.tick now
+            timed_out = local U32 0
+            loop do
+                ev_opt = srv.pollEvent ()
+                ev = local ev_opt orelse break
+                defer ev.deinit ()
+                when ev is .peer_timed_out _. timed_out <- timed_out + 1
+            /testing/expect. timed_out == 2
+            /testing/expect. srv.connectedCount () == 0
+
+test net_policy_and_engine_udp_listen_sandbox = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withTestHeap fun R.
+        ;; Default policy denies UDP listening.
+        pol_def = local (GNet/NetPolicy R).init ()
+        defer pol_def.deinit ()
+        /testing/expect. not pol_def.checkUdpListen "127.0.0.1" 7777
+
+        ;; Explicit listen policy permits only whitelisted loopback port.
+        pol_srv = local (GNet/NetPolicy R).init ()
+        defer pol_srv.deinit ()
+        pol_srv.allow_udp_listen <- true
+        pol_srv.allowListenPort 7777
+        /testing/expect. pol_srv.checkUdpListen "127.0.0.1" 7777
+        /testing/expect. not pol_srv.checkUdpListen "127.0.0.1" 8888
+        /testing/expect. not pol_srv.checkUdpListen "0.0.0.0" 7777
+
+        ;; Round-trip server <-> client via `NetEngine` & `GroutNet` over `MemoryNet`.
+        sim = local (net/MemoryNet R).withSim net/NetSimConfig{}
+        defer sim.deinit ()
+        sim.run R fun.
+            dev = (GNet/NetPolicy R).localhostDev ()
+            eng = local (GNet/NetEngine R).init dev GNet/ChannelConfig{ .rate_bytes_per_sec = 0 }
+            defer eng.deinit ()
+
+            eng.tick 100
+            sid = eng.udpListen "127.0.0.1" 9200
+            /testing/expect. sid.isValid ()
+            /testing/expect. eng.udpServerLocalPort sid == 9200
+
+            pid = eng.udpConnect "127.0.0.1" 9200
+            /testing/expect. pid.isValid ()
+
+            t = local U64 120
+            step = local U32 0
+            while step < 8.
+                eng.tick t
+                t <- t + 25
+                step <- step + 1
+
+            /testing/expect. eng.udpState pid == (GNet/PeerState .connected).toU32 ()
+            /testing/expect. eng.udpServerPeerCount sid == 1
+
+            ev_raw = eng.udpServerPollEvent sid
+            ev_kind = /instr/castWrap U32 (ev_raw bshr 32)
+            ev_peer = GNet/PeerId (/instr/castWrap U32 ev_raw)
+            /testing/expect. ev_kind == (GNet/PeerEventKind .connected).toU32 ()
+            /testing/expect. ev_peer.isValid ()
+
+            /testing/expect. eng.udpSend pid 0 (U32 ((GNet/DeliveryMode .reliable_ordered).toU8 ())) "ping"
+            eng.tick t
+            t <- t + 20
+            eng.tick t
+
+            /testing/expect. eng.udpServerPeekLen sid == 4
+            /testing/expect. eng.udpServerPeekPeer sid == ev_peer
+            rx = local [U8 0] ** 16
+            got = eng.udpServerPop sid rx[..]
+            /testing/expect. got == 4
+            /testing/expect. /str/eql rx[0 ..< 4] "ping"
+
+            /testing/expect. eng.udpServerSend sid ev_peer 0 (U32 ((GNet/DeliveryMode .reliable_ordered).toU8 ())) "pong"
+            eng.tick t
+            t <- t + 20
+            eng.tick t
+
+            /testing/expect. eng.udpPeekLen pid == 4
+            got2 = eng.udpPop pid rx[..]
+            /testing/expect. got2 == 4
+            /testing/expect. /str/eql rx[0 ..< 4] "pong"
+
+            eng.udpServerClose sid
+            eng.udpClose pid
+
+test net_codec_binary_roundtrip_and_truncation = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withTestHeap fun R.
+        w = local (GNet/ByteWriter R).init ()
+        defer w.deinit ()
+        w.writeU8 42
+        w.writeU16 12345
+        w.writeU32 0xDEAD_BEEF
+        w.writeU64 0x0102_0304_0506_0708
+        w.writeI32 (-777)
+        w.writeF32 3.25
+        w.writeVec3 [1.5, -2.0, 4.75]
+        w.writeBytes "mosaic"
+
+        r = local (GNet/ByteReader R).init (w.data ())
+        /testing/expect. r.readU8 () == 42
+        /testing/expect. r.readU16 () == 12345
+        /testing/expect. r.readU32 () == 0xDEAD_BEEF
+        /testing/expect. r.readU64 () == 0x0102_0304_0506_0708
+        /testing/expect. r.readI32 () == -777
+        /testing/expect. r.readF32 () == 3.25
+        v = r.readVec3 ()
+        /testing/expect. v[0] == 1.5 and v[1] == -2.0 and v[2] == 4.75
+        s = r.readBytes 32
+        /testing/expect. /str/eql s "mosaic"
+        /testing/expect. r.isEof ()
+
+        ;; Reading past EOF fails cleanly rather than panicking.
+        failed = local false
+        _ = (r.readU8 ()) catch do
+            failed <- true
+            U8 0
+        /testing/expect. failed
+
+        ;; Reject fields larger than caller's `max_len`.
+        w2 = local (GNet/ByteWriter R).init ()
+        defer w2.deinit ()
+        w2.writeBytes "too-long-payload"
+        r2 = local (GNet/ByteReader R).init (w2.data ())
+        rejected = local false
+        _ = (r2.readBytes 4) catch do
+            rejected <- true
+            /mem/emptySlice R U8
+        /testing/expect. rejected
+
+test net_prediction_input_ring_and_snapshot_clock = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /host/Interop
+    /ctrl/Err
+].
+    withTestHeap fun R.
+        ;; Wrapping sequence comparisons.
+        /testing/expect. GNet/seqGreaterThan 2 1
+        /testing/expect. not GNet/seqGreaterThan 1 2
+        /testing/expect. not GNet/seqGreaterThan 5 5
+        /testing/expect. GNet/seqGreaterThan 0 0xFFFF_FFFF
+        /testing/expect. not GNet/seqGreaterThan 0xFFFF_FFFF 0
+
+        ;; Shortest-arc angle interpolation across +/-pi seam.
+        ang = GNet/lerpAngle 3.0 (-3.0) 0.5
+        /testing/expect. /math/abs ang > 3.1
+
+        ;; Snapshot clock cadence (`60 Hz` sim / `20 Hz` snapshots = every 3 ticks).
+        clk = GNet/SnapshotClock{ .sim_hz = 60, .snapshot_hz = 20, .interp_delay_ms = 100 }
+        /testing/expect. clk.snapshotIntervalTicks () == 3
+        /testing/expect. clk.shouldEmitSnapshot 0
+        /testing/expect. not clk.shouldEmitSnapshot 1
+        /testing/expect. clk.shouldEmitSnapshot 3
+        /testing/expect. /math/abs (clk.interpDelaySec () - 0.1) < 0.0001
+
+        ;; InputRing push, cap eviction, and ackThrough pruning.
+        ring = local (GNet/InputRing R U32).init 4
+        defer ring.deinit ()
+        ring.push 1 10
+        ring.push 2 20
+        ring.push 3 30
+        ring.push 4 40
+        ring.push 5 50
+        /testing/expect. ring.len () == 4
+        sl0 = ring.items ()
+        /testing/expect. sl0[0].seq == 2 and sl0[3].seq == 5
+
+        dropped = ring.ackThrough 3
+        /testing/expect. dropped == 2
+        /testing/expect. ring.len () == 2
+        sl1 = ring.items ()
+        /testing/expect. sl1[0].seq == 4 and sl1[1].seq == 5

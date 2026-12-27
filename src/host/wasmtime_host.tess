@@ -1866,6 +1866,117 @@ private cbNetUdpClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _n
             /net/hostNet 'C fun.
                 ne.udpClose (NetMod/PeerId (argU32 args 0)) 0
 
+private cbNetUdpListen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        sid = match hctx.net.
+            val ne => do
+                host = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                port = argU32 args 2
+                /net/hostNet 'C fun.
+                    ne.udpListen host port catch NetMod/ServerId.invalid
+            null => NetMod/ServerId.invalid
+        setResAt res 0 (WRT/valU32 (sid.raw ()))
+
+private cbNetUdpServerLocalPort : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        p = match hctx.net.
+            val ne => do
+                /net/hostNet 'C fun.
+                    ne.udpServerLocalPort (NetMod/ServerId (argU32 args 0))
+            null => U32 0
+        setResAt res 0 (WRT/valU32 p)
+
+private cbNetUdpServerPeerCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        c = match hctx.net.
+            val ne => ne.udpServerPeerCount (NetMod/ServerId (argU32 args 0))
+            null => U32 0
+        setResAt res 0 (WRT/valU32 c)
+
+private cbNetUdpServerPollEvent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.net.
+            val ne => ne.udpServerPollEvent (NetMod/ServerId (argU32 args 0))
+            null => U64 0
+        setResAt res 0 (WRT/valU64 v)
+
+private cbNetUdpServerSend : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                data = readCallerMem0 caller (argU32 args 4) (argU32 args 5)
+                /net/hostNet 'C fun.
+                    ne.udpServerSend
+                        (NetMod/ServerId (argU32 args 0))
+                        (NetMod/PeerId (argU32 args 1))
+                        (argU32 args 2)
+                        (argU32 args 3)
+                        data
+                        0
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetUdpServerBroadcast : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => do
+                data = readCallerMem0 caller (argU32 args 4) (argU32 args 5)
+                /net/hostNet 'C fun.
+                    ne.udpServerBroadcast
+                        (NetMod/ServerId (argU32 args 0))
+                        (NetMod/PeerId (argU32 args 1))
+                        (argU32 args 2)
+                        (argU32 args 3)
+                        data
+                        0
+            null => U32 0
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetUdpServerPeekLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => ne.udpServerPeekLen (NetMod/ServerId (argU32 args 0))
+            null => I32 (-1)
+        setResAt res 0 (WRT/valI32 n)
+
+private cbNetUdpServerPeekPeer : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        pid = match hctx.net.
+            val ne => ne.udpServerPeekPeer (NetMod/ServerId (argU32 args 0))
+            null => NetMod/PeerId.invalid
+        setResAt res 0 (WRT/valU32 (pid.raw ()))
+
+private cbNetUdpServerPeekChannel : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        c = match hctx.net.
+            val ne => ne.udpServerPeekChannel (NetMod/ServerId (argU32 args 0))
+            null => U32 0
+        setResAt res 0 (WRT/valU32 c)
+
+private cbNetUdpServerPop : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => do
+                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                ne.udpServerPop (NetMod/ServerId (argU32 args 0)) dst
+            null => U32 0
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetUdpServerDisconnect : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                /net/hostNet 'C fun.
+                    ne.udpServerDisconnect (NetMod/ServerId (argU32 args 0)) (NetMod/PeerId (argU32 args 1)) 0
+            null => false
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetUdpServerClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.net is val ne.
+            /net/hostNet 'C fun.
+                ne.udpServerClose (NetMod/ServerId (argU32 args 0))
+
 private resolvePolicySpec = fun
     hctx: ptr 'C WasmHostContext
     mod_id: str $Rm
@@ -2114,10 +2225,12 @@ public configureGroutEnv = fun
     ;; "grout.net"
     when isCapPermitted policy "grout.net".
         n_1 = local [k_i32]
+        n_1_i64 = local [k_i64]
         n_2 = local [k_i32, k_i32]
         n_3 = local [k_i32, k_i32, k_i32]
         n_4 = local [k_i32, k_i32, k_i32, k_i32]
         n_5 = local [k_i32, k_i32, k_i32, k_i32, k_i32]
+        n_6 = local [k_i32, k_i32, k_i32, k_i32, k_i32, k_i32]
         n_7 = local [k_i32, k_i32, k_i32, k_i32, k_i32, k_i32, k_i32]
 
         env.provideFunc "grout.net" "httpRequest" n_7[..] n_1[..] cbNetHttpRequest env_p
@@ -2143,6 +2256,18 @@ public configureGroutEnv = fun
         env.provideFunc "grout.net" "udpRttMs" n_1[..] n_1[..] cbNetUdpRttMs env_p
         env.provideFunc "grout.net" "udpLossPermille" n_1[..] n_1[..] cbNetUdpLossPermille env_p
         env.provideFunc "grout.net" "udpClose" n_1[..] ek cbNetUdpClose env_p
+        env.provideFunc "grout.net" "udpListen" n_3[..] n_1[..] cbNetUdpListen env_p
+        env.provideFunc "grout.net" "udpServerLocalPort" n_1[..] n_1[..] cbNetUdpServerLocalPort env_p
+        env.provideFunc "grout.net" "udpServerPeerCount" n_1[..] n_1[..] cbNetUdpServerPeerCount env_p
+        env.provideFunc "grout.net" "udpServerPollEvent" n_1[..] n_1_i64[..] cbNetUdpServerPollEvent env_p
+        env.provideFunc "grout.net" "udpServerSend" n_6[..] n_1[..] cbNetUdpServerSend env_p
+        env.provideFunc "grout.net" "udpServerBroadcast" n_6[..] n_1[..] cbNetUdpServerBroadcast env_p
+        env.provideFunc "grout.net" "udpServerPeekLen" n_1[..] n_1[..] cbNetUdpServerPeekLen env_p
+        env.provideFunc "grout.net" "udpServerPeekPeer" n_1[..] n_1[..] cbNetUdpServerPeekPeer env_p
+        env.provideFunc "grout.net" "udpServerPeekChannel" n_1[..] n_1[..] cbNetUdpServerPeekChannel env_p
+        env.provideFunc "grout.net" "udpServerPop" n_3[..] n_1[..] cbNetUdpServerPop env_p
+        env.provideFunc "grout.net" "udpServerDisconnect" n_2[..] n_1[..] cbNetUdpServerDisconnect env_p
+        env.provideFunc "grout.net" "udpServerClose" n_1[..] ek cbNetUdpServerClose env_p
 
     ;; Optional Layer 3 engine capabilities (e.g. Mosaic's `"mosaic.render"`).
     when hctx.extra_env_fn is val hook_fn.

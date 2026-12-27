@@ -1,0 +1,270 @@
+;;; Transport-agnostic Layer 2 multiplayer server abstraction (`/grout/net/server`).
+;;;
+;;; Wraps `UdpChannelServer` behind a uniform event-driven `NetServer R` contract so game
+;;; servers (such as `mosaic/Server`) stay decoupled from the underlying wire transport and can
+;;; add WebSocket or dual-transport listeners without changing gameplay code.
+
+net = /net
+ty = ~/net/types
+ch = ~/net/channel
+
+;;; Unified event popped from a `NetServer R` combining peer lifecycle transitions and channel payloads.
+public ServerEvent = fun R: Region -> Type.
+    newtype union [/attr/tagged] {
+        ;;; A new peer completed handshake and joined the server.
+        .peer_connected: ty/PeerId
+        ;;; A peer disconnected cleanly or was kicked by the server.
+        .peer_disconnected: ty/PeerId
+        ;;; A peer timed out without heartbeats or traffic.
+        .peer_timed_out: ty/PeerId
+        ;;; An inbound channel message arrived from a peer.
+        .message: ty/ChannelMessage R
+    } with
+        ;;; Release any heap payload owned by a `.message` event.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+        ].
+            match self.*.
+                .message m => do
+                    ml = local m
+                    ml.deinit ()
+                    self.* <- .peer_disconnected ty/PeerId.invalid
+                _ => ()
+
+;;; Active transport kind backing a `NetServer R` (extensible to WebSocket or dual transports).
+public NetTransportKind = newtype enum {
+    ;;; Reliable/unreliable UDP game channel server transport.
+    .udp
+} with
+    instance /ops/Eq Self.
+        eq = fun a, b.
+            match a.
+                .udp => match b.
+                    .udp => true
+
+;;; Transport-agnostic multiplayer server managing connected peers, lifecycle events, and channel I/O.
+public NetServer = fun R: Region -> Type.
+    newtype struct {
+        ;;; Active transport kind.
+        .kind: NetTransportKind = .udp
+        ;;; Underlying UDP channel server transport when `.kind == .udp`.
+        .udp: opt (ch/UdpChannelServer R) = null
+    } with
+        ;;; Bind a new UDP-backed `NetServer R` on `bind_addr`.
+        bindUdp = fun
+            bind_addr: net/SocketAddr
+            cfg: ty/ServerConfig = ty/ServerConfig{}
+        -> Self with [
+            net/Net R
+            /ctrl/Err
+        ].
+            srv = (ch/UdpChannelServer R).bindWithConfig bind_addr cfg
+            Self{ .kind = .udp, .udp = srv }
+
+        ;;; Bind a new UDP-backed `NetServer R` on `(host, port)` (`"0.0.0.0"` / `"127.0.0.1"`, `port = 0` for ephemeral).
+        bindUdpHostPort = fun
+            host: str $Rh
+            port: U16
+            cfg: ty/ServerConfig = ty/ServerConfig{}
+        -> Self with [
+            /mem/Read Rh
+            net/Net R
+            /ctrl/Err
+        ].
+            ip = net/IpAddr.parse host orelse /ctrl/fail 'InvalidAddress "invalid server bind IP address"
+            bindUdp net/SocketAddr{ .ip = ip, .port = port } cfg
+
+        ;;; Release all active peer sessions and close the underlying transport socket.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            when self.udp is val u.
+                ul = local u
+                ul.deinit ()
+                self.udp <- null
+
+        ;;; Return the server's bound local socket address.
+        localAddr = fun self: ptr $Rs Self -> net/SocketAddr with [
+            /mem/Read Rs
+            net/Net R
+            /ctrl/Err
+        ].
+            u = self.udp orelse /ctrl/fail 'InvalidState "NetServer is closed"
+            ul = local u
+            ul.localAddr ()
+
+        ;;; Return the bound local UDP/TCP port.
+        localPort = fun self: ptr $Rs Self -> U16 with [
+            /mem/Read Rs
+            net/Net R
+            /ctrl/Err
+        ].
+            (self.localAddr ()).port
+
+        ;;; Return the configured maximum peer limit.
+        maxPeers = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs].
+            match self.udp.
+                val u => u.max_peers
+                null => 0
+
+        ;;; Return the number of currently connected peers.
+        connectedCount = fun self: ptr $Rs Self -> USize with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            match self.udp.
+                val u => do
+                    ul = local u
+                    ul.connectedCount ()
+                null => 0
+
+        ;;; Return `true` when `peer_id` is currently connected.
+        isConnected = fun self: ptr $Rs Self, peer_id: ty/PeerId -> Bool with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            match self.udp.
+                val u => do
+                    ul = local u
+                    ul.isConnected peer_id
+                null => false
+
+        ;;; Return live RTT and packet telemetry for `peer_id`, or `null` if unknown.
+        peerStats = fun self: ptr $Rs Self, peer_id: ty/PeerId -> opt ty/PeerStats with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            match self.udp.
+                val u => do
+                    ul = local u
+                    ul.peerStats peer_id
+                null => null
+
+        ;;; Return the remote socket address of `peer_id`, or `null` if unknown.
+        peerAddr = fun self: ptr $Rs Self, peer_id: ty/PeerId -> opt net/SocketAddr with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            match self.udp.
+                val u => do
+                    ul = local u
+                    ul.peerAddr peer_id
+                null => null
+
+        ;;; Advance non-blocking socket I/O, handshakes, retransmits, heartbeats, and idle timeouts at `now_ms`.
+        tick = fun self: ptr $Rs Self, now_ms: U64 -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /ctrl/Err
+        ].
+            when self.udp is val u.
+                ul = local u
+                ul.tick now_ms
+                self.udp <- ul
+
+        ;;; Pop the next lifecycle transition or inbound message event, or `null` if none are queued.
+        pollEvent = fun self: ptr $Rs Self -> opt (ServerEvent R) with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+        ].
+            when self.udp is val u.
+                ul = local u
+                ev_opt = ul.pollEvent ()
+                when ev_opt is val pev.
+                    self.udp <- ul
+                    return match pev.kind.
+                        .connected => .peer_connected pev.peer
+                        .disconnected => .peer_disconnected pev.peer
+                        .timed_out => .peer_timed_out pev.peer
+                msg_opt = ul.pollMessage ()
+                self.udp <- ul
+                when msg_opt is val msg.
+                    return .message msg
+            null
+
+        ;;; Send a payload to a single connected `peer_id` on `channel` with delivery `mode`.
+        sendTo = fun
+            self: ptr $Rs Self
+            peer_id: ty/PeerId
+            channel: U8
+            mode: ty/DeliveryMode
+            payload: str $Rp
+            now_ms: U64
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /ctrl/Err
+        ].
+            u = self.udp orelse /ctrl/fail 'InvalidState "NetServer is closed"
+            ul = local u
+            ul.sendTo peer_id channel mode payload now_ms
+            self.udp <- ul
+
+        ;;; Broadcast a payload to all connected peers, returning the count of peers sent to.
+        broadcast = fun
+            self: ptr $Rs Self
+            channel: U8
+            mode: ty/DeliveryMode
+            payload: str $Rp
+            now_ms: U64
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            match self.udp.
+                val u => do
+                    ul = local u
+                    n = ul.broadcast channel mode payload now_ms
+                    self.udp <- ul
+                    n
+                null => 0
+
+        ;;; Broadcast a payload to all connected peers except `exclude_peer`, returning the count sent to.
+        broadcastExcept = fun
+            self: ptr $Rs Self
+            exclude_peer: ty/PeerId
+            channel: U8
+            mode: ty/DeliveryMode
+            payload: str $Rp
+            now_ms: U64
+        -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            match self.udp.
+                val u => do
+                    ul = local u
+                    n = ul.broadcastExcept exclude_peer channel mode payload now_ms
+                    self.udp <- ul
+                    n
+                null => 0
+
+        ;;; Disconnect `peer_id` and enqueue a `.peer_disconnected` event.
+        disconnectPeer = fun self: ptr $Rs Self, peer_id: ty/PeerId, now_ms: U64 -> Bool with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            match self.udp.
+                val u => do
+                    ul = local u
+                    ok = ul.disconnectPeer peer_id now_ms
+                    self.udp <- ul
+                    ok
+                null => false

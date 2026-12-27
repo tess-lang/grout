@@ -33,6 +33,68 @@ public PeerId = newtype U32 with
     instance /ops/Eq Self.
         eq = fun a, b. U32 a == U32 b
 
+;;; Generational handle for a host-managed UDP game server listener (`0` is invalid).
+public ServerId = newtype U32 with
+    ;;; Invalid sentinel server handle.
+    invalid = Self 0
+    ;;; Return `true` when this handle is non-zero.
+    isValid = fun self: Self -> Bool. U32 self != 0
+    ;;; Return the raw 32-bit integer value.
+    raw = fun self: Self -> U32. U32 self
+    instance /ops/Eq Self.
+        eq = fun a, b. U32 a == U32 b
+
+;;; Canonical logical channel index for reliable control, join/leave, color, and chat messages.
+public channel_reliable_control : U8 = 0
+
+;;; Canonical logical channel index for unreliable-sequenced world state snapshots.
+public channel_unreliable_state : U8 = 1
+
+;;; Canonical logical channel index for unreliable-sequenced client movement inputs.
+public channel_unreliable_input : U8 = 2
+
+;;; Lifecycle transition kind emitted by a multiplayer server for a peer.
+public PeerEventKind = newtype enum {
+    ;;; Peer completed handshake and is ready for channel messages.
+    .connected
+    ;;; Peer disconnected cleanly via a disconnect packet or server kick.
+    .disconnected
+    ;;; Peer stopped responding and exceeded `idle_timeout_ms`.
+    .timed_out
+} with
+    ;;; Encode as a non-zero boundary ABI integer (`1=connected`, `2=disconnected`, `3=timed_out`).
+    toU32 = fun self: Self -> U32.
+        match self.
+            .connected => 1
+            .disconnected => 2
+            .timed_out => 3
+
+    ;;; Decode from a boundary ABI integer (`1..3`), or `null` if invalid/empty (`0`).
+    fromU32 = fun v: U32 -> opt Self.
+        if v == 1. val (Self .connected)
+        else if v == 2. val (Self .disconnected)
+        else if v == 3. val (Self .timed_out)
+        else null
+
+    instance /ops/Eq Self.
+        eq = fun a, b. a.toU32 () == b.toU32 ()
+
+;;; Peer lifecycle transition notification popped from a server listener.
+public PeerEvent = struct {
+    ;;; Peer handle affected by the lifecycle transition.
+    .peer: PeerId = PeerId.invalid
+    ;;; Kind of lifecycle transition that occurred.
+    .kind: PeerEventKind = .disconnected
+}
+
+;;; Configuration for multiplayer servers (`UdpChannelServer` and `NetServer`).
+public ServerConfig = struct {
+    ;;; Maximum simultaneously connected peers permitted by the server.
+    .max_peers: U32 = 32
+    ;;; Underlying UDP reliable/unreliable channel parameters.
+    .channel_cfg: ChannelConfig = {}
+}
+
 ;;; Delivery semantics for a message sent over a `/grout/net` UDP channel.
 public DeliveryMode = newtype enum {
     ;;; Fire-and-forget datagram; may be dropped or reordered.

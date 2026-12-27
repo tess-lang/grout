@@ -62,6 +62,31 @@ public GroutNet = effect [/attr/abi "grout.net"].
     ;;; Disconnect and release `peer`.
     udpClose : fun peer: ty/PeerId -> ()
 
+    ;;; Bind a policy-gated UDP game server listener on `(bind_host, port)`, returning `ServerId.invalid` if denied.
+    udpListen : fun bind_host: str $Rh, port: U32 -> ty/ServerId with [/mem/Read Rh]
+    ;;; Return the bound local port of `server`, or `0` if invalid.
+    udpServerLocalPort : fun server: ty/ServerId -> U32
+    ;;; Return the number of currently connected peers on `server`.
+    udpServerPeerCount : fun server: ty/ServerId -> U32
+    ;;; Pop the next peer lifecycle event on `server` packed as `(kind << 32) | peer_id`, or `0` if none.
+    udpServerPollEvent : fun server: ty/ServerId -> U64
+    ;;; Send a payload from `server` to `peer` on `channel` with delivery `mode`.
+    udpServerSend : fun server: ty/ServerId, peer: ty/PeerId, channel: U32, mode: U32, data: str $Rd -> Bool with [/mem/Read Rd]
+    ;;; Broadcast a payload from `server` to all connected peers except `exclude_peer` (`0` = all).
+    udpServerBroadcast : fun server: ty/ServerId, exclude_peer: ty/PeerId, channel: U32, mode: U32, data: str $Rd -> U32 with [/mem/Read Rd]
+    ;;; Return byte length of next queued inbound message on `server`, or `-1` if empty.
+    udpServerPeekLen : fun server: ty/ServerId -> I32
+    ;;; Return sender `PeerId` of the next queued inbound message on `server`.
+    udpServerPeekPeer : fun server: ty/ServerId -> ty/PeerId
+    ;;; Return logical channel index of the next queued inbound message on `server`.
+    udpServerPeekChannel : fun server: ty/ServerId -> U32
+    ;;; Pop the next queued inbound message on `server` into `dst`, returning bytes copied.
+    udpServerPop : fun server: ty/ServerId, dst: str $Rd -> U32 with [/mem/Write Rd]
+    ;;; Disconnect a peer from `server`.
+    udpServerDisconnect : fun server: ty/ServerId, peer: ty/PeerId -> Bool
+    ;;; Close and release `server`.
+    udpServerClose : fun server: ty/ServerId -> ()
+
 ;;; Ergonomic helper starting an HTTP `GET` request via `GroutNet`.
 public httpGet = fun url: str $Ru -> ty/HttpReqId with [GroutNet, /mem/Read Ru].
     GroutNet.httpRequest 0 url "" ""
@@ -83,6 +108,26 @@ public sendChannel = fun
     data: str $Rd
 -> Bool with [GroutNet, /mem/Read Rd].
     GroutNet.udpSend peer (U32 channel) (U32 (mode.toU8 ())) data
+
+;;; Ergonomic helper sending a typed `DeliveryMode` message from a bound server to a specific peer via `GroutNet`.
+public serverSend = fun
+    server: ty/ServerId
+    peer: ty/PeerId
+    channel: U8
+    mode: ty/DeliveryMode
+    data: str $Rd
+-> Bool with [GroutNet, /mem/Read Rd].
+    GroutNet.udpServerSend server peer (U32 channel) (U32 (mode.toU8 ())) data
+
+;;; Ergonomic helper broadcasting a typed `DeliveryMode` message from a bound server via `GroutNet`.
+public serverBroadcast = fun
+    server: ty/ServerId
+    exclude_peer: ty/PeerId
+    channel: U8
+    mode: ty/DeliveryMode
+    data: str $Rd
+-> U32 with [GroutNet, /mem/Read Rd].
+    GroutNet.udpServerBroadcast server exclude_peer (U32 channel) (U32 (mode.toU8 ())) data
 
 ;;; Discharge `GroutNet` directly against a host `NetEngine R`.
 public runWithNetEngine = fun
@@ -127,3 +172,16 @@ public runWithNetEngine = fun
         GroutNet.udpRttMs peer => engine.udpRttMs peer
         GroutNet.udpLossPermille peer => engine.udpLossPermille peer
         GroutNet.udpClose peer => engine.udpClose peer
+        GroutNet.udpListen host port => do
+            engine.udpListen host port catch ty/ServerId.invalid
+        GroutNet.udpServerLocalPort sid => engine.udpServerLocalPort sid
+        GroutNet.udpServerPeerCount sid => engine.udpServerPeerCount sid
+        GroutNet.udpServerPollEvent sid => engine.udpServerPollEvent sid
+        GroutNet.udpServerSend sid peer ch_id mode data => engine.udpServerSend sid peer ch_id mode data
+        GroutNet.udpServerBroadcast sid ex_peer ch_id mode data => engine.udpServerBroadcast sid ex_peer ch_id mode data
+        GroutNet.udpServerPeekLen sid => engine.udpServerPeekLen sid
+        GroutNet.udpServerPeekPeer sid => engine.udpServerPeekPeer sid
+        GroutNet.udpServerPeekChannel sid => engine.udpServerPeekChannel sid
+        GroutNet.udpServerPop sid dst => engine.udpServerPop sid dst
+        GroutNet.udpServerDisconnect sid peer => engine.udpServerDisconnect sid peer
+        GroutNet.udpServerClose sid => engine.udpServerClose sid

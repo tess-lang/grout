@@ -779,6 +779,10 @@ public UdpChannelPeer = fun R: Region -> Type.
         ;;; Return current handshake / connection state.
         state = fun self: ptr $Rs Self -> ty/PeerState with [/mem/Read Rs]. self.session.state
 
+        ;;; Return `true` when the 3-way handshake is complete and the peer is connected.
+        isConnected = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs].
+            self.session.state == .connected
+
         ;;; Return live RTT / packet-loss statistics.
         stats = fun self: ptr $Rs Self -> ty/PeerStats with [/mem/Read Rs]. self.session.stats
 
@@ -837,16 +841,29 @@ public UdpChannelServer = fun R: Region -> Type.
     newtype struct {
         .sock: net/UdpSocket R
         .cfg: ty/ChannelConfig = {}
+        .max_peers: U32 = 32
         .peers: /mem/ArrayList R (PeerSession R) = (/mem/ArrayList R (PeerSession R)).empty
+        .events: /mem/ArrayList R ty/PeerEvent = (/mem/ArrayList R ty/PeerEvent).empty
         .next_peer_id: U32 = 1
     } with
-        ;;; Bind a new UDP channel server on `bind_addr`.
-        bind = fun bind_addr: net/SocketAddr, cfg: ty/ChannelConfig = ty/ChannelConfig{} -> Self with [
+        ;;; Bind a new UDP channel server on `bind_addr` with optional `cfg` and `max_peers` cap.
+        bind = fun
+            bind_addr: net/SocketAddr
+            cfg: ty/ChannelConfig = ty/ChannelConfig{}
+            max_peers: U32 = 32
+        -> Self with [
             net/Net R
             /ctrl/Err
         ].
             sock = (net/UdpSocket R).bind bind_addr
-            Self{ .sock = sock, .cfg = cfg }
+            Self{ .sock = sock, .cfg = cfg, .max_peers = max_peers }
+
+        ;;; Bind a new UDP channel server using a `ServerConfig`.
+        bindWithConfig = fun bind_addr: net/SocketAddr, scfg: ty/ServerConfig = ty/ServerConfig{} -> Self with [
+            net/Net R
+            /ctrl/Err
+        ].
+            bind bind_addr scfg.channel_cfg scfg.max_peers
 
         ;;; Return the server's bound local socket address.
         localAddr = fun self: ptr $Rs Self -> net/SocketAddr with [
@@ -856,7 +873,7 @@ public UdpChannelServer = fun R: Region -> Type.
         ].
             self.sock.localAddr ()
 
-        ;;; Release all peer sessions and close the UDP socket.
+        ;;; Release all peer sessions, pending events, and close the UDP socket.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
             /mem/ReadWrite R
@@ -869,7 +886,11 @@ public UdpChannelServer = fun R: Region -> Type.
                 sl[i].deinit ()
                 i <- i + 1
             self.peers.deinit ()
+            self.events.deinit ()
             self.sock.close ()
+
+        ;;; Return the configured maximum number of simultaneously connected peers.
+        maxPeers = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs]. self.max_peers
 
         ;;; Return the number of currently connected peers.
         connectedCount = fun self: ptr $Rs Self -> USize with [/mem/Read Rs, /mem/Read R].
@@ -880,6 +901,44 @@ public UdpChannelServer = fun R: Region -> Type.
                 when sl[i].state == .connected. cnt <- cnt + 1
                 i <- i + 1
             cnt
+
+        ;;; Return `true` when `peer_id` is currently connected.
+        isConnected = fun self: ptr $Rs Self, peer_id: ty/PeerId -> Bool with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.peers.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].id == peer_id and sl[i].state == .connected. return true
+                i <- i + 1
+            false
+
+        ;;; Return live RTT and packet telemetry for `peer_id`, or `null` if unknown.
+        peerStats = fun self: ptr $Rs Self, peer_id: ty/PeerId -> opt ty/PeerStats with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.peers.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].id == peer_id and sl[i].state == .connected.
+                    return sl[i].stats
+                i <- i + 1
+            null
+
+        ;;; Return the remote socket address of `peer_id`, or `null` if unknown.
+        peerAddr = fun self: ptr $Rs Self, peer_id: ty/PeerId -> opt net/SocketAddr with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.peers.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].id == peer_id and sl[i].state == .connected.
+                    return sl[i].addr
+                i <- i + 1
+            null
 
         ;;; Send a message to a specific connected `peer_id`.
         sendTo = fun
@@ -906,7 +965,104 @@ public UdpChannelServer = fun R: Region -> Type.
                 i <- i + 1
             /ctrl/fail 'PeerNotFound "unknown or disconnected UDP peer"
 
-        ;;; Drain incoming UDP packets, complete stateless-cookie handshakes, and tick all active peers.
+        ;;; Broadcast a message to all connected peers, returning the count of peers sent to.
+        broadcast = fun
+            self: ptr $Rs Self
+            channel: U8
+            mode: ty/DeliveryMode
+            payload: str $Rp
+            now_ms: U64
+        -> U32 with [
+            /mem/Read Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            self.broadcastExcept ty/PeerId.invalid channel mode payload now_ms
+
+        ;;; Broadcast a message to all connected peers except `exclude_peer`, returning the count sent to.
+        broadcastExcept = fun
+            self: ptr $Rs Self
+            exclude_peer: ty/PeerId
+            channel: U8
+            mode: ty/DeliveryMode
+            payload: str $Rp
+            now_ms: U64
+        -> U32 with [
+            /mem/Read Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            sl = self.peers.slice ()
+            sent = local U32 0
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].state == .connected and sl[i].id != exclude_peer.
+                    ok = local true
+                    (sl[i].send (@self.sock) channel mode payload now_ms) catch do
+                        ok <- false
+                    when ok. sent <- sent + 1
+                i <- i + 1
+            sent
+
+        ;;; Politely disconnect `peer_id`, emit a `.disconnected` event, and return `true` if found.
+        disconnectPeer = fun
+            self: ptr $Rs Self
+            peer_id: ty/PeerId
+            now_ms: U64
+        -> Bool with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            sl = self.peers.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].id == peer_id and sl[i].state != .disconnected.
+                    sl[i].disconnect (@self.sock) now_ms
+                    (self.events.append ty/PeerEvent{ .peer = peer_id, .kind = .disconnected }) catch ()
+                    return true
+                i <- i + 1
+            false
+
+        ;;; Pop the next peer connect/disconnect/timeout lifecycle event, or `null` if none.
+        pollEvent = fun self: ptr $Rs Self -> opt ty/PeerEvent with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+        ].
+            when self.events.len () == 0. return null
+            sl = self.events.slice ()
+            ev = sl[0]
+            i = local USize 1
+            while i < sl.len.
+                sl[i - 1] <- sl[i]
+                i <- i + 1
+            _ = self.events.pop ()
+            ev
+
+        private pruneDisconnected = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            i = local USize 0
+            while i < self.peers.len ().
+                sl = self.peers.slice ()
+                ;; Preserve disconnected slots until any final queued messages are drained.
+                if sl[i].state == .disconnected and sl[i].inbox.len () == 0.
+                    sl[i].deinit ()
+                    last_idx = self.peers.len () - 1
+                    when i < last_idx.
+                        sl[i] <- sl[last_idx]
+                    _ = self.peers.pop ()
+                else
+                    i <- i + 1
+
+        ;;; Drain incoming UDP packets, complete stateless-cookie handshakes, emit lifecycle events, and tick all active peers.
         tick = fun self: ptr $Rs Self, now_ms: U64 -> () with [
             /mem/ReadWrite Rs
             /mem/ReadWrite R
@@ -914,8 +1070,15 @@ public UdpChannelServer = fun R: Region -> Type.
             net/Net R
             /ctrl/Err
         ].
+            self.pruneDisconnected ()
+
             buf = /mem/alloc R U8 2048
             defer /mem/free buf
+            ch_buf = /mem/alloc R U8 24
+            defer /mem/free ch_buf
+            acc_buf = /mem/alloc R U8 16
+            defer /mem/free acc_buf
+
             loop do
                 r_opt = self.sock.tryRecvFrom buf
                 r = r_opt orelse break
@@ -925,8 +1088,6 @@ public UdpChannelServer = fun R: Region -> Type.
 
                 when kind == PKT_HELLO.
                     cookie = computeCookie self.cfg.cookie_secret r.peer
-                    ch_buf = /mem/alloc R U8 24
-                    defer /mem/free ch_buf
                     writeHeader ch_buf PKT_CHALLENGE 0 0 0 0 0 0
                     /bits/writeBeU64 ch_buf HDR_LEN cookie
                     _ = (self.sock.trySendTo ch_buf r.peer) catch null
@@ -937,7 +1098,6 @@ public UdpChannelServer = fun R: Region -> Type.
                     got_cookie = /bits/readBeU64 pkt HDR_LEN
                     want_cookie = computeCookie self.cfg.cookie_secret r.peer
                     when got_cookie != want_cookie. continue
-                    ;; Check if peer already exists for `r.peer`.
                     sl = self.peers.slice ()
                     found = local false
                     fi = local USize 0
@@ -949,33 +1109,42 @@ public UdpChannelServer = fun R: Region -> Type.
                             break
                         fi <- fi + 1
                     unless found.
+                        when self.max_peers > 0 and self.connectedCount () >= USize self.max_peers.
+                            continue
                         pid = ty/PeerId self.next_peer_id
                         self.next_peer_id <- self.next_peer_id + 1
                         sess = local (PeerSession R).init pid r.peer self.cfg now_ms
                         sess.state <- .connected
                         self.peers.append sess
-                    acc_buf = /mem/alloc R U8 16
-                    defer /mem/free acc_buf
+                        self.events.append ty/PeerEvent{ .peer = pid, .kind = .connected }
                     writeHeader acc_buf PKT_ACCEPT 0 0 0 0 0 0
                     _ = (self.sock.trySendTo acc_buf r.peer) catch null
                     continue
 
-                ;; Route normal packets to the matching peer session.
+                ;; Route normal packets to the matching peer session and record explicit disconnects.
                 sl2 = self.peers.slice ()
                 pi = local USize 0
                 while pi < sl2.len.
                     when sl2[pi].addr == r.peer and sl2[pi].state != .disconnected.
+                        prev_state = sl2[pi].state
+                        pid = sl2[pi].id
                         sl2[pi].onPacket (@self.sock) pkt now_ms
+                        when prev_state == .connected and sl2[pi].state == .disconnected.
+                            self.events.append ty/PeerEvent{ .peer = pid, .kind = .disconnected }
                         break
                     pi <- pi + 1
 
             sl3 = self.peers.slice ()
             ti = local USize 0
             while ti < sl3.len.
+                prev_state = sl3[ti].state
+                pid = sl3[ti].id
                 sl3[ti].tick (@self.sock) false now_ms
+                when prev_state == .connected and sl3[ti].state == .disconnected.
+                    self.events.append ty/PeerEvent{ .peer = pid, .kind = .timed_out }
                 ti <- ti + 1
 
-        ;;; Pop the next received message from any connected peer, or `null` if none are queued.
+        ;;; Pop the next received message from any connected or draining peer, or `null` if none are queued.
         pollMessage = fun self: ptr $Rs Self -> opt (ty/ChannelMessage R) with [
             /mem/Read Rs
             /mem/ReadWrite R

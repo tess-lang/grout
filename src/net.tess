@@ -1,21 +1,31 @@
 ;;; Portable Layer 2 networking subsystem (`/grout/net`): capability-sandboxed `"grout.net"`
-;;; HTTP/WebSocket/UDP boundary effect, `NetPolicy` SSRF guard, and reliable/unreliable UDP game channels.
+;;; HTTP/WebSocket/UDP boundary effect, `NetPolicy` SSRF/listen guard, reliable/unreliable UDP
+;;; game channels, transport-agnostic `NetServer`, and binary codec/prediction helpers.
 
 public types = ~/net/types
 public policy = ~/net/policy
 public channel = ~/net/channel
+public server = ~/net/server
+public codec = ~/net/codec
 public engine = ~/net/engine
 public contract = ~/net/contract
 
 public HttpReqId = types/HttpReqId
 public WsId = types/WsId
 public PeerId = types/PeerId
+public ServerId = types/ServerId
+public channel_reliable_control = types/channel_reliable_control
+public channel_unreliable_state = types/channel_unreliable_state
+public channel_unreliable_input = types/channel_unreliable_input
 public DeliveryMode = types/DeliveryMode
 public HttpPollStatus = types/HttpPollStatus
 public WsState = types/WsState
 public PeerState = types/PeerState
+public PeerEventKind = types/PeerEventKind
+public PeerEvent = types/PeerEvent
 public PeerStats = types/PeerStats
 public ChannelConfig = types/ChannelConfig
+public ServerConfig = types/ServerConfig
 public ChannelMessage = types/ChannelMessage
 
 public hostMatchesPattern = policy/hostMatchesPattern
@@ -25,10 +35,25 @@ public PeerSession = channel/PeerSession
 public UdpChannelPeer = channel/UdpChannelPeer
 public UdpChannelServer = channel/UdpChannelServer
 
+public ServerEvent = server/ServerEvent
+public NetTransportKind = server/NetTransportKind
+public NetServer = server/NetServer
+
+public NetTick = codec/NetTick
+public seqGreaterThan = codec/seqGreaterThan
+public lerpAngle = codec/lerpAngle
+public ByteWriter = codec/ByteWriter
+public ByteReader = codec/ByteReader
+public InputEntry = codec/InputEntry
+public InputRing = codec/InputRing
+public SnapshotClock = codec/SnapshotClock
+
 public NetEngine = engine/NetEngine
 
 public GroutNet = contract/GroutNet
 public httpGet = contract/httpGet
 public httpPost = contract/httpPost
 public sendChannel = contract/sendChannel
+public serverSend = contract/serverSend
+public serverBroadcast = contract/serverBroadcast
 public runWithNetEngine = contract/runWithNetEngine

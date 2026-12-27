@@ -41,6 +41,15 @@ private UdpPeerSlot = fun R: Region -> Type.
         .inbox: /mem/ArrayList R (ty/ChannelMessage R) = (/mem/ArrayList R (ty/ChannelMessage R)).empty
     }
 
+private UdpServerSlot = fun R: Region -> Type.
+    struct {
+        .active: Bool = false
+        .id: ty/ServerId = ty/ServerId.invalid
+        .server: opt (ch/UdpChannelServer R) = null
+        .events: /mem/ArrayList R ty/PeerEvent = (/mem/ArrayList R ty/PeerEvent).empty
+        .inbox: /mem/ArrayList R (ty/ChannelMessage R) = (/mem/ArrayList R (ty/ChannelMessage R)).empty
+    }
+
 private methodFromU32 = fun m: U32 -> http/Method.
     if m == 1. .post
     else if m == 2. .put
@@ -90,9 +99,12 @@ public NetEngine = fun R: Region -> Type.
         .http_slots: /mem/ArrayList R (HttpSlot R) = (/mem/ArrayList R (HttpSlot R)).empty
         .ws_slots: /mem/ArrayList R (WsSlot R) = (/mem/ArrayList R (WsSlot R)).empty
         .udp_slots: /mem/ArrayList R (UdpPeerSlot R) = (/mem/ArrayList R (UdpPeerSlot R)).empty
+        .udp_server_slots: /mem/ArrayList R (UdpServerSlot R) = (/mem/ArrayList R (UdpServerSlot R)).empty
+        .last_now_ms: U64 = 0
         .next_http_id: U32 = 1
         .next_ws_id: U32 = 1
         .next_peer_id: U32 = 1
+        .next_server_id: U32 = 1
     } with
         ;;; Initialize a `NetEngine R` with `policy` (transfers ownership of `policy` into the engine).
         init = fun policy: pol/NetPolicy R, channel_cfg: ty/ChannelConfig = ty/ChannelConfig{} -> Self.
@@ -152,6 +164,23 @@ public NetEngine = fun R: Region -> Type.
                 ui <- ui + 1
             self.udp_slots.deinit ()
 
+            ssl = self.udp_server_slots.slice ()
+            si = local USize 0
+            while si < ssl.len.
+                when ssl[si].server is val s.
+                    srv = local s
+                    srv.deinit ()
+                    ssl[si].server <- null
+                ssl[si].events.deinit ()
+                sisl = ssl[si].inbox.slice ()
+                sii = local USize 0
+                while sii < sisl.len.
+                    sisl[sii].deinit ()
+                    sii <- sii + 1
+                ssl[si].inbox.deinit ()
+                si <- si + 1
+            self.udp_server_slots.deinit ()
+
             self.http_client.deinit ()
             self.policy.deinit ()
 
@@ -175,6 +204,18 @@ public NetEngine = fun R: Region -> Type.
 
         private activeUdpCount = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs, /mem/Read R].
             sl = self.udp_slots.slice ()
+            n = local U32 0
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active. n <- n + 1
+                i <- i + 1
+            n
+
+        private activeUdpServerCount = fun self: ptr $Rs Self -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_server_slots.slice ()
             n = local U32 0
             i = local USize 0
             while i < sl.len.
@@ -512,28 +553,34 @@ public NetEngine = fun R: Region -> Type.
             p16 = /instr/castWrap U16 port
             when self.activeUdpCount () >= self.policy.max_udp_peers. return ty/PeerId.invalid
             unless self.policy.checkUdpEndpoint host p16. return ty/PeerId.invalid
-            addrs_opt : opt (/mem/ArrayList R net/IpAddr) = (net/resolveHost R host) catch null
-            addrs = local addrs_opt orelse return ty/PeerId.invalid
-            defer addrs.deinit ()
-            asl = addrs.slice ()
-            when asl.len == 0. return ty/PeerId.invalid
-            unless self.policy.checkResolvedIp asl[0]. return ty/PeerId.invalid
+            resolved_ip = match net/IpAddr.parse host.
+                val lit_ip => lit_ip
+                null => do
+                    addrs_opt : opt (/mem/ArrayList R net/IpAddr) = (net/resolveHost R host) catch null
+                    addrs = local addrs_opt orelse return ty/PeerId.invalid
+                    defer addrs.deinit ()
+                    asl = addrs.slice ()
+                    when asl.len == 0. return ty/PeerId.invalid
+                    asl[0]
+            unless self.policy.checkResolvedIp resolved_ip. return ty/PeerId.invalid
 
-            sa = net/SocketAddr{ .ip = asl[0], .port = p16 }
-            peer_opt : opt (ch/UdpChannelPeer R) = ((ch/UdpChannelPeer R).connect sa self.channel_cfg now_ms) catch null
+            sa = net/SocketAddr{ .ip = resolved_ip, .port = p16 }
+            eff_now = if now_ms == 0. self.last_now_ms else now_ms
+            peer_opt : opt (ch/UdpChannelPeer R) = ((ch/UdpChannelPeer R).connect sa self.channel_cfg eff_now) catch null
             peer = peer_opt orelse return ty/PeerId.invalid
             pid = ty/PeerId self.next_peer_id
             self.next_peer_id <- self.next_peer_id + 1
             self.udp_slots.append (UdpPeerSlot R){ .active = true, .id = pid, .peer = peer }
             pid
 
-        ;;; Drive timers and receive queues for all connected UDP peers at `now_ms`.
+        ;;; Drive timers and receive queues for all connected UDP peers and bound UDP servers at `now_ms`.
         tick = fun self: ptr $Rs Self, now_ms: U64 -> () with [
-            /mem/Read Rs
+            /mem/ReadWrite Rs
             /mem/ReadWrite R
             /mem/Alloc R
             net/Net R
         ].
+            self.last_now_ms <- now_ms
             sl = self.udp_slots.slice ()
             i = local USize 0
             while i < sl.len.
@@ -549,6 +596,26 @@ public NetEngine = fun R: Region -> Type.
                             break
                     sl[i].peer <- pl
                 i <- i + 1
+
+            ssl = self.udp_server_slots.slice ()
+            si = local USize 0
+            while si < ssl.len.
+                when ssl[si].active, ssl[si].server is val s.
+                    srv = local s
+                    (srv.tick now_ms) catch ()
+                    loop do
+                        ev_opt = srv.pollEvent ()
+                        ev = ev_opt orelse break
+                        (ssl[si].events.append ev) catch break
+                    loop do
+                        m_opt = srv.pollMessage ()
+                        m = m_opt orelse break
+                        (ssl[si].inbox.append m) catch do
+                            ml = local m
+                            ml.deinit ()
+                            break
+                    ssl[si].server <- srv
+                si <- si + 1
 
         ;;; Return connection state (`PeerState.toU32`) of `peer_id`.
         udpState = fun self: ptr $Rs Self, peer_id: ty/PeerId -> U32 with [
@@ -579,13 +646,14 @@ public NetEngine = fun R: Region -> Type.
             net/Net R
         ].
             when data.len > self.policy.max_message_bytes. return false
+            eff_now = if now_ms == 0. self.last_now_ms else now_ms
             sl = self.udp_slots.slice ()
             i = local USize 0
             while i < sl.len.
                 when sl[i].active and sl[i].id == peer_id, sl[i].peer is val p.
                     pl = local p
                     ok = local true
-                    (pl.send (/instr/castWrap U8 channel) (ty/DeliveryMode.fromU8 (/instr/castWrap U8 mode)) data now_ms) catch do
+                    (pl.send (/instr/castWrap U8 channel) (ty/DeliveryMode.fromU8 (/instr/castWrap U8 mode)) data eff_now) catch do
                         ok <- false
                     sl[i].peer <- pl
                     return ok
@@ -678,15 +746,270 @@ public NetEngine = fun R: Region -> Type.
             /mem/Alloc R
             net/Net R
         ].
+            eff_now = if now_ms == 0. self.last_now_ms else now_ms
             sl = self.udp_slots.slice ()
             i = local USize 0
             while i < sl.len.
                 when sl[i].active and sl[i].id == peer_id.
                     when sl[i].peer is val p.
                         pl = local p
-                        pl.disconnect now_ms
+                        pl.disconnect eff_now
                         pl.deinit ()
                         sl[i].peer <- null
+                    sl[i].active <- false
+                    return
+                i <- i + 1
+
+        ;;; Bind a new UDP game server listener on `(bind_host, port)` subject to `NetPolicy`.
+        udpListen = fun self: ptr $Rs Self, bind_host: str $Rh, port: U32 -> ty/ServerId with [
+            /mem/ReadWrite Rs
+            /mem/Read Rh
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /ctrl/Err
+        ].
+            when port > 65535. return ty/ServerId.invalid
+            p16 = /instr/castWrap U16 port
+            when self.activeUdpServerCount () >= self.policy.max_udp_servers. return ty/ServerId.invalid
+            unless self.policy.checkUdpListen bind_host p16. return ty/ServerId.invalid
+            ip = net/IpAddr.parse bind_host orelse return ty/ServerId.invalid
+            sa = net/SocketAddr{ .ip = ip, .port = p16 }
+            srv_opt : opt (ch/UdpChannelServer R) = ((ch/UdpChannelServer R).bind sa self.channel_cfg self.policy.max_peers_per_server) catch null
+            srv = srv_opt orelse return ty/ServerId.invalid
+            sid = ty/ServerId self.next_server_id
+            self.next_server_id <- self.next_server_id + 1
+            self.udp_server_slots.append (UdpServerSlot R){ .active = true, .id = sid, .server = srv }
+            sid
+
+        ;;; Return the bound local UDP port of `server_id`, or `0` if invalid.
+        udpServerLocalPort = fun self: ptr $Rs Self, server_id: ty/ServerId -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+            net/Net R
+        ].
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id, sl[i].server is val s.
+                    srv = local s
+                    la_opt : opt net/SocketAddr = (srv.localAddr ()) catch null
+                    when la_opt is val la. return U32 la.port
+                    return 0
+                i <- i + 1
+            0
+
+        ;;; Return the number of currently connected peers on `server_id`.
+        udpServerPeerCount = fun self: ptr $Rs Self, server_id: ty/ServerId -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id, sl[i].server is val s.
+                    srv = local s
+                    return /instr/castWrap U32 (srv.connectedCount ())
+                i <- i + 1
+            0
+
+        ;;; Pop the next peer lifecycle event on `server_id` packed as `(kind << 32) | peer_id`, or `0` if none.
+        udpServerPollEvent = fun self: ptr $Rs Self, server_id: ty/ServerId -> U64 with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+        ].
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id.
+                    when sl[i].events.len () == 0. return 0
+                    esl = sl[i].events.slice ()
+                    ev = esl[0]
+                    k = local USize 1
+                    while k < esl.len.
+                        esl[k - 1] <- esl[k]
+                        k <- k + 1
+                    _ = sl[i].events.pop ()
+                    return (U64 (ev.kind.toU32 ()) bshl 32) bor U64 (ev.peer.raw ())
+                i <- i + 1
+            0
+
+        ;;; Send a payload from `server_id` to `peer_id` on `channel` with delivery `mode`.
+        udpServerSend = fun
+            self: ptr $Rs Self
+            server_id: ty/ServerId
+            peer_id: ty/PeerId
+            channel: U32
+            mode: U32
+            data: str $Rd
+            now_ms: U64 = 0
+        -> Bool with [
+            /mem/Read Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            when data.len > self.policy.max_message_bytes. return false
+            eff_now = if now_ms == 0. self.last_now_ms else now_ms
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id, sl[i].server is val s.
+                    srv = local s
+                    ok = local true
+                    (srv.sendTo peer_id (/instr/castWrap U8 channel) (ty/DeliveryMode.fromU8 (/instr/castWrap U8 mode)) data eff_now) catch do
+                        ok <- false
+                    sl[i].server <- srv
+                    return ok
+                i <- i + 1
+            false
+
+        ;;; Broadcast a payload from `server_id` to all connected peers except `exclude_peer` (`0` = send to all).
+        udpServerBroadcast = fun
+            self: ptr $Rs Self
+            server_id: ty/ServerId
+            exclude_peer: ty/PeerId
+            channel: U32
+            mode: U32
+            data: str $Rd
+            now_ms: U64 = 0
+        -> U32 with [
+            /mem/Read Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            when data.len > self.policy.max_message_bytes. return 0
+            eff_now = if now_ms == 0. self.last_now_ms else now_ms
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id, sl[i].server is val s.
+                    srv = local s
+                    n = srv.broadcastExcept exclude_peer (/instr/castWrap U8 channel) (ty/DeliveryMode.fromU8 (/instr/castWrap U8 mode)) data eff_now
+                    sl[i].server <- srv
+                    return n
+                i <- i + 1
+            0
+
+        ;;; Return byte length of next queued inbound message on `server_id`, or `-1` if empty.
+        udpServerPeekLen = fun self: ptr $Rs Self, server_id: ty/ServerId -> I32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id.
+                    when sl[i].inbox.len () == 0. return -1
+                    return /instr/castWrap I32 ((sl[i].inbox.slice ())[0].payload.len ())
+                i <- i + 1
+            -1
+
+        ;;; Return the sender `PeerId` of the front queued message on `server_id`.
+        udpServerPeekPeer = fun self: ptr $Rs Self, server_id: ty/ServerId -> ty/PeerId with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id and sl[i].inbox.len () > 0.
+                    return (sl[i].inbox.slice ())[0].peer
+                i <- i + 1
+            ty/PeerId.invalid
+
+        ;;; Return the channel index of the front queued message on `server_id`.
+        udpServerPeekChannel = fun self: ptr $Rs Self, server_id: ty/ServerId -> U32 with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id and sl[i].inbox.len () > 0.
+                    return U32 ((sl[i].inbox.slice ())[0].channel)
+                i <- i + 1
+            0
+
+        ;;; Pop the front queued message on `server_id` into `dst`, returning bytes written.
+        udpServerPop = fun self: ptr $Rs Self, server_id: ty/ServerId, dst: str $Rd -> U32 with [
+            /mem/Read Rs
+            /mem/Write Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id and sl[i].inbox.len () > 0.
+                    isl = sl[i].inbox.slice ()
+                    m = local isl[0]
+                    k = local USize 1
+                    while k < isl.len.
+                        isl[k - 1] <- isl[k]
+                        k <- k + 1
+                    _ = sl[i].inbox.pop ()
+                    d = m.payload.slice ()
+                    take = /math/min d.len dst.len
+                    when take > 0. /mem/move dst[0 ..< take] d[0 ..< take]
+                    m.deinit ()
+                    return /instr/castWrap U32 take
+                i <- i + 1
+            0
+
+        ;;; Disconnect a connected `peer_id` from `server_id`.
+        udpServerDisconnect = fun
+            self: ptr $Rs Self
+            server_id: ty/ServerId
+            peer_id: ty/PeerId
+            now_ms: U64 = 0
+        -> Bool with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            eff_now = if now_ms == 0. self.last_now_ms else now_ms
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id, sl[i].server is val s.
+                    srv = local s
+                    ok = srv.disconnectPeer peer_id eff_now
+                    loop do
+                        ev_opt = srv.pollEvent ()
+                        ev = ev_opt orelse break
+                        (sl[i].events.append ev) catch break
+                    sl[i].server <- srv
+                    return ok
+                i <- i + 1
+            false
+
+        ;;; Close and release UDP server listener `server_id`.
+        udpServerClose = fun self: ptr $Rs Self, server_id: ty/ServerId -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+        ].
+            sl = self.udp_server_slots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when sl[i].active and sl[i].id == server_id.
+                    when sl[i].server is val s.
+                        srv = local s
+                        srv.deinit ()
+                        sl[i].server <- null
+                    sl[i].events.clear ()
+                    isl = sl[i].inbox.slice ()
+                    ii = local USize 0
+                    while ii < isl.len.
+                        isl[ii].deinit ()
+                        ii <- ii + 1
+                    sl[i].inbox.clear ()
                     sl[i].active <- false
                     return
                 i <- i + 1
