@@ -124,10 +124,13 @@ public AssetBytes = fun RM: Region -> Type.
         ].
             n = self.len ()
             /ctrl/assert 'BufferTooSmall (dst.len >= n). "destination buffer smaller than asset byte length"
+
             when n == 0. return 0
+
             match self.
                 .embedded s => /mem/move dst[0 ..< n] s
                 .owned s => /mem/move dst[0 ..< n] s
+
             n
 
 ;;; Zero-copy typed asset reference pointing into either `'Constant` or `RM`.
@@ -162,57 +165,6 @@ public AssetRef = fun RM: Region, T: Type -> Type.
                 .embedded _ => null
                 .owned p => p
 
-private AlignedBlock16 = struct [/attr/align 16] {
-    .bytes: array 16 U8 = [U8 0] ** 16
-}
-
-private allocAlignedCopy = fun
-    RM: Region
-    src: str $Rs
--> ptr RM slice AlignedBlock16 with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-    n_blocks : USize = if src.len == 0. 1 else (src.len + 15) / 16
-    blocks = /mem/alloc RM AlignedBlock16 n_blocks
-    when src.len > 0.
-        dst_raw = /unsafe/eraseAction do
-            b : ptr RM buffer U8 = /refl/bitCast blocks.ptr
-            b[0 ..< src.len]
-        /mem/move dst_raw src
-    blocks
-
-private blocksAsByteSlice = fun
-    blocks: ptr $RM slice AlignedBlock16
-    byte_len: USize
--> str RM.
-    when byte_len == 0. return /mem/emptySlice RM U8
-    /unsafe/eraseAction do
-        b : ptr RM buffer U8 = /refl/bitCast blocks.ptr
-        b[0 ..< byte_len]
-
-private MountSlot = fun RM: Region -> Type.
-    OwnedStr = /mem/ArrayList RM U8
-    struct {
-        .id: MountId = MountId.invalid
-        .name: OwnedStr = OwnedStr.empty
-        .kind: MountKind = .embedded_pack
-        .priority: I32 = 0
-        .order: U64 = 0
-        .generation: U32 = 1
-        .active: Bool = false
-        .owned_blocks: ptr RM slice AlignedBlock16 = /mem/emptySlice RM AlignedBlock16
-        .byte_len: USize = 0
-        .embedded_pack: opt (/asset/PackView 'Constant) = null
-        .owned_pack: opt (/asset/PackView RM) = null
-        .embedded_blob: str 'Constant = /mem/emptySlice 'Constant U8
-        .embedded_typed_ptr: opt ptr 'Constant Opaque = null
-        .owned_blob: str RM = /mem/emptySlice RM U8
-        .blob_path: OwnedStr = OwnedStr.empty
-        .blob_id: /asset/AssetId = /asset/AssetId.invalid
-        .blob_is_typed: Bool = false
-        .blob_layout_hash: U64 = 0
-        .blob_root_size: U32 = 0
-        .blob_align: U32 = 1
-    }
-
 ;;; Layer 2 `AssetServer` resource mounting `.tesspack` bundles and blobs in `RM`.
 public AssetServer = fun RM: Region -> Type.
     Slot = MountSlot RM
@@ -242,67 +194,22 @@ public AssetServer = fun RM: Region -> Type.
         ].
             n = self.mounts.len ()
             i = local USize 0
+
             while i < n.
                 sp = self.mounts.getPtr i catch unreachable
+
                 when sp.owned_blocks.len > 0.
                     /mem/free sp.owned_blocks
                     sp.owned_blocks <- /mem/emptySlice RM AlignedBlock16
+
                 sp.name.deinit ()
                 sp.blob_path.deinit ()
                 i <- i + 1
+
             self.mounts.deinit ()
             self.by_id.deinit ()
             self.asset_gens.deinit ()
             self.events.deinit ()
-
-        private bumpAssetGen = fun self: ptr $R Self, id: /asset/AssetId -> U32
-            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-                cur = self.asset_gens.get id orelse U32 0
-                next = cur + 1
-                self.asset_gens.put id next
-                next
-
-        private bumpEmbeddedPackGens = fun self: ptr $R Self, pv: /asset/PackView 'Constant -> ()
-            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-                n = pv.entryCount ()
-                i = local USize 0
-                while i < n.
-                    ent = pv.entryAt i
-                    _ = self.bumpAssetGen ent.path_hash
-                    i <- i + 1
-
-        private bumpOwnedPackGens = fun self: ptr $R Self, pv: /asset/PackView RM -> ()
-            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-                n = pv.entryCount ()
-                i = local USize 0
-                while i < n.
-                    ent = pv.entryAt i
-                    _ = self.bumpAssetGen ent.path_hash
-                    i <- i + 1
-
-        private pushEvent = fun
-            self: ptr $R Self
-            kind: AssetEventKind
-            mount_id: MountId
-            asset_id: /asset/AssetId
-            gen: U32
-        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-            self.events.append AssetEvent{
-                .kind = kind
-                .mount_id = mount_id
-                .asset_id = asset_id
-                .generation = gen
-            }
-
-        private allocMountId = fun self: ptr $R Self -> MountId with [/mem/ReadWrite R].
-            mid = MountId self.next_mount_id
-            self.next_mount_id <- self.next_mount_id + 1
-            mid
-
-        private nextMountOrder = fun self: ptr $R Self -> U64 with [/mem/ReadWrite R].
-            ord = self.next_order
-            self.next_order <- self.next_order + 1
-            ord
 
         ;;; Mount a pre-opened `'Constant` `/asset/PackView` (e.g., from `/comptime/embedAsset`).
         mountEmbeddedPack = fun
@@ -320,8 +227,10 @@ public AssetServer = fun RM: Region -> Type.
             mid = self.allocMountId ()
             nm = local (/mem/ArrayList RM U8).empty
             unwind defer nm.deinit ()
+
             nm.appendSlice name
             slot_idx = self.mounts.len ()
+
             self.mounts.append Slot{
                 .id = mid
                 .name = nm
@@ -333,6 +242,7 @@ public AssetServer = fun RM: Region -> Type.
                 .byte_len = (pv.rawBytes ()).len
                 .embedded_pack = pv
             }
+
             self.by_id.put mid slot_idx
             self.bumpEmbeddedPackGens pv
             self.reload_epoch <- self.reload_epoch + 1
@@ -371,13 +281,16 @@ public AssetServer = fun RM: Region -> Type.
         ].
             blocks = allocAlignedCopy RM bytes
             unwind defer /mem/free blocks
+
             view = blocksAsByteSlice blocks bytes.len
             pv = (/asset/PackView RM).open view
             mid = self.allocMountId ()
             nm = local (/mem/ArrayList RM U8).empty
             unwind defer nm.deinit ()
+
             nm.appendSlice name
             slot_idx = self.mounts.len ()
+
             self.mounts.append Slot{
                 .id = mid
                 .name = nm
@@ -390,6 +303,7 @@ public AssetServer = fun RM: Region -> Type.
                 .byte_len = bytes.len
                 .owned_pack = pv
             }
+
             self.by_id.put mid slot_idx
             self.bumpOwnedPackGens pv
             self.reload_epoch <- self.reload_epoch + 1
@@ -416,18 +330,23 @@ public AssetServer = fun RM: Region -> Type.
             mid = self.allocMountId ()
             nm = local (/mem/ArrayList RM U8).empty
             unwind defer nm.deinit ()
+
             nm.appendSlice norm
             bp = local (/mem/ArrayList RM U8).empty
             unwind defer bp.deinit ()
+
             bp.appendSlice norm
             sz = /refl/sizeOf T
+
             raw_bytes : str 'Constant = if sz == 0.
                 /mem/emptySlice 'Constant U8
             else
                 /unsafe/eraseAction do
                     b : ptr 'Constant buffer U8 = /refl/bitCast asset_ptr
                     b[0 ..< sz]
+
             slot_idx = self.mounts.len ()
+
             self.mounts.append Slot{
                 .id = mid
                 .name = nm
@@ -446,6 +365,7 @@ public AssetServer = fun RM: Region -> Type.
                 .blob_root_size = /instr/castWrap U32 sz
                 .blob_align = /instr/castWrap U32 (USize (/refl/alignOf T))
             }
+
             self.by_id.put mid slot_idx
             gen = self.bumpAssetGen aid
             self.reload_epoch <- self.reload_epoch + 1
@@ -471,11 +391,14 @@ public AssetServer = fun RM: Region -> Type.
             mid = self.allocMountId ()
             nm = local (/mem/ArrayList RM U8).empty
             unwind defer nm.deinit ()
+
             nm.appendSlice norm
             bp = local (/mem/ArrayList RM U8).empty
             unwind defer bp.deinit ()
+
             bp.appendSlice norm
             slot_idx = self.mounts.len ()
+
             self.mounts.append Slot{
                 .id = mid
                 .name = nm
@@ -490,6 +413,7 @@ public AssetServer = fun RM: Region -> Type.
                 .blob_id = aid
                 .blob_is_typed = false
             }
+
             self.by_id.put mid slot_idx
             gen = self.bumpAssetGen aid
             self.reload_epoch <- self.reload_epoch + 1
@@ -515,15 +439,19 @@ public AssetServer = fun RM: Region -> Type.
             /ctrl/assert 'InvalidArgument (aid.isValid ()). "asset virtual path must be non-empty"
             blocks = allocAlignedCopy RM bytes
             unwind defer /mem/free blocks
+
             view = blocksAsByteSlice blocks bytes.len
             mid = self.allocMountId ()
             nm = local (/mem/ArrayList RM U8).empty
             unwind defer nm.deinit ()
+
             nm.appendSlice norm
             bp = local (/mem/ArrayList RM U8).empty
             unwind defer bp.deinit ()
+
             bp.appendSlice norm
             slot_idx = self.mounts.len ()
+
             self.mounts.append Slot{
                 .id = mid
                 .name = nm
@@ -539,6 +467,7 @@ public AssetServer = fun RM: Region -> Type.
                 .blob_id = aid
                 .blob_is_typed = false
             }
+
             self.by_id.put mid slot_idx
             gen = self.bumpAssetGen aid
             self.reload_epoch <- self.reload_epoch + 1
@@ -550,6 +479,7 @@ public AssetServer = fun RM: Region -> Type.
             with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 slot_idx = self.by_id.get mount_id orelse return false
                 sp = self.mounts.getPtr slot_idx catch unreachable
+
                 unless sp.active. return false
 
                 if sp.embedded_pack is val epv.
@@ -565,9 +495,11 @@ public AssetServer = fun RM: Region -> Type.
                 sp.embedded_blob <- /mem/emptySlice 'Constant U8
                 sp.embedded_typed_ptr <- null
                 sp.owned_blob <- /mem/emptySlice RM U8
+
                 when sp.owned_blocks.len > 0.
                     /mem/free sp.owned_blocks
                     sp.owned_blocks <- /mem/emptySlice RM AlignedBlock16
+
                 sp.byte_len <- 0
                 sp.generation <- sp.generation + 1
                 self.reload_epoch <- self.reload_epoch + 1
@@ -593,11 +525,13 @@ public AssetServer = fun RM: Region -> Type.
 
             new_blocks = allocAlignedCopy RM new_bytes
             unwind defer /mem/free new_blocks
+
             new_view = blocksAsByteSlice new_blocks new_bytes.len
             new_pv = (/asset/PackView RM).open new_view
 
             when sp.owned_pack is val old_pv.
                 self.bumpOwnedPackGens old_pv
+
             self.bumpOwnedPackGens new_pv
 
             old_blocks = sp.owned_blocks
@@ -606,6 +540,7 @@ public AssetServer = fun RM: Region -> Type.
             sp.owned_pack <- new_pv
             sp.generation <- sp.generation + 1
             new_gen = sp.generation
+
             when old_blocks.len > 0.
                 /mem/free old_blocks
 
@@ -638,6 +573,7 @@ public AssetServer = fun RM: Region -> Type.
             sp.generation <- sp.generation + 1
             new_gen = sp.generation
             aid = sp.blob_id
+
             when old_blocks.len > 0.
                 /mem/free old_blocks
 
@@ -665,12 +601,14 @@ public AssetServer = fun RM: Region -> Type.
                 slot_idx = self.by_id.get mount_id orelse /ctrl/fail 'MountNotFound "unknown MountId for invalidateMount"
                 sp = self.mounts.getPtr slot_idx catch unreachable
                 /ctrl/assert 'InvalidState sp.active. "cannot invalidate an unmounted mount"
+
                 if sp.embedded_pack is val epv.
                     self.bumpEmbeddedPackGens epv
                 else if sp.owned_pack is val opv.
                     self.bumpOwnedPackGens opv
                 else when sp.blob_id.isValid ().
                     _ = self.bumpAssetGen sp.blob_id
+
                 sp.generation <- sp.generation + 1
                 new_gen = sp.generation
                 self.reload_epoch <- self.reload_epoch + 1
@@ -698,10 +636,13 @@ public AssetServer = fun RM: Region -> Type.
             cnt = local U32 0
             n = self.mounts.len ()
             i = local USize 0
+
             while i < n.
                 when (self.mounts.get i catch unreachable).active.
                     cnt <- cnt + 1
+
                 i <- i + 1
+
             cnt
 
         ;;; Return total entry count across all active mounts.
@@ -709,8 +650,10 @@ public AssetServer = fun RM: Region -> Type.
             cnt = local U32 0
             n = self.mounts.len ()
             i = local USize 0
+
             while i < n.
                 sp = self.mounts.get i catch unreachable
+
                 when sp.active.
                     if sp.embedded_pack is val epv.
                         cnt <- cnt + /instr/castWrap U32 (epv.entryCount ())
@@ -718,7 +661,9 @@ public AssetServer = fun RM: Region -> Type.
                         cnt <- cnt + /instr/castWrap U32 (opv.entryCount ())
                     else
                         cnt <- cnt + 1
+
                 i <- i + 1
+
             cnt
 
         ;;; Return metadata summary for `mount_id`, or `null` if unknown.
@@ -726,10 +671,12 @@ public AssetServer = fun RM: Region -> Type.
             with [/mem/Read R, /mem/Read RM].
                 slot_idx = self.by_id.get mount_id orelse return null
                 sp = self.mounts.get slot_idx catch unreachable
+
                 ec : U32 = if not sp.active. 0
                     else if sp.embedded_pack is val epv. /instr/castWrap U32 (epv.entryCount ())
                     else if sp.owned_pack is val opv. /instr/castWrap U32 (opv.entryCount ())
                     else 1
+
                 MountInfo{
                     .id = sp.id
                     .kind = sp.kind
@@ -748,54 +695,6 @@ public AssetServer = fun RM: Region -> Type.
         clearEvents = fun self: ptr $R Self -> () with [/mem/ReadWrite R].
             self.events.clear ()
 
-        private slotBeats = fun cand: ptr RM Slot, best: ptr RM Slot -> Bool with [/mem/Read RM].
-            if cand.priority != best.priority. cand.priority > best.priority
-            else cand.order > best.order
-
-        private findBestSlotByPath = fun self: ptr $R Self, path: str $Rp -> opt USize
-            with [/mem/Read R, /mem/Read Rp, /mem/Read RM].
-                target_id = /asset/AssetId.fromPath path
-                best = local (opt USize) null
-                n = self.mounts.len ()
-                i = local USize 0
-                while i < n.
-                    sp = self.mounts.getPtr i catch unreachable
-                    when sp.active.
-                        matched = if sp.embedded_pack is val epv. epv.has path
-                            else if sp.owned_pack is val opv. opv.has path
-                            else sp.blob_id == target_id
-                        when matched.
-                            match best.
-                                null => best <- i
-                                val bi => do
-                                    bp = self.mounts.getPtr bi catch unreachable
-                                    when slotBeats sp bp.
-                                        best <- i
-                    i <- i + 1
-                best
-
-        private findBestSlotById = fun self: ptr $R Self, id: /asset/AssetId -> opt USize
-            with [/mem/Read R, /mem/Read RM].
-                unless id.isValid (). return null
-                best = local (opt USize) null
-                n = self.mounts.len ()
-                i = local USize 0
-                while i < n.
-                    sp = self.mounts.getPtr i catch unreachable
-                    when sp.active.
-                        matched = if sp.embedded_pack is val epv. epv.findById id != null
-                            else if sp.owned_pack is val opv. opv.findById id != null
-                            else sp.blob_id == id
-                        when matched.
-                            match best.
-                                null => best <- i
-                                val bi => do
-                                    bp = self.mounts.getPtr bi catch unreachable
-                                    when slotBeats sp bp.
-                                        best <- i
-                    i <- i + 1
-                best
-
         ;;; Return `true` when any active mount provides `path`.
         contains = fun self: ptr $R Self, path: str $Rp -> Bool
             with [/mem/Read R, /mem/Read Rp, /mem/Read RM].
@@ -811,6 +710,7 @@ public AssetServer = fun RM: Region -> Type.
             with [/mem/Read R, /mem/Read Rp, /mem/Read RM, /ctrl/Err].
                 idx = self.findBestSlotByPath path orelse /ctrl/fail 'AssetNotFound "asset path not found in AssetServer"
                 sp = self.mounts.getPtr idx catch unreachable
+
                 if sp.embedded_pack is val epv.
                     (AssetBytes RM){ .embedded = epv.getBytes path }
                 else if sp.owned_pack is val opv.
@@ -825,6 +725,7 @@ public AssetServer = fun RM: Region -> Type.
             with [/mem/Read R, /mem/Read RM, /ctrl/Err].
                 idx = self.findBestSlotById id orelse /ctrl/fail 'AssetNotFound "asset id not found in AssetServer"
                 sp = self.mounts.getPtr idx catch unreachable
+
                 if sp.embedded_pack is val epv.
                     ent = epv.findById id orelse /ctrl/fail 'AssetNotFound "asset id not found in mounted pack"
                     raw = epv.rawBytes ()
@@ -842,25 +743,12 @@ public AssetServer = fun RM: Region -> Type.
                 else
                     (AssetBytes RM){ .owned = sp.owned_blob }
 
-        private castEmbeddedBlobTyped = fun sp: ptr RM Slot, erase T: Type -> ptr 'Constant T
-            with [/mem/Read RM, /ctrl/Err].
-                unless sp.blob_is_typed.
-                    /ctrl/fail 'AssetNotTyped "mounted blob is raw bytes, not a typed asset"
-                expected_hash = /refl/layoutHash T
-                when sp.blob_layout_hash != expected_hash.
-                    /ctrl/fail 'LayoutHashMismatch "mounted blob layout_hash does not match requested type"
-                expected_size = /refl/sizeOf T
-                expected_align = USize (/refl/alignOf T)
-                when USize sp.blob_root_size != expected_size or USize sp.blob_align < expected_align.
-                    /ctrl/fail 'LayoutSizeMismatch "mounted blob size or alignment does not match requested type"
-                raw_p = sp.embedded_typed_ptr orelse /ctrl/fail 'AssetNotTyped "mounted blob has no typed pointer"
-                /unsafe/eraseAction (/refl/bitCast (ptr 'Constant T) raw_p)
-
         ;;; Resolve a zero-copy typed `AssetRef RM T` for virtual `path` (accepts `"res://"`).
         getTyped = fun self: ptr $R Self, erase T: Type, path: str $Rp -> AssetRef RM T
             with [/mem/Read R, /mem/Read Rp, /mem/Read RM, /ctrl/Err].
                 idx = self.findBestSlotByPath path orelse /ctrl/fail 'AssetNotFound "asset path not found in AssetServer"
                 sp = self.mounts.getPtr idx catch unreachable
+
                 if sp.embedded_pack is val epv.
                     (AssetRef RM T){ .embedded = epv.getTyped T path }
                 else if sp.owned_pack is val opv.
@@ -875,6 +763,7 @@ public AssetServer = fun RM: Region -> Type.
             with [/mem/Read R, /mem/Read RM, /ctrl/Err].
                 idx = self.findBestSlotById id orelse /ctrl/fail 'AssetNotFound "asset id not found in AssetServer"
                 sp = self.mounts.getPtr idx catch unreachable
+
                 if sp.embedded_pack is val epv.
                     (AssetRef RM T){ .embedded = epv.getTypedById T id }
                 else if sp.owned_pack is val opv.
@@ -889,5 +778,193 @@ public AssetServer = fun RM: Region -> Type.
             with [/mem/Read R, /mem/Read RM, /ctrl/Err].
                 self.getTypedById T (h.assetId ())
 
+        private bumpAssetGen = fun self: ptr $R Self, id: /asset/AssetId -> U32
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                cur = self.asset_gens.get id orelse U32 0
+                next = cur + 1
+                self.asset_gens.put id next
+                next
+
+        private bumpEmbeddedPackGens = fun self: ptr $R Self, pv: /asset/PackView 'Constant -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                n = pv.entryCount ()
+                i = local USize 0
+
+                while i < n.
+                    ent = pv.entryAt i
+                    _ = self.bumpAssetGen ent.path_hash
+                    i <- i + 1
+
+        private bumpOwnedPackGens = fun self: ptr $R Self, pv: /asset/PackView RM -> ()
+            with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                n = pv.entryCount ()
+                i = local USize 0
+
+                while i < n.
+                    ent = pv.entryAt i
+                    _ = self.bumpAssetGen ent.path_hash
+                    i <- i + 1
+
+        private pushEvent = fun
+            self: ptr $R Self
+            kind: AssetEventKind
+            mount_id: MountId
+            asset_id: /asset/AssetId
+            gen: U32
+        -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+            self.events.append AssetEvent{
+                .kind = kind
+                .mount_id = mount_id
+                .asset_id = asset_id
+                .generation = gen
+            }
+
+        private allocMountId = fun self: ptr $R Self -> MountId with [/mem/ReadWrite R].
+            mid = MountId self.next_mount_id
+            self.next_mount_id <- self.next_mount_id + 1
+            mid
+
+        private nextMountOrder = fun self: ptr $R Self -> U64 with [/mem/ReadWrite R].
+            ord = self.next_order
+            self.next_order <- self.next_order + 1
+            ord
+
+        private slotBeats = fun cand: ptr RM Slot, best: ptr RM Slot -> Bool with [/mem/Read RM].
+            if cand.priority != best.priority. cand.priority > best.priority
+            else cand.order > best.order
+
+        private findBestSlotByPath = fun self: ptr $R Self, path: str $Rp -> opt USize
+            with [/mem/Read R, /mem/Read Rp, /mem/Read RM].
+                target_id = /asset/AssetId.fromPath path
+                best = local (opt USize) null
+                n = self.mounts.len ()
+                i = local USize 0
+
+                while i < n.
+                    sp = self.mounts.getPtr i catch unreachable
+
+                    when sp.active.
+                        matched = if sp.embedded_pack is val epv. epv.has path
+                            else if sp.owned_pack is val opv. opv.has path
+                            else sp.blob_id == target_id
+
+                        when matched.
+                            match best.
+                                null => best <- i
+
+                                val bi => do
+                                    bp = self.mounts.getPtr bi catch unreachable
+                                    when slotBeats sp bp.
+                                        best <- i
+
+                    i <- i + 1
+
+                best
+
+        private findBestSlotById = fun self: ptr $R Self, id: /asset/AssetId -> opt USize
+            with [/mem/Read R, /mem/Read RM].
+                unless id.isValid (). return null
+
+                best = local (opt USize) null
+                n = self.mounts.len ()
+                i = local USize 0
+
+                while i < n.
+                    sp = self.mounts.getPtr i catch unreachable
+
+                    when sp.active.
+                        matched = if sp.embedded_pack is val epv. epv.findById id != null
+                            else if sp.owned_pack is val opv. opv.findById id != null
+                            else sp.blob_id == id
+
+                        when matched.
+                            match best.
+                                null => best <- i
+
+                                val bi => do
+                                    bp = self.mounts.getPtr bi catch unreachable
+                                    when slotBeats sp bp.
+                                        best <- i
+
+                    i <- i + 1
+
+                best
+
+        private castEmbeddedBlobTyped = fun sp: ptr RM Slot, erase T: Type -> ptr 'Constant T
+            with [/mem/Read RM, /ctrl/Err].
+                unless sp.blob_is_typed.
+                    /ctrl/fail 'AssetNotTyped "mounted blob is raw bytes, not a typed asset"
+
+                expected_hash = /refl/layoutHash T
+
+                when sp.blob_layout_hash != expected_hash.
+                    /ctrl/fail 'LayoutHashMismatch "mounted blob layout_hash does not match requested type"
+
+                expected_size = /refl/sizeOf T
+                expected_align = USize (/refl/alignOf T)
+
+                when USize sp.blob_root_size != expected_size or USize sp.blob_align < expected_align.
+                    /ctrl/fail 'LayoutSizeMismatch "mounted blob size or alignment does not match requested type"
+
+                raw_p = sp.embedded_typed_ptr orelse /ctrl/fail 'AssetNotTyped "mounted blob has no typed pointer"
+                /unsafe/eraseAction (/refl/bitCast (ptr 'Constant T) raw_p)
+
 ;;; Canonical host `AssetServer` living in `'C`.
 public DefaultAssetServer = AssetServer 'C
+
+private AlignedBlock16 = struct [/attr/align 16] {
+    .bytes: array 16 U8 = [U8 0] ** 16
+}
+
+private allocAlignedCopy = fun
+    RM: Region
+    src: str $Rs
+-> ptr RM slice AlignedBlock16 with [/mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+    n_blocks : USize = if src.len == 0. 1 else (src.len + 15) / 16
+
+    blocks = /mem/alloc RM AlignedBlock16 n_blocks
+
+    when src.len > 0.
+        dst_raw = /unsafe/eraseAction do
+            b : ptr RM buffer U8 = /refl/bitCast blocks.ptr
+            b[0 ..< src.len]
+
+        /mem/move dst_raw src
+
+    blocks
+
+private blocksAsByteSlice = fun
+    blocks: ptr $RM slice AlignedBlock16
+    byte_len: USize
+-> str RM.
+    when byte_len == 0. return /mem/emptySlice RM U8
+
+    /unsafe/eraseAction do
+        b : ptr RM buffer U8 = /refl/bitCast blocks.ptr
+        b[0 ..< byte_len]
+
+private MountSlot = fun RM: Region -> Type.
+    OwnedStr = /mem/ArrayList RM U8
+
+    struct {
+        .id: MountId = MountId.invalid
+        .name: OwnedStr = OwnedStr.empty
+        .kind: MountKind = .embedded_pack
+        .priority: I32 = 0
+        .order: U64 = 0
+        .generation: U32 = 1
+        .active: Bool = false
+        .owned_blocks: ptr RM slice AlignedBlock16 = /mem/emptySlice RM AlignedBlock16
+        .byte_len: USize = 0
+        .embedded_pack: opt (/asset/PackView 'Constant) = null
+        .owned_pack: opt (/asset/PackView RM) = null
+        .embedded_blob: str 'Constant = /mem/emptySlice 'Constant U8
+        .embedded_typed_ptr: opt ptr 'Constant Opaque = null
+        .owned_blob: str RM = /mem/emptySlice RM U8
+        .blob_path: OwnedStr = OwnedStr.empty
+        .blob_id: /asset/AssetId = /asset/AssetId.invalid
+        .blob_is_typed: Bool = false
+        .blob_layout_hash: U64 = 0
+        .blob_root_size: U32 = 0
+        .blob_align: U32 = 1
+    }

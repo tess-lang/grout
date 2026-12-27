@@ -4,131 +4,6 @@
 ;;; Every mutating OS window call requires `/thread/Affinity 'Main`, statically preventing
 ;;; off-thread window creation or event polling.
 
-ecs = ~/ecs
-wt = ~/window/types
-wc = ~/window/contract
-G = ~/window/glfw_ffi
-
-private asCPtr = fun p: ptr $R $T -> ptr 'C T.
-    /unsafe/eraseAction (/refl/bitCast (ptr 'C T) p)
-
-private boolHint = fun v: Bool -> I32.
-    if v. G/GLFW_TRUE else G/GLFW_FALSE
-
-private platformToGlfw = fun plat: wt/WindowPlatform -> I32.
-    match plat.
-        .any => G/GLFW_ANY_PLATFORM
-        .wayland => G/GLFW_PLATFORM_WAYLAND
-        .x11 => G/GLFW_PLATFORM_X11
-        .win32 => G/GLFW_PLATFORM_WIN32
-        .cocoa => G/GLFW_PLATFORM_COCOA
-        .null_headless => G/GLFW_PLATFORM_NULL
-        .web_canvas => G/GLFW_PLATFORM_NULL
-
-private platformFromGlfw = fun code: I32 -> wt/WindowPlatform.
-    if code == G/GLFW_PLATFORM_WAYLAND. .wayland
-    else if code == G/GLFW_PLATFORM_X11. .x11
-    else if code == G/GLFW_PLATFORM_WIN32. .win32
-    else if code == G/GLFW_PLATFORM_COCOA. .cocoa
-    else if code == G/GLFW_PLATFORM_NULL. .null_headless
-    else .any
-
-private withCStr = fun
-    s: str $Rs
-    body: fun opt ptr 'C buffer [/attr/sentinel 0] U8 -> $Out with [...$Rest]
--> Out with [/mem/Read Rs, ...Rest].
-    ;; Stack-copy short window titles/hints with a trailing NUL sentinel; long strings truncate cleanly.
-    buf = local [U8 0] ** 256
-    n = if s.len < 255. s.len else USize 255
-    i = local USize 0
-    while i < n.
-        buf[i] <- s[i]
-        i <- i + 1
-    buf[n] <- 0
-    c_ptr: opt ptr 'C buffer [/attr/sentinel 0] U8 = /unsafe/eraseAction
-        /refl/bitCast (opt ptr 'C buffer [/attr/sentinel 0] U8) @buf[0]
-    body c_ptr
-
-private setOptStringHint = fun hint: I32, opt_str: opt str 'Constant -> () with [
-    /host/Interop
-].
-    when opt_str is val s.
-        withCStr s fun cp. G/glfwWindowHintString hint cp
-
-private keyDown = fun win: ptr 'C G/GLFWwindow, key: I32 -> Bool with [/host/Interop].
-    G/glfwGetKey win key == G/GLFW_PRESS
-
-private glfwKeyToPortable = fun key: I32 -> wt/KeyCode.
-    when key >= G/GLFW_KEY_0 and key <= G/GLFW_KEY_9. return /instr/castWrap U16 key
-    when key >= G/GLFW_KEY_A and key <= G/GLFW_KEY_Z. return /instr/castWrap U16 key
-    if key == G/GLFW_KEY_SPACE. wt/key_space
-    else if key == G/GLFW_KEY_ENTER. wt/key_enter
-    else if key == G/GLFW_KEY_ESCAPE. wt/key_escape
-    else if key == G/GLFW_KEY_TAB. wt/key_tab
-    else if key == G/GLFW_KEY_BACKSPACE. wt/key_backspace
-    else if key == G/GLFW_KEY_DELETE. wt/key_delete
-    else if key == G/GLFW_KEY_UP. wt/key_up
-    else if key == G/GLFW_KEY_DOWN. wt/key_down
-    else if key == G/GLFW_KEY_LEFT. wt/key_left
-    else if key == G/GLFW_KEY_RIGHT. wt/key_right
-    else if key == G/GLFW_KEY_HOME. wt/key_home
-    else if key == G/GLFW_KEY_END. wt/key_end
-    else if key == G/GLFW_KEY_PAGE_UP. wt/key_page_up
-    else if key == G/GLFW_KEY_PAGE_DOWN. wt/key_page_down
-    else if key == G/GLFW_KEY_LEFT_SHIFT or key == G/GLFW_KEY_RIGHT_SHIFT. wt/key_shift
-    else if key == G/GLFW_KEY_LEFT_CONTROL or key == G/GLFW_KEY_RIGHT_CONTROL. wt/key_ctrl
-    else if key == G/GLFW_KEY_LEFT_ALT or key == G/GLFW_KEY_RIGHT_ALT. wt/key_alt
-    else if key == G/GLFW_KEY_LEFT_SUPER or key == G/GLFW_KEY_RIGHT_SUPER. wt/key_super
-    else wt/key_unknown
-
-;; Per-window main-thread staging queues stored via `glfwSetWindowUserPointer`.
-private GlfwCallbackState = struct {
-    .chars: array 32 U32 = [U32 0] ** 32
-    .char_count: U8 = 0
-    .scroll_x: F32 = 0.0
-    .scroll_y: F32 = 0.0
-    .pressed: array 256 U8 = [U8 0] ** 256
-    .repeats: array 256 U8 = [U8 0] ** 256
-}
-
-private cbStateFromWin = fun win: opt ptr 'C G/GLFWwindow -> opt ptr 'C GlfwCallbackState with [
-    /host/Interop
-].
-    raw = G/glfwGetWindowUserPointer win orelse return null
-    /unsafe/eraseAction (/refl/bitCast (ptr 'C GlfwCallbackState) raw)
-
-private glfwCharCallback : G/GLFWcharfun = fun win, cp.
-    when cbStateFromWin win is val st, cp != 0, st.char_count < 32.
-        st.chars[USize st.char_count] <- cp
-        st.char_count <- st.char_count + 1
-
-private glfwKeyCallback : G/GLFWkeyfun = fun win, key, _scancode, action, _mods.
-    when cbStateFromWin win is val st.
-        pk = glfwKeyToPortable key
-        idx = USize pk
-        when idx > 0, idx < 256.
-            if action == G/GLFW_PRESS.
-                st.pressed[idx] <- 1
-            else when action == G/GLFW_REPEAT.
-                st.repeats[idx] <- 1
-
-private glfwScrollCallback : G/GLFWscrollfun = fun win, xoff, yoff.
-    when cbStateFromWin win is val st.
-        ;; Negate GLFW's +Y-up scroll delta so `/grout/window` uses positive = scroll down everywhere.
-        st.scroll_x <- st.scroll_x - /refl/convert F32 xoff
-        st.scroll_y <- st.scroll_y - /refl/convert F32 yoff
-
-private cursorShapeToGlfw = fun shape: wt/CursorShape -> I32.
-    match shape.
-        .default => G/GLFW_ARROW_CURSOR
-        .pointer => G/GLFW_POINTING_HAND_CURSOR
-        .text => G/GLFW_IBEAM_CURSOR
-        .resize_ew => G/GLFW_RESIZE_EW_CURSOR
-        .resize_ns => G/GLFW_RESIZE_NS_CURSOR
-        .grab => G/GLFW_POINTING_HAND_CURSOR
-        .grabbing => G/GLFW_POINTING_HAND_CURSOR
-        .not_allowed => G/GLFW_NOT_ALLOWED_CURSOR
-
 ;;; Runtime GLFW version triple reported by `glfwGetVersion`.
 public GlfwVersion = struct {
     ;;; Major version (`3`).
@@ -158,6 +33,7 @@ public GlfwRuntime = newtype struct {
     platformSupported = fun platform: wt/WindowPlatform -> Bool with [/host/Interop].
         when platform == .any. return true
         when platform == .web_canvas. return false
+
         G/glfwPlatformSupported (platformToGlfw platform) == G/GLFW_TRUE
 
     ;;; Initialize GLFW 3.4 on the main thread using automatic runtime platform detection.
@@ -173,8 +49,10 @@ public GlfwRuntime = newtype struct {
         (/thread/Affinity 'Main).check ()
         G/glfwInitHint G/GLFW_PLATFORM (platformToGlfw platform)
         rc = G/glfwInit ()
+
         when rc != G/GLFW_TRUE.
             /ctrl/fail 'GlfwInitFailed "glfwInit failed for requested platform"
+
         active = platformFromGlfw (G/glfwGetPlatform ())
         Self{ .initialized = true, .platform = active }
 
@@ -185,6 +63,7 @@ public GlfwRuntime = newtype struct {
         /host/Interop
     ].
         (/thread/Affinity 'Main).check ()
+
         when self.initialized.
             G/glfwTerminate ()
             self.initialized <- false
@@ -196,6 +75,7 @@ public GlfwRuntime = newtype struct {
     ;;; Return `true` when GLFW dynamically located a Vulkan loader and ICD.
     vulkanSupported = fun self: ptr $R Self -> Bool with [/mem/Read R, /host/Interop].
         unless self.initialized. return false
+
         G/glfwVulkanSupported () == G/GLFW_TRUE
 
     ;;; Return the Vulkan instance extension C-strings required by GLFW to create window surfaces.
@@ -204,8 +84,10 @@ public GlfwRuntime = newtype struct {
             /ctrl/assert 'InvalidState self.initialized. "GlfwRuntime is not initialized"
             ext_count = local U32 0
             raw_exts = G/glfwGetRequiredInstanceExtensions (asCPtr @ext_count)
+
             /ctrl/assert 'VulkanSurfaceUnsupported (raw_exts != null and ext_count > 0).
                 "glfwGetRequiredInstanceExtensions returned empty list"
+
             /unsafe/eraseAction. do
                 exts_buf = /refl/bitCast (ptr 'C buffer /c/CStr) raw_exts
                 exts_buf[0 ..< /instr/castWrap USize ext_count]
@@ -217,6 +99,7 @@ public GlfwRuntime = newtype struct {
         /host/Interop
     ].
         (/thread/Affinity 'Main).check ()
+
         when self.initialized.
             G/glfwPollEvents ()
 
@@ -279,8 +162,10 @@ public GlfwWindow = newtype struct {
 
         w_i32 = /instr/castWrap I32 (if cfg.width == 0. U32 1 else cfg.width)
         h_i32 = /instr/castWrap I32 (if cfg.height == 0. U32 1 else cfg.height)
+
         win_h = withCStr cfg.title fun title_c.
             G/glfwCreateWindow w_i32 h_i32 title_c null null
+
         when win_h == null.
             /ctrl/fail 'GlfwWindowCreateFailed "glfwCreateWindow returned null"
 
@@ -312,15 +197,19 @@ public GlfwWindow = newtype struct {
     ].
         (/thread/Affinity 'Main).check ()
         ci = local USize 0
+
         while ci < 8.
             when self.cursors[ci] is val cur.
                 G/glfwDestroyCursor cur
                 self.cursors[ci] <- null
+
             ci <- ci + 1
+
         when self.handle != null.
             G/glfwSetWindowUserPointer self.handle null
             G/glfwDestroyWindow self.handle
             self.handle <- null
+
         when self.cb_state is val st.
             /mem/destroy st
             self.cb_state <- null
@@ -344,12 +233,14 @@ public GlfwWindow = newtype struct {
     ;;; Make the window visible on the main thread.
     show = fun self: ptr $R Self -> () with [/mem/Read R, /thread/Affinity 'Main, /host/Interop].
         (/thread/Affinity 'Main).check ()
+
         when self.handle != null.
             G/glfwShowWindow self.handle
 
     ;;; Hide the window on the main thread.
     hide = fun self: ptr $R Self -> () with [/mem/Read R, /thread/Affinity 'Main, /host/Interop].
         (/thread/Affinity 'Main).check ()
+
         when self.handle != null.
             G/glfwHideWindow self.handle
 
@@ -365,6 +256,7 @@ public GlfwWindow = newtype struct {
         /host/Interop
     ].
         (/thread/Affinity 'Main).check ()
+
         when self.handle != null.
             G/glfwSetWindowShouldClose self.handle (boolHint close)
 
@@ -376,6 +268,7 @@ public GlfwWindow = newtype struct {
         /host/Interop
     ].
         (/thread/Affinity 'Main).check ()
+
         when self.handle != null.
             withCStr title fun cp. G/glfwSetWindowTitle self.handle cp
 
@@ -386,12 +279,14 @@ public GlfwWindow = newtype struct {
         /host/Interop
     ].
         (/thread/Affinity 'Main).check ()
+
         when self.handle != null.
             G/glfwSetWindowSize self.handle (/instr/castWrap I32 width) (/instr/castWrap I32 height)
 
     ;;; Query the logical window size `[width, height]` in screen coordinates.
     windowSize = fun self: ptr $R Self -> /math/UVec2 with [/mem/Read R, /host/Interop].
         when self.handle == null. return [0, 0]
+
         w = local I32 0
         h = local I32 0
         G/glfwGetWindowSize self.handle (asCPtr @w) (asCPtr @h)
@@ -400,6 +295,7 @@ public GlfwWindow = newtype struct {
     ;;; Query the physical framebuffer size `[width, height]` in pixels.
     framebufferSize = fun self: ptr $R Self -> /math/UVec2 with [/mem/Read R, /host/Interop].
         when self.handle == null. return [0, 0]
+
         w = local I32 0
         h = local I32 0
         G/glfwGetFramebufferSize self.handle (asCPtr @w) (asCPtr @h)
@@ -408,9 +304,11 @@ public GlfwWindow = newtype struct {
     ;;; Query the horizontal display DPI content scale (`1.0` fallback).
     contentScale = fun self: ptr $R Self -> F32 with [/mem/Read R, /host/Interop].
         when self.handle == null. return 1.0
+
         sx = local F32 1.0
         sy = local F32 1.0
         G/glfwGetWindowContentScale self.handle (asCPtr @sx) (asCPtr @sy)
+
         if sx > 0.0. sx else 1.0
 
     ;;; Apply a standard platform cursor shape hint to the GLFW window on the main thread.
@@ -420,15 +318,22 @@ public GlfwWindow = newtype struct {
         /host/Interop
     ].
         (/thread/Affinity 'Main).check ()
+
         when self.handle == null or shape == self.active_cursor. return
+
         self.active_cursor <- shape
+
         when shape == .default.
             G/glfwSetCursor self.handle null
+
             return
+
         idx = USize (U8 shape)
+
         when idx < 8.
             when self.cursors[idx] == null.
                 self.cursors[idx] <- G/glfwCreateStandardCursor (cursorShapeToGlfw shape)
+
             G/glfwSetCursor self.handle self.cursors[idx]
 
     ;;; Copy UTF-8 `text` into the OS clipboard on the main thread (up to 1024 bytes, UTF-8 safe).
@@ -439,18 +344,25 @@ public GlfwWindow = newtype struct {
         /host/Interop
     ].
         (/thread/Affinity 'Main).check ()
+
         when self.handle != null.
             buf = local [U8 0] ** 1025
             n = local (if text.len < 1024. text.len else USize 1024)
+
             while n > 0 and n < text.len and text[n] band 0xC0 == 0x80.
                 n <- n - 1
+
             i = local USize 0
+
             while i < n.
                 buf[i] <- text[i]
                 i <- i + 1
+
             buf[n] <- 0
+
             cp: opt ptr 'C buffer [/attr/sentinel 0] U8 = /unsafe/eraseAction
                 /refl/bitCast (opt ptr 'C buffer [/attr/sentinel 0] U8) @buf[0]
+
             G/glfwSetClipboardString self.handle cp
 
     ;;; Read UTF-8 text from the OS clipboard into `dst`, returning the number of bytes written.
@@ -462,15 +374,21 @@ public GlfwWindow = newtype struct {
         /host/Interop
     ].
         (/thread/Affinity 'Main).check ()
+
         when self.handle == null or dst.len == 0. return 0
+
         raw = G/glfwGetClipboardString self.handle orelse return 0
         i = local USize 0
+
         while i < dst.len.
             p : ptr 'C U8 = /unsafe/eraseAction @raw[i]
             b = p.*
+
             when b == 0. break
+
             dst[i] <- b
             i <- i + 1
+
         /instr/castWrap U32 i
 
     ;;; Sample GLFW keyboard, mouse, scroll, key-repeat, and typed UTF-32 character state into `InputState`.
@@ -483,18 +401,24 @@ public GlfwWindow = newtype struct {
     ].
         (/thread/Affinity 'Main).check ()
         dst.clearFrameTransitions ()
+
         win = match self.handle.
             val h => h
             null => return
+
         ;; Poll all ASCII letters A..Z and digits 0..9.
         k = local I32 G/GLFW_KEY_A
+
         while k <= G/GLFW_KEY_Z.
             dst.setKey (/instr/castWrap U16 k) (keyDown win k)
             k <- k + 1
+
         d = local I32 G/GLFW_KEY_0
+
         while d <= G/GLFW_KEY_9.
             dst.setKey (/instr/castWrap U16 d) (keyDown win d)
             d <- d + 1
+
         dst.setKey wt/key_up (keyDown win G/GLFW_KEY_UP)
         dst.setKey wt/key_down (keyDown win G/GLFW_KEY_DOWN)
         dst.setKey wt/key_left (keyDown win G/GLFW_KEY_LEFT)
@@ -521,18 +445,23 @@ public GlfwWindow = newtype struct {
             st.scroll_y <- 0.0
             ci = local USize 0
             cc = USize st.char_count
+
             while ci < cc.
                 dst.pushChar st.chars[ci]
                 ci <- ci + 1
+
             st.char_count <- 0
             ri = local USize 0
+
             while ri < 256.
                 when st.pressed[ri] != 0.
                     dst.keys_pressed[ri] <- 1
                     st.pressed[ri] <- 0
+
                 when st.repeats[ri] != 0.
                     dst.setKeyRepeat (/instr/castWrap U16 ri)
                     st.repeats[ri] <- 0
+
                 ri <- ri + 1
 
         mx = local F64 0.0
@@ -598,6 +527,7 @@ public runGlfwWindow = fun
 ].
     (/thread/Affinity 'Main).check ()
     win.syncState state
+
     do body () where
         wc/GroutWindow.width () => (win.windowSize ())[0]
         wc/GroutWindow.height () => (win.windowSize ())[1]
@@ -633,3 +563,136 @@ public runGlfwWindow = fun
         wc/GroutInput.scrollY () => state.input.scroll_y
         wc/GroutInput.charCount () => state.input.charCount ()
         wc/GroutInput.charAt idx => state.input.charAt idx
+
+private asCPtr = fun p: ptr $R $T -> ptr 'C T.
+    /unsafe/eraseAction (/refl/bitCast (ptr 'C T) p)
+
+private boolHint = fun v: Bool -> I32.
+    if v. G/GLFW_TRUE else G/GLFW_FALSE
+
+private platformToGlfw = fun plat: wt/WindowPlatform -> I32.
+    match plat.
+        .any => G/GLFW_ANY_PLATFORM
+        .wayland => G/GLFW_PLATFORM_WAYLAND
+        .x11 => G/GLFW_PLATFORM_X11
+        .win32 => G/GLFW_PLATFORM_WIN32
+        .cocoa => G/GLFW_PLATFORM_COCOA
+        .null_headless => G/GLFW_PLATFORM_NULL
+        .web_canvas => G/GLFW_PLATFORM_NULL
+
+private platformFromGlfw = fun code: I32 -> wt/WindowPlatform.
+    if code == G/GLFW_PLATFORM_WAYLAND. .wayland
+    else if code == G/GLFW_PLATFORM_X11. .x11
+    else if code == G/GLFW_PLATFORM_WIN32. .win32
+    else if code == G/GLFW_PLATFORM_COCOA. .cocoa
+    else if code == G/GLFW_PLATFORM_NULL. .null_headless
+    else .any
+
+private withCStr = fun
+    s: str $Rs
+    body: fun opt ptr 'C buffer [/attr/sentinel 0] U8 -> $Out with [...$Rest]
+-> Out with [/mem/Read Rs, ...Rest].
+    ;; Stack-copy short window titles/hints with a trailing NUL sentinel; long strings truncate cleanly.
+    buf = local [U8 0] ** 256
+
+    n = if s.len < 255. s.len else USize 255
+
+    i = local USize 0
+
+    while i < n.
+        buf[i] <- s[i]
+        i <- i + 1
+
+    buf[n] <- 0
+
+    c_ptr: opt ptr 'C buffer [/attr/sentinel 0] U8 = /unsafe/eraseAction
+        /refl/bitCast (opt ptr 'C buffer [/attr/sentinel 0] U8) @buf[0]
+
+    body c_ptr
+
+private setOptStringHint = fun hint: I32, opt_str: opt str 'Constant -> () with [
+    /host/Interop
+].
+    when opt_str is val s.
+        withCStr s fun cp. G/glfwWindowHintString hint cp
+
+private keyDown = fun win: ptr 'C G/GLFWwindow, key: I32 -> Bool with [/host/Interop].
+    G/glfwGetKey win key == G/GLFW_PRESS
+
+private glfwKeyToPortable = fun key: I32 -> wt/KeyCode.
+    when key >= G/GLFW_KEY_0 and key <= G/GLFW_KEY_9. return /instr/castWrap U16 key
+    when key >= G/GLFW_KEY_A and key <= G/GLFW_KEY_Z. return /instr/castWrap U16 key
+
+    if key == G/GLFW_KEY_SPACE. wt/key_space
+    else if key == G/GLFW_KEY_ENTER. wt/key_enter
+    else if key == G/GLFW_KEY_ESCAPE. wt/key_escape
+    else if key == G/GLFW_KEY_TAB. wt/key_tab
+    else if key == G/GLFW_KEY_BACKSPACE. wt/key_backspace
+    else if key == G/GLFW_KEY_DELETE. wt/key_delete
+    else if key == G/GLFW_KEY_UP. wt/key_up
+    else if key == G/GLFW_KEY_DOWN. wt/key_down
+    else if key == G/GLFW_KEY_LEFT. wt/key_left
+    else if key == G/GLFW_KEY_RIGHT. wt/key_right
+    else if key == G/GLFW_KEY_HOME. wt/key_home
+    else if key == G/GLFW_KEY_END. wt/key_end
+    else if key == G/GLFW_KEY_PAGE_UP. wt/key_page_up
+    else if key == G/GLFW_KEY_PAGE_DOWN. wt/key_page_down
+    else if key == G/GLFW_KEY_LEFT_SHIFT or key == G/GLFW_KEY_RIGHT_SHIFT. wt/key_shift
+    else if key == G/GLFW_KEY_LEFT_CONTROL or key == G/GLFW_KEY_RIGHT_CONTROL. wt/key_ctrl
+    else if key == G/GLFW_KEY_LEFT_ALT or key == G/GLFW_KEY_RIGHT_ALT. wt/key_alt
+    else if key == G/GLFW_KEY_LEFT_SUPER or key == G/GLFW_KEY_RIGHT_SUPER. wt/key_super
+    else wt/key_unknown
+
+;; Per-window main-thread staging queues stored via `glfwSetWindowUserPointer`.
+private GlfwCallbackState = struct {
+    .chars: array 32 U32 = [U32 0] ** 32
+    .char_count: U8 = 0
+    .scroll_x: F32 = 0.0
+    .scroll_y: F32 = 0.0
+    .pressed: array 256 U8 = [U8 0] ** 256
+    .repeats: array 256 U8 = [U8 0] ** 256
+}
+
+private cbStateFromWin = fun win: opt ptr 'C G/GLFWwindow -> opt ptr 'C GlfwCallbackState with [
+    /host/Interop
+].
+    raw = G/glfwGetWindowUserPointer win orelse return null
+    /unsafe/eraseAction (/refl/bitCast (ptr 'C GlfwCallbackState) raw)
+
+private glfwCharCallback : G/GLFWcharfun = fun win, cp.
+    when cbStateFromWin win is val st, cp != 0, st.char_count < 32.
+        st.chars[USize st.char_count] <- cp
+        st.char_count <- st.char_count + 1
+
+private glfwKeyCallback : G/GLFWkeyfun = fun win, key, _scancode, action, _mods.
+    when cbStateFromWin win is val st.
+        pk = glfwKeyToPortable key
+        idx = USize pk
+
+        when idx > 0, idx < 256.
+            if action == G/GLFW_PRESS.
+                st.pressed[idx] <- 1
+            else when action == G/GLFW_REPEAT.
+                st.repeats[idx] <- 1
+
+private glfwScrollCallback : G/GLFWscrollfun = fun win, xoff, yoff.
+    when cbStateFromWin win is val st.
+        ;; Negate GLFW's +Y-up scroll delta so `/grout/window` uses positive = scroll down everywhere.
+        st.scroll_x <- st.scroll_x - /refl/convert F32 xoff
+        st.scroll_y <- st.scroll_y - /refl/convert F32 yoff
+
+private cursorShapeToGlfw = fun shape: wt/CursorShape -> I32.
+    match shape.
+        .default => G/GLFW_ARROW_CURSOR
+        .pointer => G/GLFW_POINTING_HAND_CURSOR
+        .text => G/GLFW_IBEAM_CURSOR
+        .resize_ew => G/GLFW_RESIZE_EW_CURSOR
+        .resize_ns => G/GLFW_RESIZE_NS_CURSOR
+        .grab => G/GLFW_POINTING_HAND_CURSOR
+        .grabbing => G/GLFW_POINTING_HAND_CURSOR
+        .not_allowed => G/GLFW_NOT_ALLOWED_CURSOR
+
+ecs = ~/ecs
+wt = ~/window/types
+wc = ~/window/contract
+G = ~/window/glfw_ffi

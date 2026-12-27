@@ -5,31 +5,80 @@
 ;;; - Exposes `GET /api/ping` returning `{"ok":true,"server":"tess-http"}`.
 ;;; - Exposes `WS /ws/echo` echoing UTF-8 text and binary frames back to browser or native clients.
 
+public main = fun -> I32 with [/mem/ReadWrite 'C, /host/Interop].
+    port = resolvePort ()
+    root_dir = resolveRoot ()
+
+    do
+        /net/hostNet 'C fun.
+            srv = local (/http/Server 'C).bind (/net/SocketAddr.localhostV4 port)
+            defer srv.close ()
+
+            actual = (srv.localAddr ()).port
+            msg_buf = local [U8 0] ** 256
+            /io/stdout.println (/io/bufFmt msg_buf[..] "Tess Grout pure-Tess HTTP/WS host serving {} on http://127.0.0.1:{}/" root_dir actual)
+            /io/stdout.println (/io/bufFmt msg_buf[..] "Endpoints: GET /api/ping, WS /ws/echo, static /*")
+
+            loop do
+                acc = srv.listener.accept ()
+                th_opt : opt (/thread/JoinHandle ()) = (/thread/spawn ConnArg{
+                    .client_fd = I32 acc.stream.handle
+                    .peer = acc.peer
+                    .root_dir = root_dir
+                } serveClientThread) catch null
+                match th_opt.
+                    val th => do
+                        tl = local th
+                        tl.detach ()
+
+                    null => do
+                        sl = local acc.stream
+                        sl.close ()
+        I32 0
+    where
+        /mem/systemAllocator 'C
+        /ctrl/Unwind e => do
+            /io/stderr.writeAll "serve error: "
+            /io/stderr.println e.msg
+            I32 1
+
 private parsePort = fun s: str $R -> opt U16 with [/mem/Read R].
     n = /http/codec/parseDecimalU64 s orelse return null
+
     when n == 0 or n > 65535. return null
+
     /instr/castWrap U16 n
 
 private resolvePort = fun -> U16 with [/host/Interop].
     argc = /host/argsCount ()
     i = local USize 1
+
     while i < argc.
         a = /host/arg i catch ""
+
         when /str/eql a "--port" and i + 1 < argc.
             when parsePort (/host/arg (i + 1) catch "") is val p. return p
+
         i <- i + 1
+
     env_p : opt str 'Constant = (/host/envGet "PORT") catch null
+
     when env_p is val ep, parsePort ep is val p. return p
+
     8080
 
 private resolveRoot = fun -> str 'Constant with [/host/Interop].
     argc = /host/argsCount ()
     i = local USize 1
+
     while i < argc.
         a = /host/arg i catch ""
+
         when /str/eql a "--root" and i + 1 < argc.
             return (/host/arg (i + 1)) catch "tess-out/web-host"
+
         i <- i + 1
+
     "tess-out/web-host"
 
 private ConnArg = struct {
@@ -44,17 +93,21 @@ private serveClientThread = fun arg: ConnArg -> () with /thread/ThreadEffects.
             /crypto/hostRandom fun.
                 tr = /mem/create 'C (/http/HttpTransport 'C)
                 tr.* <- .plain ((/net/TcpStream 'C).fromHandle (/net/SocketHandle arg.client_fd))
+
                 defer do
                     tr.deinit ()
                     /mem/destroy tr
+
                 /http/server/handleConnection 'C tr arg.peer 16777216 fun req, res.
                     p = req.path ()
+
                     if /str/eql p "/api/ping".
                         res.setHeader "Access-Control-Allow-Origin" "*"
                         res.sendJson 200 "{\"ok\":true,\"server\":\"tess-http\"}"
                     else if /str/eql p "/ws/echo".
                         ws = local (/ws/WebSocket 'C).acceptUpgrade req res
                         defer ws.deinit ()
+
                         loop do
                             m_opt = ws.recv ()
                             m = local m_opt orelse break
@@ -70,36 +123,3 @@ private serveClientThread = fun arg: ConnArg -> () with /thread/ThreadEffects.
         /mem/systemAllocator 'C
         /fs/hostFsRead 'C
         /ctrl/Unwind _ => ()
-
-public main = fun -> I32 with [/mem/ReadWrite 'C, /host/Interop].
-    port = resolvePort ()
-    root_dir = resolveRoot ()
-    do
-        /net/hostNet 'C fun.
-            srv = local (/http/Server 'C).bind (/net/SocketAddr.localhostV4 port)
-            defer srv.close ()
-            actual = (srv.localAddr ()).port
-            msg_buf = local [U8 0] ** 256
-            /io/stdout.println (/io/bufFmt msg_buf[..] "Tess Grout pure-Tess HTTP/WS host serving {} on http://127.0.0.1:{}/" root_dir actual)
-            /io/stdout.println (/io/bufFmt msg_buf[..] "Endpoints: GET /api/ping, WS /ws/echo, static /*")
-            loop do
-                acc = srv.listener.accept ()
-                th_opt : opt (/thread/JoinHandle ()) = (/thread/spawn ConnArg{
-                    .client_fd = I32 acc.stream.handle
-                    .peer = acc.peer
-                    .root_dir = root_dir
-                } serveClientThread) catch null
-                match th_opt.
-                    val th => do
-                        tl = local th
-                        tl.detach ()
-                    null => do
-                        sl = local acc.stream
-                        sl.close ()
-        I32 0
-    where
-        /mem/systemAllocator 'C
-        /ctrl/Unwind e => do
-            /io/stderr.writeAll "serve error: "
-            /io/stderr.println e.msg
-            I32 1

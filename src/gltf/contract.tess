@@ -1,14 +1,6 @@
 ;;; Compiler-lowered boundary effect (`"grout.gltf"`), `GltfStore` handler, portable `.spirv32`
 ;;; PBR metallic-roughness shader, and `/grout/gfx` + `/grout/image` chunked 3D renderer helpers.
 
-gt = ~/gltf/types
-geo = ~/gltf/geometry
-scn = ~/gltf/scene
-store = ~/gltf/store
-gfx = ~/gfx
-img = ~/image
-asset = ~/asset
-
 ;;; Maximum triangles packed into one `std140` `GltfDrawBatchUniform` chunk (`384` vertices).
 public gltf_batch_max_tris : USize = 128
 
@@ -46,12 +38,15 @@ public GroutGltf = effect [/attr/abi "grout.gltf"].
     primitiveVertexCount : fun id: gt/GltfId, mesh_idx: U32, prim_idx: U32 -> U32
     ;;; Return triangulated `U32` index count of `(mesh_idx, prim_idx)`.
     primitiveIndexCount : fun id: gt/GltfId, mesh_idx: U32, prim_idx: U32 -> U32
+
     ;;; Copy packed `GltfPackedVertex` bytes (64 B/vertex) of `(mesh_idx, prim_idx)` into `dst`, returning bytes written.
     readPrimitiveVertices : fun id: gt/GltfId, mesh_idx: U32, prim_idx: U32, dst: str $R -> U32
         with [/mem/Write R]
+
     ;;; Copy triangulated little-endian `U32` index bytes of `(mesh_idx, prim_idx)` into `dst`, returning bytes written.
     readPrimitiveIndices : fun id: gt/GltfId, mesh_idx: U32, prim_idx: U32, dst: str $R -> U32
         with [/mem/Write R]
+
     ;;; Write 24 bytes (`min[3], max[3]` `F32`) of the current evaluated scene AABB into `dst`.
     readSceneBounds : fun id: gt/GltfId, dst: str $R -> Bool with [/mem/Write R]
     ;;; Write `GltfMaterialPacked` bytes for `materials[mat_idx]` into `dst`.
@@ -70,6 +65,7 @@ public GroutGltf = effect [/attr/abi "grout.gltf"].
     nodeSkin : fun id: gt/GltfId, node_idx: U32 -> I32
     ;;; Copy 64 bytes (column-major `Mat4`) of the evaluated world matrix of `nodes[node_idx]` into `dst`.
     readNodeWorldMatrix : fun id: gt/GltfId, node_idx: U32, dst: str $R -> Bool with [/mem/Write R]
+
     ;;; Evaluate morphing + skeletal skinning for `(node_idx, prim_idx)` and copy packed `GltfPackedVertex` bytes into `dst`.
     readSkinnedPrimitiveVertices : fun id: gt/GltfId, node_idx: U32, prim_idx: U32, dst: str $R -> U32
         with [/mem/Write R]
@@ -82,14 +78,6 @@ public loadAssetGltf = fun view: asset/AssetBytes $Rm -> gt/GltfId with [
     match view.
         .embedded s => GroutGltf.parseBytes s
         .owned s => GroutGltf.parseBytes s
-
-private copyStructToSlice = fun val_in: $T, dst: str $R -> Bool with [/mem/Write R].
-    sz = /refl/sizeOf T
-    when dst.len < sz. return false
-    loc = local val_in
-    src = /unsafe/eraseAction (/mem/asBytes @loc)
-    /mem/move dst[0 ..< sz] src
-    true
 
 ;;; Discharge `GroutGltf` directly against a freestanding `GltfStore Rm` (zero `/host/Interop`).
 public runWithGltfStore = fun
@@ -122,6 +110,7 @@ public runWithGltfStore = fun
                 val dp => do
                     prims = dp.meshPrimitives mesh_idx catch return U32 0
                     /instr/castWrap U32 prims.len
+
                 null => 0
         GroutGltf.materialCount id => do
             match st.getDocPtr id.
@@ -147,6 +136,7 @@ public runWithGltfStore = fun
                     match prims[USize prim_idx].material.
                         val mi => /instr/castWrap I32 mi
                         null => I32 -1
+
                 null => I32 -1
         GroutGltf.primitiveVertexCount id mesh_idx prim_idx => do
             md_opt = st.getPrimitiveDataPtr id mesh_idx prim_idx catch null
@@ -172,6 +162,7 @@ public runWithGltfStore = fun
                         /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
                         i <- i + 1
                     /instr/castWrap U32 (max_v * vsz)
+
                 null => 0
         GroutGltf.readPrimitiveIndices id mesh_idx prim_idx dst => do
             md_opt = st.getPrimitiveDataPtr id mesh_idx prim_idx catch null
@@ -184,6 +175,7 @@ public runWithGltfStore = fun
                         /bits/writeLeU32 dst (i * 4) inds[i]
                         i <- i + 1
                     /instr/castWrap U32 (max_i * 4)
+
                 null => 0
         GroutGltf.readSceneBounds id dst => do
             when dst.len < 24. return false
@@ -217,6 +209,7 @@ public runWithGltfStore = fun
                     match nd.mesh.
                         val mi => /instr/castWrap I32 mi
                         null => I32 -1
+
                 null => I32 -1
         GroutGltf.nodeSkin id node_idx => do
             match st.getDocPtr id.
@@ -226,6 +219,7 @@ public runWithGltfStore = fun
                     match nd.skin.
                         val si => /instr/castWrap I32 si
                         null => I32 -1
+
                 null => I32 -1
         GroutGltf.readNodeWorldMatrix id node_idx dst => do
             when dst.len < 64. return false
@@ -241,6 +235,7 @@ public runWithGltfStore = fun
                         m.cols[3][0], m.cols[3][1], m.cols[3][2], m.cols[3][3]
                     ]
                     copyStructToSlice arr dst
+
                 null => false
         GroutGltf.readSkinnedPrimitiveVertices id node_idx prim_idx dst => do
             packed = local (/mem/ArrayList Rm gt/GltfPackedVertex).empty
@@ -267,6 +262,7 @@ public GltfDrawHeader = struct [/attr/std140] {
         [0.0, 0.0, 1.0, 0.0]
         [0.0, 0.0, 0.0, 1.0]
     ]
+
     ;;; Column-major World Model matrix (`cols[0..3]`).
     .model: array 4 vec 4 F32 = [
         [1.0, 0.0, 0.0, 0.0]
@@ -274,6 +270,7 @@ public GltfDrawHeader = struct [/attr/std140] {
         [0.0, 0.0, 1.0, 0.0]
         [0.0, 0.0, 0.0, 1.0]
     ]
+
     ;;; Linear RGBA base color factor.
     .base_color: vec 4 F32 = [1.0, 1.0, 1.0, 1.0]
     ;;; `[metallic, roughness, alpha_cutoff, unlit_flag]`.
@@ -346,6 +343,7 @@ public gltf_pbr_shader = shader.
         wn = mulMat4Vec4 batch.header.model n
 
         position <- clip
+
         vs_out <- Varyings{
             .world_pos = /math/vec3 wp[0] wp[1] wp[2]
             .world_norm = /math/normalize (/math/vec3 wn[0] wn[1] wn[2])
@@ -364,7 +362,9 @@ public gltf_pbr_shader = shader.
         h: GltfDrawHeader = batch.header
 
         has_tex = h.emissive_flags[3] > 0.5
+
         t_col = if has_tex. tex else /math/vec4 1.0 1.0 1.0 1.0
+
         base = /math/vec4
             (h.base_color[0] * t_col[0])
             (h.base_color[1] * t_col[1])
@@ -373,6 +373,7 @@ public gltf_pbr_shader = shader.
 
         when h.pbr_params[3] > 0.5.
             out_color <- base
+
             return
 
         n = /math/normalize v.world_norm
@@ -423,10 +424,12 @@ public gltf_pbr_shader = shader.
         hdr = direct + amb + emissive + sky * /math/splat 3 rim
         ;; Simple Reinhard/filmic compression + sRGB gamma approximation for swapchain presentation.
         mapped = hdr / (hdr + /math/vec3 1.0 1.0 1.0)
+
         gamma = /math/vec3
             (/math/pow (/math/max mapped[0] 0.0) 0.4545)
             (/math/pow (/math/max mapped[1] 0.0) 0.4545)
             (/math/pow (/math/max mapped[2] 0.0) 0.4545)
+
         out_color <- /math/vec4 gamma[0] gamma[1] gamma[2] base[3]
 
 ;;; Convert a column-major `/math/Mat4` into `array 4 (vec 4 F32)` for `GltfDrawHeader`.
@@ -437,14 +440,17 @@ public mat4ToCols = fun m: /math/Mat4 -> array 4 vec 4 F32.
 public readHostMaterial = fun id: gt/GltfId, mat_idx: U32 -> opt gt/GltfMaterialPacked with [GroutGltf].
     mp = local gt/GltfMaterialPacked{}
     raw = /unsafe/eraseAction (/mem/asBytes @mp)
+
     if GroutGltf.readMaterial id mat_idx raw. mp else null
 
 ;;; Helper reading the evaluated world `Mat4` from `GroutGltf` for `(id, node_idx)`.
 public readHostNodeMatrix = fun id: gt/GltfId, node_idx: U32 -> /math/Mat4 with [GroutGltf].
     arr = local [F32 0.0] ** 16
     raw = /unsafe/eraseAction (/mem/asBytes @arr)
+
     unless GroutGltf.readNodeWorldMatrix id node_idx raw.
         return /math/Mat4.identity
+
     /math/Mat4.fromCols
         [arr[0], arr[1], arr[2], arr[3]]
         [arr[4], arr[5], arr[6], arr[7]]
@@ -455,8 +461,10 @@ public readHostNodeMatrix = fun id: gt/GltfId, node_idx: U32 -> /math/Mat4 with 
 public readHostSceneBounds = fun id: gt/GltfId -> gt/GltfAabb with [GroutGltf].
     arr = local [F32 0.0] ** 6
     raw = /unsafe/eraseAction (/mem/asBytes @arr)
+
     unless GroutGltf.readSceneBounds id raw.
         return gt/GltfAabb.empty
+
     gt/GltfAabb{
         .min = [arr[0], arr[1], arr[2]]
         .max = [arr[3], arr[4], arr[5]]
@@ -480,6 +488,7 @@ public uploadHostGltfImageToGfx = fun
     /ctrl/assert 'UnresolvedImage (blen > 0). "glTF image has no embedded bytes"
     buf = local (/mem/ArrayList R U8).empty
     defer buf.deinit ()
+
     buf.resizeFill blen 0
     got = USize (GroutGltf.readImageBytes id img_idx (buf.slice ()))
     /ctrl/assert 'UnresolvedImage (got > 0). "failed to read glTF embedded image bytes"
@@ -492,3 +501,21 @@ public uploadHostGltfImageToGfx = fun
         _ = img/GroutImage.generateMipmaps img_id .lanczos3
 
     img/uploadHostImageToGfx R img_id
+
+private copyStructToSlice = fun val_in: $T, dst: str $R -> Bool with [/mem/Write R].
+    sz = /refl/sizeOf T
+
+    when dst.len < sz. return false
+
+    loc = local val_in
+    src = /unsafe/eraseAction (/mem/asBytes @loc)
+    /mem/move dst[0 ..< sz] src
+    true
+
+gt = ~/gltf/types
+geo = ~/gltf/geometry
+scn = ~/gltf/scene
+store = ~/gltf/store
+gfx = ~/gfx
+img = ~/image
+asset = ~/asset

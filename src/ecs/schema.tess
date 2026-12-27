@@ -66,104 +66,6 @@ public FieldSchema = struct {
     .default_len: U32 = 0
 }
 
-private TypeMeta = interface.
-    kind : fun -> ScalarKind
-    bitWidth : fun -> U16
-    isBitpacked : fun -> Bool
-
-private makeTypeMeta = fun T: Type, erase k: ScalarKind, erase bw: U16, erase bp: Bool -> TypeMeta T.
-    instance TypeMeta T.
-        kind = fun. k
-        bitWidth = fun. bw
-        isBitpacked = fun. bp
-
-private metaFor = fun T: Type -> TypeMeta T.
-    match /refl/typeInfo T.
-        .unit _ => makeTypeMeta T .unit (U16 0) false
-        .bool _ => makeTypeMeta T .bool (U16 1) false
-        .int ii => makeTypeMeta T (if ii.signed. .sint else .uint) ii.bits false
-        .float fi => makeTypeMeta T .float fi.bits false
-        .enum _ => makeTypeMeta T .enum_val (U16 0) false
-        .struct si => makeTypeMeta T .struct_val (U16 0) si.is_bitpacked
-        .union _ => makeTypeMeta T .union_val (U16 0) false
-        .array _ => makeTypeMeta T .array_val (U16 0) false
-        .vec _ => makeTypeMeta T .vec_val (U16 0) false
-        .opt _ => makeTypeMeta T .opt_val (U16 0) false
-        .newtype ni => match /refl/typeInfo ni.underlying.
-            .struct si => makeTypeMeta T .newtype_val (U16 0) si.is_bitpacked
-            _ => makeTypeMeta T .newtype_val (U16 0) false
-        _ => makeTypeMeta T .opaque_other (U16 0) false
-
-private appendU16Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U16 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-        out.append (/instr/castWrap U8 v)
-        out.append (/instr/castWrap U8 (v bshr 8))
-
-private appendU32Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U32 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-        out.append (/instr/castWrap U8 v)
-        out.append (/instr/castWrap U8 (v bshr 8))
-        out.append (/instr/castWrap U8 (v bshr 16))
-        out.append (/instr/castWrap U8 (v bshr 24))
-
-private appendU64Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U64 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-        appendU32Le out (/instr/castWrap U32 v)
-        appendU32Le out (/instr/castWrap U32 (v bshr 32))
-
-private readU8Checked = fun src: str $R, pos: ptr $Rp USize -> U8
-    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
-        when pos.* >= src.len.
-            /ctrl/fail 'CorruptSchema "unexpected end of TypeSchema binary stream"
-        b = src[pos.*]
-        pos.* <- pos.* + 1
-        b
-
-private readU16LeChecked = fun src: str $R, pos: ptr $Rp USize -> U16
-    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
-        b0 = readU8Checked src pos
-        b1 = readU8Checked src pos
-        U16 b0 bor (U16 b1 bshl 8)
-
-private readU32LeChecked = fun src: str $R, pos: ptr $Rp USize -> U32
-    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
-        b0 = readU8Checked src pos
-        b1 = readU8Checked src pos
-        b2 = readU8Checked src pos
-        b3 = readU8Checked src pos
-        U32 b0 bor (U32 b1 bshl 8) bor (U32 b2 bshl 16) bor (U32 b3 bshl 24)
-
-private readU64LeChecked = fun src: str $R, pos: ptr $Rp USize -> U64
-    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
-        lo = readU32LeChecked src pos
-        hi = readU32LeChecked src pos
-        U64 lo bor (U64 hi bshl 32)
-
-private readBytesChecked = fun src: str $R, pos: ptr $Rp USize, len: USize -> str R
-    with [/mem/ReadWrite Rp, /ctrl/Err].
-        when len > src.len - pos.*.
-            /ctrl/fail 'CorruptSchema "TypeSchema payload slice exceeds input bounds"
-        start = pos.*
-        pos.* <- start + len
-        src[start ..< start + len]
-
-private scalarKindFromU8 = fun raw: U8 -> ScalarKind with [/ctrl/Err].
-    match raw.
-        0 => .unit
-        1 => .bool
-        2 => .uint
-        3 => .sint
-        4 => .float
-        5 => .enum_val
-        6 => .struct_val
-        7 => .union_val
-        8 => .array_val
-        9 => .vec_val
-        10 => .opt_val
-        11 => .newtype_val
-        12 => .opaque_other
-        _ => /ctrl/fail 'CorruptSchema "invalid ScalarKind discriminant in TypeSchema"
-
 ;;; Runtime schema descriptor derived at compile time via `/refl/*` for a registered ECS type.
 public TypeSchema = fun RM: Region -> Type.
     FieldList = /mem/ArrayList RM FieldSchema
@@ -209,17 +111,11 @@ public TypeSchema = fun RM: Region -> Type.
             self.string_pool.deinit ()
             self.default_pool.deinit ()
 
-        private internStr = fun self: ptr $R Self, s: str $Rs -> U32
-            with [/mem/ReadWrite R, /mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-                off = /instr/castWrap U32 (self.string_pool.len ())
-                when s.len > 0.
-                    self.string_pool.appendSlice s
-                off
-
         ;;; Construct a `TypeSchema` from compile-time `/refl/*` metadata for type `T`.
         fromType = fun erase T: Type, stable_name: str $Rn -> Self
             with [/mem/Read Rn, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 tm = metaFor T
+
                 sc = local Self{
                     .layout_hash = /refl/layoutHash T
                     .size = /instr/castWrap U32 (/refl/sizeOf T)
@@ -242,6 +138,7 @@ public TypeSchema = fun RM: Region -> Type.
                     fn_off = sc.internStr fname
                     ft_off = sc.internStr ftname
                     fm = metaFor f.ty
+
                     sc.fields.append FieldSchema{
                         .name_off = fn_off
                         .name_len = /instr/castWrap U32 fname.len
@@ -256,6 +153,7 @@ public TypeSchema = fun RM: Region -> Type.
                         .bit_width = fm.bitWidth ()
                         .has_default = f.has_default
                     }
+
                 sc
 
         ;;; Construct a `TypeSchema` for `T` and capture exact per-field default bytes from `default_val` (e.g. `T{}` / `T{ .../refl/defaults }`).
@@ -265,6 +163,7 @@ public TypeSchema = fun RM: Region -> Type.
                 unwind defer sc.deinit ()
 
                 sz = /refl/sizeOf T
+
                 if sz > 0.
                     loc = local default_val
                     raw = /unsafe/eraseAction (/mem/asBytes @loc)
@@ -277,14 +176,18 @@ public TypeSchema = fun RM: Region -> Type.
                     ;; Map each field's default slice directly into the captured default instance bytes.
                     n = sc.fields.len ()
                     i = local USize 0
+
                     while i < n.
                         fp = sc.fields.getPtr i catch unreachable
+
                         when fp.size > 0, U64 fp.offset + U64 fp.size <= U64 sz.
                             fp.default_off <- base_off + fp.offset
                             fp.default_len <- fp.size
+
                         i <- i + 1
                 else
                     sc.has_default_instance <- true
+
                 sc
 
         ;;; Construct a minimal raw schema (0 fields) for dynamic or guest-registered types.
@@ -302,6 +205,7 @@ public TypeSchema = fun RM: Region -> Type.
                 .is_tag = size == 0
             }
             unwind defer sc.deinit ()
+
             sc.name_off <- sc.internStr stable_name
             sc.name_len <- /instr/castWrap U32 stable_name.len
             sc.type_name_off <- sc.name_off
@@ -327,17 +231,11 @@ public TypeSchema = fun RM: Region -> Type.
                     .default_instance_len = self.default_instance_len
                 }
                 unwind defer out.deinit ()
+
                 out.fields.appendSlice (self.fields.slice ())
                 out.string_pool.appendSlice (self.string_pool.slice ())
                 out.default_pool.appendSlice (self.default_pool.slice ())
                 out
-
-        private poolSlice = fun self: ptr $R Self, off: U32, len: U32 -> str RM
-            with [/mem/Read R].
-                when len == 0. return /mem/emptySlice RM U8
-                sl = self.string_pool.slice ()
-                start = /instr/castWrap USize off
-                sl[start ..< start + /instr/castWrap USize len]
 
         ;;; Return the stable registered name of this schema.
         name = fun self: ptr $R Self -> str RM with [/mem/Read R].
@@ -370,6 +268,7 @@ public TypeSchema = fun RM: Region -> Type.
         ;;; Return the captured default byte slice for field `f` (empty if not captured).
         fieldDefaultBytes = fun self: ptr $R Self, f: FieldSchema -> str RM with [/mem/Read R].
             when f.default_len == 0. return /mem/emptySlice RM U8
+
             sl = self.default_pool.slice ()
             start = /instr/castWrap USize f.default_off
             sl[start ..< start + /instr/castWrap USize f.default_len]
@@ -378,6 +277,7 @@ public TypeSchema = fun RM: Region -> Type.
         defaultInstanceBytes = fun self: ptr $R Self -> str RM with [/mem/Read R].
             when not self.has_default_instance or self.default_instance_len == 0.
                 return /mem/emptySlice RM U8
+
             sl = self.default_pool.slice ()
             start = /instr/castWrap USize self.default_instance_off
             sl[start ..< start + /instr/castWrap USize self.default_instance_len]
@@ -387,10 +287,14 @@ public TypeSchema = fun RM: Region -> Type.
             with [/mem/Read R, /mem/Read Rt, /mem/Read RM].
                 sl = self.fields.slice ()
                 i = local USize 0
+
                 while i < sl.len.
                     f = sl[i]
+
                     when /str/eql (self.fieldName f) target. return f
+
                     i <- i + 1
+
                 null
 
         ;;; Encode this `TypeSchema` in canonical little-endian binary format onto `out`.
@@ -405,10 +309,12 @@ public TypeSchema = fun RM: Region -> Type.
                 appendU64Le out self.layout_hash
                 appendU32Le out self.size
                 appendU32Le out self.align
+
                 flags : U8 = (if self.is_portable. U8 1 else 0)
                     bor (if self.is_tag. U8 2 else 0)
                     bor (if self.is_bitpacked. U8 4 else 0)
                     bor (if self.has_default_instance. U8 8 else 0)
+
                 out.append flags
 
                 def_inst = self.defaultInstanceBytes ()
@@ -418,6 +324,7 @@ public TypeSchema = fun RM: Region -> Type.
                 fs = self.fields.slice ()
                 appendU32Le out (/instr/castWrap U32 fs.len)
                 i = local USize 0
+
                 while i < fs.len.
                     f = fs[i]
                     fnm = self.fieldName f
@@ -476,6 +383,7 @@ public TypeSchema = fun RM: Region -> Type.
 
                 fcount = USize (readU32LeChecked src pos)
                 fi = local USize 0
+
                 while fi < fcount.
                     fn_len = USize (readU32LeChecked src pos)
                     fnm = readBytesChecked src pos fn_len
@@ -495,6 +403,7 @@ public TypeSchema = fun RM: Region -> Type.
                     fn_off = sc.internStr fnm
                     ft_off = sc.internStr ftnm
                     fd_off = /instr/castWrap U32 (sc.default_pool.len ())
+
                     when f_dbytes.len > 0.
                         sc.default_pool.appendSlice f_dbytes
 
@@ -514,5 +423,126 @@ public TypeSchema = fun RM: Region -> Type.
                         .default_off = if f_dbytes.len > 0. fd_off else 0
                         .default_len = /instr/castWrap U32 f_dbytes.len
                     }
+
                     fi <- fi + 1
+
                 sc
+
+        private internStr = fun self: ptr $R Self, s: str $Rs -> U32
+            with [/mem/ReadWrite R, /mem/Read Rs, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                off = /instr/castWrap U32 (self.string_pool.len ())
+
+                when s.len > 0.
+                    self.string_pool.appendSlice s
+
+                off
+
+        private poolSlice = fun self: ptr $R Self, off: U32, len: U32 -> str RM
+            with [/mem/Read R].
+                when len == 0. return /mem/emptySlice RM U8
+
+                sl = self.string_pool.slice ()
+                start = /instr/castWrap USize off
+                sl[start ..< start + /instr/castWrap USize len]
+
+private TypeMeta = interface.
+    kind : fun -> ScalarKind
+    bitWidth : fun -> U16
+    isBitpacked : fun -> Bool
+
+private makeTypeMeta = fun T: Type, erase k: ScalarKind, erase bw: U16, erase bp: Bool -> TypeMeta T.
+    instance TypeMeta T.
+        kind = fun. k
+        bitWidth = fun. bw
+        isBitpacked = fun. bp
+
+private metaFor = fun T: Type -> TypeMeta T.
+    match /refl/typeInfo T.
+        .unit _ => makeTypeMeta T .unit (U16 0) false
+        .bool _ => makeTypeMeta T .bool (U16 1) false
+        .int ii => makeTypeMeta T (if ii.signed. .sint else .uint) ii.bits false
+        .float fi => makeTypeMeta T .float fi.bits false
+        .enum _ => makeTypeMeta T .enum_val (U16 0) false
+        .struct si => makeTypeMeta T .struct_val (U16 0) si.is_bitpacked
+        .union _ => makeTypeMeta T .union_val (U16 0) false
+        .array _ => makeTypeMeta T .array_val (U16 0) false
+        .vec _ => makeTypeMeta T .vec_val (U16 0) false
+        .opt _ => makeTypeMeta T .opt_val (U16 0) false
+
+        .newtype ni => match /refl/typeInfo ni.underlying.
+            .struct si => makeTypeMeta T .newtype_val (U16 0) si.is_bitpacked
+            _ => makeTypeMeta T .newtype_val (U16 0) false
+
+        _ => makeTypeMeta T .opaque_other (U16 0) false
+
+private appendU16Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U16 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+
+private appendU32Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+        out.append (/instr/castWrap U8 (v bshr 16))
+        out.append (/instr/castWrap U8 (v bshr 24))
+
+private appendU64Le = fun out: ptr $Ro (/mem/ArrayList $RM U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+        appendU32Le out (/instr/castWrap U32 v)
+        appendU32Le out (/instr/castWrap U32 (v bshr 32))
+
+private readU8Checked = fun src: str $R, pos: ptr $Rp USize -> U8
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        when pos.* >= src.len.
+            /ctrl/fail 'CorruptSchema "unexpected end of TypeSchema binary stream"
+
+        b = src[pos.*]
+        pos.* <- pos.* + 1
+        b
+
+private readU16LeChecked = fun src: str $R, pos: ptr $Rp USize -> U16
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        b0 = readU8Checked src pos
+        b1 = readU8Checked src pos
+        U16 b0 bor (U16 b1 bshl 8)
+
+private readU32LeChecked = fun src: str $R, pos: ptr $Rp USize -> U32
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        b0 = readU8Checked src pos
+        b1 = readU8Checked src pos
+        b2 = readU8Checked src pos
+        b3 = readU8Checked src pos
+        U32 b0 bor (U32 b1 bshl 8) bor (U32 b2 bshl 16) bor (U32 b3 bshl 24)
+
+private readU64LeChecked = fun src: str $R, pos: ptr $Rp USize -> U64
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        lo = readU32LeChecked src pos
+        hi = readU32LeChecked src pos
+        U64 lo bor (U64 hi bshl 32)
+
+private readBytesChecked = fun src: str $R, pos: ptr $Rp USize, len: USize -> str R
+    with [/mem/ReadWrite Rp, /ctrl/Err].
+        when len > src.len - pos.*.
+            /ctrl/fail 'CorruptSchema "TypeSchema payload slice exceeds input bounds"
+
+        start = pos.*
+        pos.* <- start + len
+        src[start ..< start + len]
+
+private scalarKindFromU8 = fun raw: U8 -> ScalarKind with [/ctrl/Err].
+    match raw.
+        0 => .unit
+        1 => .bool
+        2 => .uint
+        3 => .sint
+        4 => .float
+        5 => .enum_val
+        6 => .struct_val
+        7 => .union_val
+        8 => .array_val
+        9 => .vec_val
+        10 => .opt_val
+        11 => .newtype_val
+        12 => .opaque_other
+        _ => /ctrl/fail 'CorruptSchema "invalid ScalarKind discriminant in TypeSchema"

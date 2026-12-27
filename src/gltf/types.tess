@@ -41,6 +41,7 @@ public GltfId = newtype U32 with
     ;;; Return the zero-based slot index (undefined for `invalid`).
     slot = fun self: Self -> USize.
         raw_slot = U32 self band 0xFFFF
+
         if raw_slot == 0. 0 else USize (raw_slot - 1)
 
     ;;; Return the 16-bit generation tag.
@@ -144,6 +145,7 @@ public accessorTypeName = fun at: AccessorType -> str 'Constant.
 ;;; Return the packed byte size of one element of `(at, ct)`, accounting for glTF matrix column padding.
 public accessorElementByteSize = fun at: AccessorType, ct: ComponentType -> USize.
     cs = componentByteSize ct
+
     match at.
         .mat2 => if cs == 1. 8 else if cs == 2. 8 else 16
         .mat3 => if cs == 1. 12 else if cs == 2. 24 else 36
@@ -752,17 +754,21 @@ public GltfDocument = fun R: Region -> Type.
         ;;; Borrow the UTF-8 string slice referenced by `span`.
         strSlice = fun self: ptr $Rs Self, span: StrSpan -> str R with [/mem/Read Rs].
             when span.len == 0. return /mem/emptySlice R U8
+
             all = self.strings.slice ()
             s = USize span.start
             e = s + USize span.len
+
             if e <= all.len. all[s ..< e] else /mem/emptySlice R U8
 
         ;;; Borrow the raw binary slice referenced by `span`.
         byteSlice = fun self: ptr $Rs Self, span: ByteSpan -> str R with [/mem/Read Rs].
             when span.len == 0. return /mem/emptySlice R U8
+
             all = self.bin_data.slice ()
             s = USize span.start
             e = s + USize span.len
+
             if e <= all.len. all[s ..< e] else /mem/emptySlice R U8
 
         ;;; Borrow the resolved byte slice for buffer `buf_idx`, unwinding `/ctrl/Err` if unresolved or out of range.
@@ -785,8 +791,10 @@ public GltfDocument = fun R: Region -> Type.
             buf = self.bufferBytes bv.buffer
             off = USize bv.byte_offset
             len = USize bv.byte_length
+
             /ctrl/assert 'OutOfBounds (off <= buf.len and len <= buf.len - off).
                 "bufferView range exceeds backing buffer length"
+
             buf[off ..< off + len]
 
         ;;; Borrow the encoded image bytes for `images[img_idx]` (via `bufferView` or resolved `data`), or empty slice if unresolved.
@@ -796,6 +804,7 @@ public GltfDocument = fun R: Region -> Type.
             /ctrl/Err
         ].
             img = self.images.get (USize img_idx) catch /ctrl/fail 'InvalidIndex "image index out of bounds"
+
             match img.buffer_view.
                 val bv => self.bufferViewBytes bv
                 null => if img.resolved. self.byteSlice img.data else /mem/emptySlice R U8
@@ -819,6 +828,7 @@ public GltfDocument = fun R: Region -> Type.
                 all = self.primitive_attributes.slice ()
                 s = USize prim.attributes.start
                 e = s + USize prim.attributes.len
+
                 if e <= all.len. all[s ..< e] else /mem/emptySlice R PrimitiveAttribute
 
         ;;; Look up the accessor index for a standard `AttributeSemantic` on `prim`, or `null` if absent.
@@ -826,9 +836,12 @@ public GltfDocument = fun R: Region -> Type.
             with [/mem/Read Rs, /mem/Read R].
                 attrs = self.primitiveAttrs prim
                 i = local USize 0
+
                 while i < attrs.len.
                     when attrs[i].semantic == sem. return attrs[i].accessor
+
                     i <- i + 1
+
                 null
 
         ;;; Borrow the morph target descriptors of `prim`.
@@ -837,6 +850,7 @@ public GltfDocument = fun R: Region -> Type.
                 all = self.morph_targets.slice ()
                 s = USize prim.targets.start
                 e = s + USize prim.targets.len
+
                 if e <= all.len. all[s ..< e] else /mem/emptySlice R MorphTarget
 
         ;;; Borrow the attribute bindings of a `MorphTarget`.
@@ -845,6 +859,7 @@ public GltfDocument = fun R: Region -> Type.
                 all = self.morph_attributes.slice ()
                 s = USize mt.attributes.start
                 e = s + USize mt.attributes.len
+
                 if e <= all.len. all[s ..< e] else /mem/emptySlice R PrimitiveAttribute
 
         ;;; Borrow the child node index slice for `node`.
@@ -852,6 +867,7 @@ public GltfDocument = fun R: Region -> Type.
             all = self.node_children.slice ()
             s = USize node.children.start
             e = s + USize node.children.len
+
             if e <= all.len. all[s ..< e] else /mem/emptySlice R U32
 
         ;;; Borrow the root node index slice for `scenes[scene_idx]`.
@@ -918,6 +934,7 @@ public GltfDocument = fun R: Region -> Type.
             /mem/Read R
         ].
             t = self.textures.get (USize tex_idx) catch return null
+
             match t.basisu_source.
                 val bi => bi
                 null => t.source
@@ -943,6 +960,7 @@ public GltfAabb = newtype struct {
             /math/min self.min[1] p[1]
             /math/min self.min[2] p[2]
         ]
+
         self.max <- [
             /math/max self.max[0] p[0]
             /math/max self.max[1] p[1]
@@ -972,21 +990,31 @@ public GltfAabb = newtype struct {
     ;;; Return a new AABB enclosing all 8 corners of `self` transformed by `m`.
     transform = fun self: Self, m: /math/Mat4 -> Self.
         unless self.isValid (). return empty
+
         out = local empty
         ix = local U32 0
+
         while ix < 2.
             cx = if ix == 0. self.min[0] else self.max[0]
+
             iy = local U32 0
+
             while iy < 2.
                 cy = if iy == 0. self.min[1] else self.max[1]
+
                 iz = local U32 0
+
                 while iz < 2.
                     cz = if iz == 0. self.min[2] else self.max[2]
+
                     tp = m.mulVec [cx, cy, cz, 1.0]
                     out.expandPoint [tp[0], tp[1], tp[2]]
                     iz <- iz + 1
+
                 iy <- iy + 1
+
             ix <- ix + 1
+
         out
 
 ;;; Full unpacked vertex produced by `extractPrimitiveGeometry`.
@@ -1120,10 +1148,13 @@ public GltfPose = fun R: Region -> Type.
             /mem/Read R
         ].
             idx = USize node_idx
+
             when idx >= self.morph_offsets.len (). return /mem/emptySlice R F32
+
             off = USize (self.morph_offsets.get idx catch 0)
             cnt = USize (self.morph_counts.get idx catch 0)
             all = self.morph_weights.slice ()
+
             if off + cnt <= all.len. all[off ..< off + cnt] else /mem/emptySlice R F32
 
 ;;; Evaluated joint skinning matrices (`inv(meshWorld) * jointWorld * inverseBindMatrix`) for one skin.

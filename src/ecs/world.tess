@@ -9,52 +9,6 @@
 ;;; Bevy-style `Resource` singletons, cross-world `transferEntity`/`transferSubtree`, and
 ;;; self-describing `serializeWorld`/`deserializeWorld`.
 
-EntityId = ~/ecs/types/EntityId
-WorldId = ~/ecs/types/WorldId
-ComponentId = ~/ecs/types/ComponentId
-ResourceId = ~/ecs/types/ResourceId
-EventId = ~/ecs/types/EventId
-RelationId = ~/ecs/types/RelationId
-ArchetypeId = ~/ecs/types/ArchetypeId
-Component = ~/ecs/types/Component
-Resource = ~/ecs/types/Resource
-Event = ~/ecs/types/Event
-Relation = ~/ecs/types/Relation
-RelationKind = ~/ecs/types/RelationKind
-EventResult = ~/ecs/types/EventResult
-Priority = ~/ecs/types/Priority
-Propagation = ~/ecs/types/Propagation
-
-SlabAllocator = ~/ecs/slab/SlabAllocator
-TypeSchema = ~/ecs/schema/TypeSchema
-TypeRegistry = ~/ecs/registry/TypeRegistry
-ArchetypeStore = ~/ecs/archetype/ArchetypeStore
-EntityAllocator = ~/ecs/commands/EntityAllocator
-CommandQueue = ~/ecs/commands/CommandQueue
-RelationStore = ~/ecs/relation/RelationStore
-EventContext = ~/ecs/events/EventContext
-EventBus = ~/ecs/events/EventBus
-EventCursor = ~/ecs/events/EventCursor
-EventQueueStore = ~/ecs/events/EventQueueStore
-ErasedHandlerFnFor = ~/ecs/events/ErasedHandlerFnFor
-TypedHandlerFnFor = ~/ecs/events/TypedHandlerFnFor
-TagHandlerFnFor = ~/ecs/events/TagHandlerFnFor
-GlobalHandlerFnFor = ~/ecs/events/GlobalHandlerFnFor
-QueryFilter = ~/ecs/query/QueryFilter
-ResourceStore = ~/ecs/resources/ResourceStore
-SnapshotHeader = ~/ecs/serialize/SnapshotHeader
-
-private sortCompIdsAsc = fun ids: ptr $R slice ComponentId -> () with [/mem/ReadWrite R].
-    i = local USize 1
-    while i < ids.len.
-        key = ids[i]
-        j = local i
-        while j > 0, ids[j - 1].raw () > key.raw ().
-            ids[j] <- ids[j - 1]
-            j <- j - 1
-        ids[j] <- key
-        i <- i + 1
-
 ;;; Multi-world archetypal SoA ECS container parameterized over metadata region `RM` and slab region `RSlab`.
 public World = fun RM: Region, RSlab: Region -> Type.
     Slab = SlabAllocator RM RSlab
@@ -67,6 +21,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
     Ctx = EventContext RM RSlab
     Bus = EventBus RM RSlab
     HandlerFn = ErasedHandlerFnFor RM RSlab Ctx
+
     State = struct {
         .world_id: WorldId
         .slab: ptr RM Slab
@@ -114,13 +69,16 @@ public World = fun RM: Region, RSlab: Region -> Type.
             /ctrl/assert 'InvalidArgument (world_id.isValid ()). "WorldId must be non-zero"
             slab_ptr = /mem/create RM Slab
             unwind defer /mem/destroy slab_ptr
+
             slab_ptr.* <- Slab.initOwned initial_bytes
             unwind defer slab_ptr.deinit ()
 
             st = /mem/create RM State
             unwind defer /mem/destroy st
+
             arch = Archs.init ()
             bus = Bus.init ()
+
             st.* <- State{
                 .world_id = world_id
                 .slab = slab_ptr
@@ -133,6 +91,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 .bus = bus
                 .commands = Cmds.empty
             }
+
             Self{ .state = st }
 
         ;;; Create a `World` backed by an external `RSlab` linear memory slice.
@@ -144,13 +103,16 @@ public World = fun RM: Region, RSlab: Region -> Type.
             /ctrl/assert 'InvalidArgument (world_id.isValid ()). "WorldId must be non-zero"
             slab_ptr = /mem/create RM Slab
             unwind defer /mem/destroy slab_ptr
+
             slab_ptr.* <- Slab.initExternal buf
             unwind defer slab_ptr.deinit ()
 
             st = /mem/create RM State
             unwind defer /mem/destroy st
+
             arch = Archs.init ()
             bus = Bus.init ()
+
             st.* <- State{
                 .world_id = world_id
                 .slab = slab_ptr
@@ -163,6 +125,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 .bus = bus
                 .commands = Cmds.empty
             }
+
             Self{ .state = st }
 
         ;;; Create a `World` sharing an externally managed `SlabAllocator RM RSlab` isolated by `world_id`.
@@ -174,8 +137,10 @@ public World = fun RM: Region, RSlab: Region -> Type.
             /ctrl/assert 'InvalidArgument (world_id.isValid ()). "WorldId must be non-zero"
             st = /mem/create RM State
             unwind defer /mem/destroy st
+
             arch = Archs.init ()
             bus = Bus.init ()
+
             st.* <- State{
                 .world_id = world_id
                 .slab = slab_ptr
@@ -188,6 +153,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 .bus = bus
                 .commands = Cmds.empty
             }
+
             Self{ .state = st }
 
         ;;; Release all world state and free every slab allocation owned by this world.
@@ -204,9 +170,11 @@ public World = fun RM: Region, RSlab: Region -> Type.
                     st.archetypes.deinit slab_ptr wid
                     st.entities.deinit ()
                     st.registry.deinit ()
+
                     when owns.
                         slab_ptr.deinit ()
                         /mem/destroy slab_ptr
+
                     /mem/destroy st
                     self.state <- null
 
@@ -481,8 +449,10 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 wid = st.world_id
                 n = st.commands.commands.len ()
                 i = local USize 0
+
                 while i < n.
                     cmd = st.commands.commands.get i catch unreachable
+
                     match cmd.tag.
                         .spawn => do
                             when st.entities.isPending cmd.entity.
@@ -495,8 +465,10 @@ public World = fun RM: Region, RSlab: Region -> Type.
                                 if sp.state == .alive.
                                     st.relations.removeAllForEntity cmd.entity
                                     arch = st.archetypes.getPtr sp.archetype_id
+
                                     when arch.swapRemoveRow st.slab sp.row is val moved_ent.
                                         st.entities.setLocation moved_ent sp.archetype_id sp.row
+
                                     st.entities.free cmd.entity
                                 else when sp.state == .pending.
                                     st.entities.free cmd.entity
@@ -507,8 +479,10 @@ public World = fun RM: Region, RSlab: Region -> Type.
                                 cur_row = sp.row
                                 cur_arch = st.archetypes.getPtr cur_arch_id
                                 payload = st.commands.payloadSlice cmd.payload_offset cmd.payload_size
+
                                 match cur_arch.findColumn cmd.comp_id.
                                     val existing_col => cur_arch.writeColumnRaw st.slab existing_col cur_row payload
+
                                     null => do
                                         dst_id = st.archetypes.getAddTarget cur_arch_id cmd.comp_id @st.registry
                                         mig = st.archetypes.migrateRow
@@ -529,8 +503,10 @@ public World = fun RM: Region, RSlab: Region -> Type.
                                 cur_arch_id = sp.archetype_id
                                 cur_row = sp.row
                                 cur_arch = st.archetypes.getPtr cur_arch_id
+
                                 when cur_arch.hasComponent cmd.comp_id.
                                     dst_id = st.archetypes.getRemoveTarget cur_arch_id cmd.comp_id @st.registry
+
                                     mig = st.archetypes.migrateRow
                                         cur_arch_id
                                         cur_row
@@ -540,8 +516,10 @@ public World = fun RM: Region, RSlab: Region -> Type.
                                         wid
                                         null
                                         (/mem/emptySlice RM U8)
+
                                     when mig.moved_src_entity is val moved_ent.
                                         st.entities.setLocation moved_ent cur_arch_id cur_row
+
                                     st.entities.setLocation cmd.entity dst_id mig.dst_row
 
                         .link => do
@@ -560,12 +538,15 @@ public World = fun RM: Region, RSlab: Region -> Type.
         despawnImmediate = fun self: ptr $R Self, e: EntityId -> ()
             with [/mem/Read R, /mem/ReadWrite RM, /mem/ReadWrite RSlab, /mem/Alloc RM, /ctrl/Err].
                 st = self.statePtr ()
+
                 when st.entities.getSlotPtr e is val sp.
                     if sp.state == .alive.
                         st.relations.removeAllForEntity e
                         arch = st.archetypes.getPtr sp.archetype_id
+
                         when arch.swapRemoveRow st.slab sp.row is val moved_ent.
                             st.entities.setLocation moved_ent sp.archetype_id sp.row
+
                         st.entities.free e
                     else when sp.state == .pending.
                         st.entities.free e
@@ -610,65 +591,89 @@ public World = fun RM: Region, RSlab: Region -> Type.
         getCompOffset = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId -> U32
             with [/mem/Read R, /mem/Read RM, /ctrl/Err].
                 st = self.statePtr ()
+
                 when st.entities.getSlotPtr e is val sp, sp.state == .alive.
                     arch = st.archetypes.getPtr sp.archetype_id
+
                     when arch.findColumn comp_id is val col_idx.
                         col = arch.columns.get (/instr/castWrap USize col_idx) catch unreachable
+
                         when col.elem_size == 0 or col.slab_offset == 0. return 0
+
                         return col.slab_offset + sp.row * col.elem_size
+
                 0
 
         ;;; Return `true` when `e` is alive and has raw `comp_id`.
         hasCompId = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId -> Bool
             with [/mem/Read R, /mem/Read RM, /ctrl/Err].
                 st = self.statePtr ()
+
                 when st.entities.getSlotPtr e is val sp, sp.state == .alive.
                     return (st.archetypes.getPtr sp.archetype_id).hasComponent comp_id
+
                 false
 
         ;;; Read raw component bytes for `comp_id` on entity `e` into `out_buf`, returning bytes copied.
         readCompRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, out_buf: str $Ro -> U32
             with [/mem/Read R, /mem/Read RM, /mem/Read RSlab, /mem/Write Ro, /ctrl/Err].
                 st = self.statePtr ()
+
                 when st.entities.getSlotPtr e is val sp, sp.state == .alive.
                     arch = st.archetypes.getPtr sp.archetype_id
+
                     when arch.findColumn comp_id is val col_idx.
                         src = arch.readColumnRaw st.slab col_idx sp.row
+
                         when src.len == 0. return 0
+
                         /ctrl/assert 'BufferTooSmall (out_buf.len >= src.len). "readCompRaw output buffer too small"
                         /mem/move out_buf[0 ..< src.len] src
+
                         return /instr/castWrap U32 src.len
+
                 0
 
         ;;; Overwrite an existing component `comp_id` on an alive entity in place, returning `true` on success.
         writeCompRaw = fun self: ptr $R Self, e: EntityId, comp_id: ComponentId, data: str $Rd -> Bool
             with [/mem/Read R, /mem/Read Rd, /mem/Read RM, /mem/Write RSlab, /ctrl/Err].
                 st = self.statePtr ()
+
                 when st.entities.getSlotPtr e is val sp, sp.state == .alive.
                     arch = st.archetypes.getPtr sp.archetype_id
+
                     when arch.findColumn comp_id is val col_idx.
                         col = arch.columns.get (/instr/castWrap USize col_idx) catch unreachable
+
                         when data.len != USize col.elem_size. return false
+
                         arch.writeColumnRaw st.slab col_idx sp.row data
+
                         return true
+
                 false
 
         ;;; Borrow a zero-copy typed component pointer in `RSlab` for an alive entity.
         get = fun self: ptr $R Self, e: EntityId, comp: Component $T -> opt ptr RSlab T
             with [/mem/Read R, /mem/Read RM, /ctrl/Err].
                 st = self.statePtr ()
+
                 when st.entities.getSlotPtr e is val sp, sp.state == .alive.
                     arch = st.archetypes.getPtr sp.archetype_id
+
                     when arch.findColumn comp.id is val col_idx.
                         return arch.columnPtrAt st.slab T col_idx sp.row
+
                 null
 
         ;;; Return `true` when `e` is alive and has component `comp`.
         has = fun self: ptr $R Self, e: EntityId, comp: Component $T -> Bool
             with [/mem/Read R, /mem/Read RM, /ctrl/Err].
                 st = self.statePtr ()
+
                 when st.entities.getSlotPtr e is val sp, sp.state == .alive.
                     return (st.archetypes.getPtr sp.archetype_id).hasComponent comp.id
+
                 false
 
         ;;; Return all outgoing targets of `(src, rel)`.
@@ -787,11 +792,15 @@ public World = fun RM: Region, RSlab: Region -> Type.
             /ctrl/Err
         ].
             st = self.statePtr ()
+
             nbytes : USize = if payload_bytes.len == 0. 1 else payload_bytes.len
+
             staged = /mem/alloc RM U8 nbytes
             defer /mem/free staged
+
             when payload_bytes.len > 0.
                 /mem/move staged payload_bytes
+
             res = (@st.bus).fireBus
                 st.world_id
                 st.slab
@@ -806,8 +815,10 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged.ptr))
                 prop
                 0
+
             when payload_bytes.len > 0.
                 /mem/move payload_bytes staged
+
             res
 
         ;;; Fire a typed event synchronously on `target` with propagation `prop`, mutating `payload` in place.
@@ -830,7 +841,9 @@ public World = fun RM: Region, RSlab: Region -> Type.
             st = self.statePtr ()
             staged = /mem/create RM E
             defer /mem/destroy staged
+
             staged.* <- payload.*
+
             res = (@st.bus).fireBus
                 st.world_id
                 st.slab
@@ -845,6 +858,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged))
                 prop
                 0
+
             payload.* <- staged.*
             res
 
@@ -864,11 +878,15 @@ public World = fun RM: Region, RSlab: Region -> Type.
             /ctrl/Err
         ].
             st = self.statePtr ()
+
             nbytes : USize = if payload_bytes.len == 0. 1 else payload_bytes.len
+
             staged = /mem/alloc RM U8 nbytes
             defer /mem/free staged
+
             when payload_bytes.len > 0.
                 /mem/move staged payload_bytes
+
             res = (@st.bus).fireGlobalBus
                 st.world_id
                 st.slab
@@ -881,8 +899,10 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 ev_id
                 (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged.ptr))
                 0
+
             when payload_bytes.len > 0.
                 /mem/move payload_bytes staged
+
             res
 
         ;;; Fire a typed world-level (global) event synchronously, mutating `payload` in place.
@@ -903,7 +923,9 @@ public World = fun RM: Region, RSlab: Region -> Type.
             st = self.statePtr ()
             staged = /mem/create RM E
             defer /mem/destroy staged
+
             staged.* <- payload.*
+
             res = (@st.bus).fireGlobalBus
                 st.world_id
                 st.slab
@@ -916,6 +938,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 ev.id
                 (/unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) staged))
                 0
+
             payload.* <- staged.*
             res
 
@@ -959,16 +982,21 @@ public World = fun RM: Region, RSlab: Region -> Type.
             cnt = self.readEventCount ev.id since
             next_seq = local since
             i = local U32 0
+
             while i < cnt.
                 val_loc = local E undefined
+
                 ns = if /refl/sizeOf E == 0.
                     dummy = local U8 0
                     self.readEventAt ev.id since i (/unsafe/eraseAction (/mem/asBytes @dummy)[0 ..< 0])
                 else
                     self.readEventAt ev.id since i (/unsafe/eraseAction (/mem/asBytes @val_loc))
+
                 when ns > next_seq. next_seq <- ns
+
                 body val_loc
                 i <- i + 1
+
             cursor.* <- EventCursor next_seq
             cnt
 
@@ -1120,6 +1148,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
                 /ctrl/Err
             ].
                 st = self.statePtr ()
+
                 ~/ecs/serialize/serializeWorldStores
                     st.world_id
                     st.slab
@@ -1145,6 +1174,7 @@ public World = fun RM: Region, RSlab: Region -> Type.
             /ctrl/Err
         ].
             st = self.statePtr ()
+
             ~/ecs/serialize/deserializeWorldStores
                 st.world_id
                 st.slab
@@ -1185,73 +1215,6 @@ public deserializeWorld = fun
     /ctrl/Err
 ].
     world.deserializeWorld bytes remap_out
-
-private cloneEntityToDest = fun
-    src: ptr $Rs (World $RM $RSlabA)
-    dst: ptr $Rd (World RM $RSlabB)
-    entity: EntityId
--> EntityId with [
-    /mem/Read Rs
-    /mem/Read Rd
-    /mem/ReadWrite RM
-    /mem/ReadWrite RSlabA
-    /mem/ReadWrite RSlabB
-    /mem/Alloc RM
-    /ctrl/Err
-].
-    src_st = src.statePtr ()
-    dst_st = dst.statePtr ()
-    sp = src_st.entities.getSlotPtr entity orelse /ctrl/fail 'InvalidEntity "source entity is not alive"
-    /ctrl/assert 'InvalidEntity (sp.state == .alive). "source entity is not alive"
-
-    src_arch_id = sp.archetype_id
-    src_row = sp.row
-    src_arch = src_st.archetypes.getPtr src_arch_id
-    col_n = src_arch.columns.len ()
-
-    ;; Map each portable component from `src` to its corresponding `ComponentId` in `dst`.
-    dst_cids = local (/mem/ArrayList RM ComponentId).empty
-    defer dst_cids.deinit ()
-    src_col_for_dst = local (/mem/ArrayList RM USize).empty
-    defer src_col_for_dst.deinit ()
-    sorted_dst_cids = local (/mem/ArrayList RM ComponentId).empty
-    defer sorted_dst_cids.deinit ()
-
-    ci = local USize 0
-    while ci < col_n.
-        col = src_arch.columns.get ci catch unreachable
-        cinfo = src_st.registry.getComponentInfo col.comp_id
-        when cinfo.is_portable.
-            src_schema = src_st.registry.getComponentSchema col.comp_id
-            cloned_sc = src_schema.clone ()
-            dst_cid = dst_st.registry.registerComponentWithSchema cloned_sc
-            dst_cids.append dst_cid
-            sorted_dst_cids.append dst_cid
-            src_col_for_dst.append ci
-        ci <- ci + 1
-
-    sortCompIdsAsc (sorted_dst_cids.slice ())
-    dst_arch_id = dst_st.archetypes.getOrCreate (sorted_dst_cids.slice ()) @dst_st.registry
-
-    new_e = dst_st.entities.reserve ()
-    dst_arch = dst_st.archetypes.getPtr dst_arch_id
-    ;; Allocate destination row first; if `src` and `dst` share one slab, re-borrowing via 32-bit
-    ;; offsets below remains valid even if `pushEntityRow` triggers `slab.growOwned`.
-    dst_row = dst_arch.pushEntityRow dst_st.slab dst_st.world_id new_e
-    dst_st.entities.activate new_e dst_arch_id dst_row
-
-    src_arch_now = src_st.archetypes.getPtr src_arch_id
-    dst_arch_now = dst_st.archetypes.getPtr dst_arch_id
-    k = local USize 0
-    while k < dst_cids.len ().
-        dcid = dst_cids.get k catch unreachable
-        scol_idx = src_col_for_dst.get k catch unreachable
-        src_bytes = src_arch_now.readColumnRaw src_st.slab (/instr/castWrap U32 scol_idx) src_row
-        when src_bytes.len > 0, dst_arch_now.findColumn dcid is val dcol_idx.
-            dst_arch_now.writeColumnRaw dst_st.slab dcol_idx dst_row src_bytes
-        k <- k + 1
-
-    new_e
 
 ;;; Move a single alive entity (and all its portable components) from `src` to `dst`, despawning it from `src`.
 public transferEntity = fun
@@ -1298,27 +1261,33 @@ public transferSubtreeWithMap = fun
     ;; Cycle-safe BFS collecting `root` and all descendants connected by incoming `rel` edges (`child --rel--> parent`).
     subtree = local (/mem/ArrayList RM EntityId).empty
     defer subtree.deinit ()
+
     visited = local (/mem/HashMap RM EntityId Bool).empty
     defer visited.deinit ()
 
     subtree.append root
     visited.put root true
     head = local USize 0
+
     while head < subtree.len ().
         cur = subtree.get head catch unreachable
         head <- head + 1
         children = src_st.relations.sourcesOf cur rel
         ci = local USize 0
+
         while ci < children.len.
             ch = children[ci]
+
             when not visited.contains ch, src_st.entities.isAlive ch.
                 visited.put ch true
                 subtree.append ch
+
             ci <- ci + 1
 
     ;; Clone every entity and its portable components into `dst`, recording `old -> new`.
     n = subtree.len ()
     i = local USize 0
+
     while i < n.
         old_e = subtree.get i catch unreachable
         new_e = cloneEntityToDest src dst old_e
@@ -1327,28 +1296,36 @@ public transferSubtreeWithMap = fun
 
     ;; Reconstruct every relationship edge internal to the transferred subtree in `dst`.
     ei = local USize 0
+
     while ei < n.
         old_u = subtree.get ei catch unreachable
         new_u = remap_out.get old_u orelse unreachable
         out_rels = src_st.relations.outgoingRelsOf old_u
         ri = local USize 0
+
         while ri < out_rels.len.
             src_rel_id = out_rels[ri]
             targets = src_st.relations.targetsOfId old_u src_rel_id
             ti = local USize 0
+
             while ti < targets.len.
                 old_v = targets[ti]
+
                 when remap_out.get old_v is val new_v.
                     rinfo = src_st.registry.getRelationInfo src_rel_id
                     rname = src_st.registry.nameSlice rinfo.name_off rinfo.name_len
                     dst_rel = dst_st.registry.registerRelation rname rinfo.kind
                     dst_st.relations.link new_u dst_rel new_v
+
                 ti <- ti + 1
+
             ri <- ri + 1
+
         ei <- ei + 1
 
     ;; Despawn all transferred entities from `src` (cleans up all remaining edges cleanly).
     di = local USize 0
+
     while di < n.
         old_e = subtree.get di catch unreachable
         src.despawnImmediate old_e
@@ -1374,4 +1351,128 @@ public transferSubtree = fun
 ].
     remap = local (/mem/HashMap RM EntityId EntityId).empty
     defer remap.deinit ()
+
     transferSubtreeWithMap src dst root rel @remap
+
+EntityId = ~/ecs/types/EntityId
+WorldId = ~/ecs/types/WorldId
+ComponentId = ~/ecs/types/ComponentId
+ResourceId = ~/ecs/types/ResourceId
+EventId = ~/ecs/types/EventId
+RelationId = ~/ecs/types/RelationId
+ArchetypeId = ~/ecs/types/ArchetypeId
+Component = ~/ecs/types/Component
+Resource = ~/ecs/types/Resource
+Event = ~/ecs/types/Event
+Relation = ~/ecs/types/Relation
+RelationKind = ~/ecs/types/RelationKind
+EventResult = ~/ecs/types/EventResult
+Priority = ~/ecs/types/Priority
+Propagation = ~/ecs/types/Propagation
+SlabAllocator = ~/ecs/slab/SlabAllocator
+TypeSchema = ~/ecs/schema/TypeSchema
+TypeRegistry = ~/ecs/registry/TypeRegistry
+ArchetypeStore = ~/ecs/archetype/ArchetypeStore
+EntityAllocator = ~/ecs/commands/EntityAllocator
+CommandQueue = ~/ecs/commands/CommandQueue
+RelationStore = ~/ecs/relation/RelationStore
+EventContext = ~/ecs/events/EventContext
+EventBus = ~/ecs/events/EventBus
+EventCursor = ~/ecs/events/EventCursor
+EventQueueStore = ~/ecs/events/EventQueueStore
+ErasedHandlerFnFor = ~/ecs/events/ErasedHandlerFnFor
+TypedHandlerFnFor = ~/ecs/events/TypedHandlerFnFor
+TagHandlerFnFor = ~/ecs/events/TagHandlerFnFor
+GlobalHandlerFnFor = ~/ecs/events/GlobalHandlerFnFor
+QueryFilter = ~/ecs/query/QueryFilter
+ResourceStore = ~/ecs/resources/ResourceStore
+SnapshotHeader = ~/ecs/serialize/SnapshotHeader
+
+private sortCompIdsAsc = fun ids: ptr $R slice ComponentId -> () with [/mem/ReadWrite R].
+    i = local USize 1
+
+    while i < ids.len.
+        key = ids[i]
+        j = local i
+
+        while j > 0, ids[j - 1].raw () > key.raw ().
+            ids[j] <- ids[j - 1]
+            j <- j - 1
+
+        ids[j] <- key
+        i <- i + 1
+
+private cloneEntityToDest = fun
+    src: ptr $Rs (World $RM $RSlabA)
+    dst: ptr $Rd (World RM $RSlabB)
+    entity: EntityId
+-> EntityId with [
+    /mem/Read Rs
+    /mem/Read Rd
+    /mem/ReadWrite RM
+    /mem/ReadWrite RSlabA
+    /mem/ReadWrite RSlabB
+    /mem/Alloc RM
+    /ctrl/Err
+].
+    src_st = src.statePtr ()
+    dst_st = dst.statePtr ()
+    sp = src_st.entities.getSlotPtr entity orelse /ctrl/fail 'InvalidEntity "source entity is not alive"
+    /ctrl/assert 'InvalidEntity (sp.state == .alive). "source entity is not alive"
+
+    src_arch_id = sp.archetype_id
+    src_row = sp.row
+    src_arch = src_st.archetypes.getPtr src_arch_id
+    col_n = src_arch.columns.len ()
+
+    ;; Map each portable component from `src` to its corresponding `ComponentId` in `dst`.
+    dst_cids = local (/mem/ArrayList RM ComponentId).empty
+    defer dst_cids.deinit ()
+
+    src_col_for_dst = local (/mem/ArrayList RM USize).empty
+    defer src_col_for_dst.deinit ()
+
+    sorted_dst_cids = local (/mem/ArrayList RM ComponentId).empty
+    defer sorted_dst_cids.deinit ()
+
+    ci = local USize 0
+
+    while ci < col_n.
+        col = src_arch.columns.get ci catch unreachable
+        cinfo = src_st.registry.getComponentInfo col.comp_id
+
+        when cinfo.is_portable.
+            src_schema = src_st.registry.getComponentSchema col.comp_id
+            cloned_sc = src_schema.clone ()
+            dst_cid = dst_st.registry.registerComponentWithSchema cloned_sc
+            dst_cids.append dst_cid
+            sorted_dst_cids.append dst_cid
+            src_col_for_dst.append ci
+
+        ci <- ci + 1
+
+    sortCompIdsAsc (sorted_dst_cids.slice ())
+    dst_arch_id = dst_st.archetypes.getOrCreate (sorted_dst_cids.slice ()) @dst_st.registry
+
+    new_e = dst_st.entities.reserve ()
+    dst_arch = dst_st.archetypes.getPtr dst_arch_id
+    ;; Allocate destination row first; if `src` and `dst` share one slab, re-borrowing via 32-bit
+    ;; offsets below remains valid even if `pushEntityRow` triggers `slab.growOwned`.
+    dst_row = dst_arch.pushEntityRow dst_st.slab dst_st.world_id new_e
+    dst_st.entities.activate new_e dst_arch_id dst_row
+
+    src_arch_now = src_st.archetypes.getPtr src_arch_id
+    dst_arch_now = dst_st.archetypes.getPtr dst_arch_id
+    k = local USize 0
+
+    while k < dst_cids.len ().
+        dcid = dst_cids.get k catch unreachable
+        scol_idx = src_col_for_dst.get k catch unreachable
+        src_bytes = src_arch_now.readColumnRaw src_st.slab (/instr/castWrap U32 scol_idx) src_row
+
+        when src_bytes.len > 0, dst_arch_now.findColumn dcid is val dcol_idx.
+            dst_arch_now.writeColumnRaw dst_st.slab dcol_idx dst_row src_bytes
+
+        k <- k + 1
+
+    new_e

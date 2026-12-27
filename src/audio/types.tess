@@ -38,6 +38,7 @@ public ClipId = newtype U32 with
     ;;; Return the zero-based slot index (undefined for `invalid`).
     slot = fun self: Self -> USize.
         raw_slot = U32 self band 0xFFFF
+
         if raw_slot == 0. 0 else USize (raw_slot - 1)
 
     ;;; Return the 16-bit generation tag.
@@ -76,6 +77,7 @@ public VoiceId = newtype U32 with
     ;;; Return the zero-based voice slot index (undefined for `invalid`).
     slot = fun self: Self -> USize.
         raw_slot = U32 self band 0xFFFF
+
         if raw_slot == 0. 0 else USize (raw_slot - 1)
 
     ;;; Return the 16-bit generation tag.
@@ -110,6 +112,7 @@ public BusId = newtype U8 with
     ;;; Return the zero-based bus index clamped to `0 ..< max_buses`.
     index = fun self: Self -> USize.
         idx = USize (U8 self)
+
         if idx < max_buses. idx else 0
 
     instance /ops/Eq Self.

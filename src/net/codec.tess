@@ -20,8 +20,10 @@ public lerpAngle = fun a: F32, b: F32, t: F32 -> F32.
     pi: F32 = 3.14159265
     two_pi: F32 = 6.2831853
     diff = local b - a
+
     while diff > pi. diff <- diff - two_pi
     while diff < -pi. diff <- diff + two_pi
+
     a + diff * /math/clamp t 0.0 1.0
 
 ;;; Growable little-endian binary packet writer backed by `/mem/ArrayList R U8`.
@@ -137,6 +139,7 @@ public ByteWriter = fun R: Region -> Type.
         ].
             when data.len > 65535.
                 /ctrl/fail 'PayloadTooLarge "length-prefixed packet field exceeds 65535 bytes"
+
             self.writeU16 (/instr/castWrap U16 data.len)
             self.buf.appendSlice data
 
@@ -177,6 +180,7 @@ public ByteReader = fun R: Region -> Type.
             /ctrl/Err
         ].
             when self.remaining () < 1. /ctrl/fail 'TruncatedPacket "unexpected EOF reading U8"
+
             v = self.src[self.pos]
             self.pos <- self.pos + 1
             v
@@ -188,6 +192,7 @@ public ByteReader = fun R: Region -> Type.
             /ctrl/Err
         ].
             when self.remaining () < 2. /ctrl/fail 'TruncatedPacket "unexpected EOF reading U16"
+
             v = /bits/readLeU16 self.src self.pos
             self.pos <- self.pos + 2
             v
@@ -199,6 +204,7 @@ public ByteReader = fun R: Region -> Type.
             /ctrl/Err
         ].
             when self.remaining () < 4. /ctrl/fail 'TruncatedPacket "unexpected EOF reading U32"
+
             v = /bits/readLeU32 self.src self.pos
             self.pos <- self.pos + 4
             v
@@ -210,6 +216,7 @@ public ByteReader = fun R: Region -> Type.
             /ctrl/Err
         ].
             when self.remaining () < 8. /ctrl/fail 'TruncatedPacket "unexpected EOF reading U64"
+
             v = /bits/readLeU64 self.src self.pos
             self.pos <- self.pos + 8
             v
@@ -247,6 +254,7 @@ public ByteReader = fun R: Region -> Type.
             /ctrl/Err
         ].
             when self.remaining () < n. /ctrl/fail 'TruncatedPacket "unexpected EOF reading raw bytes"
+
             start = self.pos
             self.pos <- start + n
             self.src[start ..< start + n]
@@ -258,7 +266,9 @@ public ByteReader = fun R: Region -> Type.
             /ctrl/Err
         ].
             n = USize (self.readU16 ())
+
             when n > max_len. /ctrl/fail 'FieldTooLarge "length-prefixed field exceeds maximum size"
+
             self.readRaw n
 
 ;;; Sequenced client input entry stored in an `InputRing` for prediction reconciliation.
@@ -307,10 +317,13 @@ public InputRing = fun R: Region, T: Type -> Type.
             when self.entries.len () >= self.max_entries.
                 sl = self.entries.slice ()
                 i = local USize 1
+
                 while i < sl.len.
                     sl[i - 1] <- sl[i]
                     i <- i + 1
+
                 _ = self.entries.pop ()
+
             self.entries.append (InputEntry T){ .seq = seq, .input = input }
 
         ;;; Discard all buffered inputs with sequence `<= ack_seq` (using wrapping sequence comparison).
@@ -320,18 +333,24 @@ public InputRing = fun R: Region, T: Type -> Type.
         ].
             sl = self.entries.slice ()
             drop = local USize 0
+
             while drop < sl.len and not seqGreaterThan sl[drop].seq ack_seq.
                 drop <- drop + 1
+
             when drop > 0.
                 rem = sl.len - drop
                 i = local USize 0
+
                 while i < rem.
                     sl[i] <- sl[i + drop]
                     i <- i + 1
+
                 k = local USize 0
+
                 while k < drop.
                     _ = self.entries.pop ()
                     k <- k + 1
+
             drop
 
         ;;; Borrow the remaining unacknowledged input entries in chronological order for replay.
@@ -350,13 +369,16 @@ public SnapshotClock = newtype struct {
     ;;; Return the fixed simulation timestep in seconds (`1.0 / sim_hz`).
     simDt = fun self: Self -> F32.
         hz = if self.sim_hz == 0. U32 60 else self.sim_hz
+
         1.0 / /refl/convert F32 hz
 
     ;;; Return how many simulation ticks elapse between snapshot broadcasts (`sim_hz / snapshot_hz`, minimum `1`).
     snapshotIntervalTicks = fun self: Self -> U32.
         shz = if self.sim_hz == 0. U32 60 else self.sim_hz
         nhz = if self.snapshot_hz == 0. U32 20 else self.snapshot_hz
+
         iv = shz / nhz
+
         if iv == 0. 1 else iv
 
     ;;; Return `true` when `tick` should emit a world state snapshot.

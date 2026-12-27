@@ -75,30 +75,6 @@ public WorldId = newtype U32 with
         hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
         eql = fun a, b. U32 a == U32 b
 
-private IdU32 = fun _tag: Symbol -> Type.
-    newtype U32 with
-        ;;; Return the underlying 32-bit index.
-        raw = fun self: Self -> U32.
-            U32 self
-
-        ;;; Compute a 64-bit FNV-1a hash of this identifier.
-        hash = fun self: Self -> U64.
-            /hash/fnvMixU32 /hash/fnv_offset (U32 self)
-
-        ;;; Return `true` when two identifiers are equal.
-        eql = fun a: Self, b: Self -> Bool.
-            U32 a == U32 b
-
-        instance /ops/Eq Self.
-            eq = fun a, b. U32 a == U32 b
-
-        instance /ops/Ord Self.
-            lt = fun a, b. U32 a < U32 b
-
-        instance /hash/Hash Self.
-            hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
-            eql = fun a, b. U32 a == U32 b
-
 ;;; Dense runtime identifier for a registered component type.
 public ComponentId = IdU32 'Component
 
@@ -190,12 +166,16 @@ public Priority = I32
 
 ;;; Earliest standard event handler priority (`-1000`).
 public priority_first : Priority = -1000
+
 ;;; Early standard event handler priority (`-100`).
 public priority_early : Priority = -100
+
 ;;; Default event handler priority (`0`).
 public priority_normal : Priority = 0
+
 ;;; Late standard event handler priority (`100`).
 public priority_late : Priority = 100
+
 ;;; Latest standard event handler priority (`1000`).
 public priority_last : Priority = 1000
 
@@ -210,8 +190,6 @@ public PropagationKind = enum [/attr/backing U8] {
     ;;; Walk both incoming and outgoing edges of the listed relations.
     .both = 3
 }
-
-private RelBuf = /mem/BoundedArray RelationId 8
 
 ;;; Propagation policy attached to every `World.fire` / `EventContext.fire` call.
 public Propagation = newtype struct {
@@ -246,10 +224,12 @@ public Propagation = newtype struct {
         /ctrl/assert 'InvalidArgument (rels.len <= 8). "Propagation supports at most 8 relations"
         p = local Self{ .kind = .cascade_down }
         i = local USize 0
+
         while i < rels.len.
             r = rels[i]
             p.rels.append r.id catch unreachable
             i <- i + 1
+
         p
 
     ;;; Construct an upward bubble policy over one relationship.
@@ -270,10 +250,12 @@ public Propagation = newtype struct {
         /ctrl/assert 'InvalidArgument (rels.len <= 8). "Propagation supports at most 8 relations"
         p = local Self{ .kind = .bubble_up }
         i = local USize 0
+
         while i < rels.len.
             r = rels[i]
             p.rels.append r.id catch unreachable
             i <- i + 1
+
         p
 
     ;;; Construct a bidirectional propagation policy over one relationship.
@@ -299,3 +281,29 @@ public Propagation = newtype struct {
             .include_self = self.include_self
             .max_depth = max_d
         }
+
+private IdU32 = fun _tag: Symbol -> Type.
+    newtype U32 with
+        ;;; Return the underlying 32-bit index.
+        raw = fun self: Self -> U32.
+            U32 self
+
+        ;;; Compute a 64-bit FNV-1a hash of this identifier.
+        hash = fun self: Self -> U64.
+            /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+
+        ;;; Return `true` when two identifiers are equal.
+        eql = fun a: Self, b: Self -> Bool.
+            U32 a == U32 b
+
+        instance /ops/Eq Self.
+            eq = fun a, b. U32 a == U32 b
+
+        instance /ops/Ord Self.
+            lt = fun a, b. U32 a < U32 b
+
+        instance /hash/Hash Self.
+            hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (U32 self)
+            eql = fun a, b. U32 a == U32 b
+
+private RelBuf = /mem/BoundedArray RelationId 8

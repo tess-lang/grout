@@ -8,8 +8,6 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-ecs = ~/ecs
-
 private Position = struct {
     .x: F32 = 1.5
     .y: F32 = -2.5
@@ -65,6 +63,24 @@ private withHeap = fun
     /testing/expect. fl.initSlice test_heap[0 ..< 262144]
     fl.run body
 
+;; tess-lint: allow(unused_effect)
+private onDamage = fun
+    _ctx: ptr 'Shared (ecs/EventContext 'Shared 'Ecs)
+    _e: ecs/EntityId
+    hp: ptr 'Ecs Health
+    ev: ptr 'Shared DamageEvent
+-> ecs/EventResult with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'Ecs
+    /host/Interop
+    /ctrl/Err
+].
+    hp.cur <- hp.cur - ev.amount
+    ev.hits <- ev.hits + 1
+    .continue
+
+ecs = ~/ecs
+
 test multi_world_shared_slab_isolation_and_growth = fun -> () with [
     /mem/ReadWrite 'Shared
     /mem/ReadWrite 'Ecs
@@ -75,11 +91,13 @@ test multi_world_shared_slab_isolation_and_growth = fun -> () with [
         ;; Start with a small 1 KiB owned slab so spawning entities in World A forces growth.
         slab = /mem/create 'Shared (ecs/SlabAllocator 'Shared 'Ecs)
         defer /mem/destroy slab
+
         slab.* <- (ecs/SlabAllocator 'Shared 'Ecs).initOwned 1024
         defer slab.deinit ()
 
         w_a = local (ecs/World 'Shared 'Ecs).initWithSharedSlab (ecs/WorldId 2) slab
         defer (w_a.deinit () catch ())
+
         w_b = local (ecs/World 'Shared 'Ecs).initWithSharedSlab (ecs/WorldId 3) slab
         defer (w_b.deinit () catch ())
 
@@ -94,10 +112,12 @@ test multi_world_shared_slab_isolation_and_growth = fun -> () with [
 
         ;; Spawn 128 entities in World A to force multiple owned-slab doublings.
         i = local U32 0
+
         while i < 128.
             ea = w_a.spawn ()
             w_a.add ea pos_a Position{ .x = /instr/intToFloat F32 i, .y = -1.0 }
             i <- i + 1
+
         w_a.flush ()
 
         /testing/expectEqual (U32 128) (w_a.entityCount ())
@@ -115,10 +135,12 @@ test multi_world_shared_slab_isolation_and_growth = fun -> () with [
         /testing/expect. off_b != 0
         /testing/expect. (slab.ownerOf off_b orelse ecs/WorldId.invalid) == ecs/WorldId 3
         wrong_owner_caught = local false
+
         do
             slab.freeBytesFor (ecs/WorldId 2) off_b 64
         where
             /ctrl/Err => fun _e. wrong_owner_caught <- true
+
         /testing/expect wrong_owner_caught
 
         ;; Deiniting World A reclaims 100% of World A's bytes while preserving World B.
@@ -131,11 +153,13 @@ test multi_world_shared_slab_isolation_and_growth = fun -> () with [
         ;; Per-world quota enforcement on World B.
         slab.setWorldQuota (ecs/WorldId 3) b_bytes_before
         quota_caught = local false
+
         do
             _ = slab.allocBytesFor (ecs/WorldId 3) 64 8
             ()
         where
             /ctrl/Err => fun _e. quota_caught <- true
+
         /testing/expect quota_caught
         slab.setWorldQuota (ecs/WorldId 3) 0
 
@@ -193,6 +217,7 @@ test refl_type_schema_defaults_and_binary_roundtrip = fun -> () with [
         ;; Binary encode -> decode round-trip preserves every field and default slice.
         buf = local (/mem/ArrayList 'Shared U8).empty
         defer buf.deinit ()
+
         sc.encodeBinary @buf
 
         pos = local USize 0
@@ -257,11 +282,13 @@ test cross_world_entity_and_subtree_transfer = fun -> () with [
     withHeap fun.
         slab = /mem/create 'Shared (ecs/SlabAllocator 'Shared 'Ecs)
         defer /mem/destroy slab
+
         slab.* <- (ecs/SlabAllocator 'Shared 'Ecs).initOwned 4096
         defer slab.deinit ()
 
         w_src = local (ecs/World 'Shared 'Ecs).initWithSharedSlab (ecs/WorldId 2) slab
         defer (w_src.deinit () catch ())
+
         w_dst = local (ecs/World 'Shared 'Ecs).initWithSharedSlab (ecs/WorldId 3) slab
         defer (w_dst.deinit () catch ())
 
@@ -302,6 +329,7 @@ test cross_world_entity_and_subtree_transfer = fun -> () with [
         ;; Transfer entire `root` subtree into `w_dst`.
         remap = local (/mem/HashMap 'Shared ecs/EntityId ecs/EntityId).empty
         defer remap.deinit ()
+
         new_root = ecs/transferSubtreeWithMap @w_src @w_dst root child_of_s @remap
 
         /testing/expectEqual (U32 1) (w_src.entityCount ())
@@ -374,6 +402,7 @@ test world_snapshot_serialize_and_deserialize_roundtrip = fun -> () with [
 
         snap = local (/mem/ArrayList 'Shared U8).empty
         defer snap.deinit ()
+
         ecs/serializeWorld @w1 @snap
 
         hdr = ecs/inspectSnapshotHeader (snap.slice ())
@@ -384,8 +413,10 @@ test world_snapshot_serialize_and_deserialize_roundtrip = fun -> () with [
         ;; Deserialize into a brand-new empty world without pre-registering any types.
         w2 = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 8) 4096
         defer (w2.deinit () catch ())
+
         remap = local (/mem/HashMap 'Shared ecs/EntityId ecs/EntityId).empty
         defer remap.deinit ()
+
         _ = ecs/deserializeWorld @w2 (snap.slice ()) @remap
 
         /testing/expectEqual (U32 2) (w2.entityCount ())
@@ -417,32 +448,20 @@ test world_snapshot_serialize_and_deserialize_roundtrip = fun -> () with [
         ;; Deserializing into a world with a conflicting layout must fail with 'LayoutMismatch.
         w_bad = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 9) 4096
         defer (w_bad.deinit () catch ())
+
         _ = w_bad.registerComponent PositionMismatch "game.Position"
         remap_bad = local (/mem/HashMap 'Shared ecs/EntityId ecs/EntityId).empty
         defer remap_bad.deinit ()
+
         mismatch_caught = local false
+
         do
             _ = ecs/deserializeWorld @w_bad (snap.slice ()) @remap_bad
             ()
         where
             /ctrl/Err => fun _e. mismatch_caught <- true
-        /testing/expect mismatch_caught
 
-;; tess-lint: allow(unused_effect)
-private onDamage = fun
-    _ctx: ptr 'Shared (ecs/EventContext 'Shared 'Ecs)
-    _e: ecs/EntityId
-    hp: ptr 'Ecs Health
-    ev: ptr 'Shared DamageEvent
--> ecs/EventResult with [
-    /mem/ReadWrite 'Shared
-    /mem/ReadWrite 'Ecs
-    /host/Interop
-    /ctrl/Err
-].
-    hp.cur <- hp.cur - ev.amount
-    ev.hits <- ev.hits + 1
-    .continue
+        /testing/expect mismatch_caught
 
 test batch_queries_and_hierarchical_events = fun -> () with [
     /mem/ReadWrite 'Shared
@@ -478,8 +497,10 @@ test batch_queries_and_hierarchical_events = fun -> () with [
 
         ;; Filtered batch query excluding `FrozenTag` updates only `parent`.
         flt = ecs/QueryFilter.none.withoutComp c_frz
+
         w.query2Filtered c_pos c_vel flt fun _ents, ps, vs.
             i = local USize 0
+
             while i < ps.len.
                 ps[i].x <- ps[i].x + vs[i].dx
                 ps[i].y <- ps[i].y + vs[i].dy

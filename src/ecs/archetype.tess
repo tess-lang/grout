@@ -1,15 +1,6 @@
 ;;; Dense SoA archetype tables backed by 32-bit offsets in a shared or owned `SlabAllocator RM RSlab`,
 ;;; cached O(1) `add`/`remove` transition edges, and per-archetype cached event dispatch plans.
 
-EntityId = ~/ecs/types/EntityId
-WorldId = ~/ecs/types/WorldId
-ComponentId = ~/ecs/types/ComponentId
-EventId = ~/ecs/types/EventId
-ArchetypeId = ~/ecs/types/ArchetypeId
-Priority = ~/ecs/types/Priority
-SlabAllocator = ~/ecs/slab/SlabAllocator
-TypeRegistry = ~/ecs/registry/TypeRegistry
-
 ;;; Descriptor for one SoA component column inside an `Archetype`.
 public Column = struct {
     ;;; Registered component identifier for this column.
@@ -60,9 +51,11 @@ public DispatchPlan = fun RM: Region -> Type.
 public hashSignature = fun sorted_ids: ptr $R slice ComponentId -> U64 with [/mem/Read R].
     h = local /hash/fnv_offset
     i = local USize 0
+
     while i < sorted_ids.len.
         h <- /hash/fnvMixU32 h (sorted_ids[i].raw ())
         i <- i + 1
+
     h
 
 ;;; One SoA archetype table storing all entities sharing an identical sorted component set.
@@ -116,14 +109,18 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
 
                 col_n = self.columns.len ()
                 ci = local USize 0
+
                 while ci < col_n.
                     col = self.columns.get ci catch unreachable
+
                     when col.byte_cap > 0, col.slab_offset != 0.
                         slab.freeBytesFor world_id col.slab_offset col.byte_cap
+
                     ci <- ci + 1
 
                 dp_n = self.dispatch_plans.len ()
                 di = local USize 0
+
                 while di < dp_n.
                     dp_ptr = self.dispatch_plans.getPtr di catch unreachable
                     dp_ptr.deinit ()
@@ -142,19 +139,24 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
         findColumn = fun self: ptr $R Self, comp_id: ComponentId -> opt U32
             with [/mem/Read R, /mem/Read RM].
                 n = self.comp_ids.len ()
+
                 when n == 0. return null
+
                 target = comp_id.raw ()
                 lo = local USize 0
                 hi = local n
+
                 while lo < hi.
                     mid = lo + (hi - lo) / 2
                     cur = (self.comp_ids.get mid catch unreachable).raw ()
+
                     if cur == target.
                         return /instr/castWrap U32 mid
                     else if cur < target.
                         lo <- mid + 1
                     else
                         hi <- mid
+
                 null
 
         ;;; Return `true` when this archetype contains `comp_id`.
@@ -166,11 +168,16 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
         signatureEquals = fun self: ptr $R Self, sorted_ids: ptr $RS slice ComponentId -> Bool
             with [/mem/Read R, /mem/Read RS, /mem/Read RM].
                 when self.comp_ids.len () != sorted_ids.len. return false
+
                 i = local USize 0
+
                 while i < sorted_ids.len.
                     a = self.comp_ids.get i catch unreachable
+
                     when a.raw () != sorted_ids[i].raw (). return false
+
                     i <- i + 1
+
                 true
 
         ;;; Ensure backing `RSlab` arrays for `entities` and non-tag columns hold at least `needed` rows.
@@ -188,8 +195,11 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
             /ctrl/Err
         ].
             when needed <= self.capacity. return
+
             init_cap : U32 = if self.capacity == 0. 8 else self.capacity * 2
+
             new_cap = local init_cap
+
             while new_cap < needed.
                 new_cap <- new_cap * 2
 
@@ -200,13 +210,16 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
 
             col_n = self.columns.len ()
             ci = local USize 0
+
             while ci < col_n.
                 col_ptr = self.columns.getPtr ci catch unreachable
+
                 when col_ptr.elem_size > 0.
                     new_col_bytes = new_cap * col_ptr.elem_size
                     new_col_off = slab.reallocBytesFor world_id col_ptr.slab_offset col_ptr.byte_cap new_col_bytes col_ptr.elem_align
                     col_ptr.slab_offset <- new_col_off
                     col_ptr.byte_cap <- new_col_bytes
+
                 ci <- ci + 1
 
             self.capacity <- new_cap
@@ -245,8 +258,10 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
             row: U32
         -> str RSlab with [/mem/Read R, /mem/Read RMem, /mem/Read RM].
             col = self.columns.get (/instr/castWrap USize col_idx) catch unreachable
+
             when col.elem_size == 0 or col.slab_offset == 0.
                 return /mem/emptySlice RSlab U8
+
             slab.rawSlice (col.slab_offset + row * col.elem_size) col.elem_size
 
         ;;; Write raw bytes into column `col_idx` at `row` (no-op for tag columns).
@@ -258,7 +273,9 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
             src_bytes: str $RB
         -> () with [/mem/Read R, /mem/Read RMem, /mem/Read RB, /mem/Read RM, /mem/Write RSlab].
             col = self.columns.get (/instr/castWrap USize col_idx) catch unreachable
+
             when col.elem_size == 0. return
+
             dst_off = col.slab_offset + row * col.elem_size
             /mem/move (slab.rawSlice dst_off col.elem_size) src_bytes
 
@@ -290,6 +307,7 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
         -> opt EntityId with [/mem/ReadWrite R, /mem/Read RMem, /mem/Read RM, /mem/ReadWrite RSlab].
             last_row = self.count - 1
             moved = local (opt EntityId) null
+
             when row != last_row.
                 ent_sl = slab.sliceAt EntityId self.entities_offset self.count
                 moved_ent = ent_sl[/instr/castWrap USize last_row]
@@ -298,13 +316,17 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
 
                 col_n = self.columns.len ()
                 ci = local USize 0
+
                 while ci < col_n.
                     col = self.columns.get ci catch unreachable
+
                     when col.elem_size > 0.
                         dst = slab.rawSlice (col.slab_offset + row * col.elem_size) col.elem_size
                         src = slab.rawSlice (col.slab_offset + last_row * col.elem_size) col.elem_size
                         /mem/move dst src
+
                     ci <- ci + 1
+
             self.count <- last_row
             moved
 
@@ -313,6 +335,7 @@ public Archetype = fun RM: Region, RSlab: Region -> Type.
             with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 when self.dispatch_plan_index.get event_id is val idx.
                     return self.dispatch_plans.getPtr (/instr/castWrap USize idx) catch unreachable
+
                 new_idx = /instr/castWrap U32 (self.dispatch_plans.len ())
                 self.dispatch_plans.append (DispatchPlan RM).empty
                 self.dispatch_plan_index.put event_id new_idx
@@ -348,10 +371,12 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
             store = local Self{}
             empty_ids = /mem/emptySlice RM ComponentId
             sig_h = hashSignature empty_ids
+
             store.archetypes.append Arch{
                 .id = ArchetypeId 0
                 .sig_hash = sig_h
             }
+
             bucket = local ArchIdList.empty
             bucket.append (ArchetypeId 0)
             store.sig_buckets.append bucket
@@ -369,6 +394,7 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
             ].
                 n = self.archetypes.len ()
                 i = local USize 0
+
                 while i < n.
                     arch_ptr = self.archetypes.getPtr i catch unreachable
                     arch_ptr.deinit slab world_id
@@ -376,6 +402,7 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
 
                 bn = self.sig_buckets.len ()
                 bi = local USize 0
+
                 while bi < bn.
                     b_ptr = self.sig_buckets.getPtr bi catch unreachable
                     b_ptr.deinit ()
@@ -408,29 +435,36 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
             /ctrl/Err
         ].
             sig_h = hashSignature sorted_ids
+
             when self.by_sig_hash.get sig_h is val bucket_idx.
                 bucket = self.sig_buckets.getPtr (/instr/castWrap USize bucket_idx) catch unreachable
                 bn = bucket.len ()
                 bi = local USize 0
+
                 while bi < bn.
                     cand_id = bucket.get bi catch unreachable
                     cand = self.getPtr cand_id
+
                     when cand.signatureEquals sorted_ids. return cand_id
+
                     bi <- bi + 1
 
             new_id = ArchetypeId (/instr/castWrap U32 (self.archetypes.len ()))
             cids = local CompIdList.empty
             cols = local ColumnList.empty
             i = local USize 0
+
             while i < sorted_ids.len.
                 cid = sorted_ids[i]
                 info = reg.getComponentInfo cid
                 cids.append cid
+
                 cols.append Column{
                     .comp_id = cid
                     .elem_size = info.size
                     .elem_align = info.align
                 }
+
                 i <- i + 1
 
             self.archetypes.append Arch{
@@ -443,6 +477,7 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
             when self.by_sig_hash.get sig_h is val b_idx.
                 bucket = self.sig_buckets.getPtr (/instr/castWrap USize b_idx) catch unreachable
                 bucket.append new_id
+
                 return new_id
 
             new_bucket_idx = /instr/castWrap U32 (self.sig_buckets.len ())
@@ -466,21 +501,27 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
             /ctrl/Err
         ].
             arch = self.getPtr arch_id
+
             when arch.add_edges.get comp_id is val cached. return cached
             when arch.hasComponent comp_id. return arch_id
 
             next_ids = local CompIdList.empty
             defer next_ids.deinit ()
+
             old_sl = arch.comp_ids.slice ()
             inserted = local false
             i = local USize 0
+
             while i < old_sl.len.
                 cur = old_sl[i]
+
                 when not inserted, comp_id.raw () < cur.raw ().
                     next_ids.append comp_id
                     inserted <- true
+
                 next_ids.append cur
                 i <- i + 1
+
             unless inserted.
                 next_ids.append comp_id
 
@@ -505,17 +546,22 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
             /ctrl/Err
         ].
             arch = self.getPtr arch_id
+
             when arch.remove_edges.get comp_id is val cached. return cached
             unless arch.hasComponent comp_id. return arch_id
 
             next_ids = local CompIdList.empty
             defer next_ids.deinit ()
+
             old_sl = arch.comp_ids.slice ()
             i = local USize 0
+
             while i < old_sl.len.
                 cur = old_sl[i]
+
                 when cur.raw () != comp_id.raw ().
                     next_ids.append cur
+
                 i <- i + 1
 
             dst_id = self.getOrCreate (next_ids.slice ()) reg
@@ -553,16 +599,20 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
             dst_n = dst.comp_ids.len ()
             si = local USize 0
             di = local USize 0
+
             while si < src_n, di < dst_n.
                 sc = (src.comp_ids.get si catch unreachable).raw ()
                 dc = (dst.comp_ids.get di catch unreachable).raw ()
+
                 if sc == dc.
                     s_col = src.columns.get si catch unreachable
                     d_col = dst.columns.get di catch unreachable
+
                     when s_col.elem_size > 0.
                         src_sl = slab.rawSlice (s_col.slab_offset + src_row * s_col.elem_size) s_col.elem_size
                         dst_sl = slab.rawSlice (d_col.slab_offset + dst_row * d_col.elem_size) d_col.elem_size
                         /mem/move dst_sl src_sl
+
                     si <- si + 1
                     di <- di + 1
                 else if sc < dc.
@@ -574,7 +624,17 @@ public ArchetypeStore = fun RM: Region, RSlab: Region -> Type.
                 dst.writeColumnRaw slab col_idx dst_row extra_bytes
 
             moved = src.swapRemoveRow slab src_row
+
             MigrateResult{
                 .dst_row = dst_row
                 .moved_src_entity = moved
             }
+
+EntityId = ~/ecs/types/EntityId
+WorldId = ~/ecs/types/WorldId
+ComponentId = ~/ecs/types/ComponentId
+EventId = ~/ecs/types/EventId
+ArchetypeId = ~/ecs/types/ArchetypeId
+Priority = ~/ecs/types/Priority
+SlabAllocator = ~/ecs/slab/SlabAllocator
+TypeRegistry = ~/ecs/registry/TypeRegistry

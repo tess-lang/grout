@@ -6,9 +6,6 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-mod = ~/mod
-app = ~/app
-
 private test_heap = shared (array 524288 U8) undefined
 
 private withHeap = fun
@@ -26,6 +23,7 @@ private withHeap = fun
 private appendUleb32 = fun buf: ptr $Rb (/mem/ArrayList $R U8), v_in: U32 -> ()
     with [/mem/ReadWrite Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         v = local v_in
+
         loop do
             b = /instr/castWrap U8 (v band 0x7F)
             v <- v bshr 7
@@ -42,6 +40,7 @@ private appendCustomSec = fun
 -> () with [/mem/Read Rp, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     body = local (/mem/ArrayList R U8).empty
     defer body.deinit ()
+
     appendUleb32 @body (/instr/castWrap U32 name.len)
     body.appendSlice name
     body.appendSlice pay
@@ -56,6 +55,7 @@ private buildMinimalGuestWasm = fun
 -> /mem/ArrayList R U8 with [/mem/Read Ra, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R U8).empty
     unwind defer out.deinit ()
+
     magic = local (array _ U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
     out.appendSlice magic[0 ..< 8]
     appendCustomSec @out "tess.abi" abi_json
@@ -98,31 +98,38 @@ private AppTrace = struct {
 private appendEv = fun tr: ptr 'Shared AppTrace, s: str 'Constant -> ()
     with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
         when tr.events.len () > 0. tr.events.append (U8 '|')
+
         tr.events.appendSlice s
 
 private coreWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
     tr : ptr 'Shared AppTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared AppTrace) (raw_u orelse unreachable)
+
     _ = ctx.attachNativeBeforeCtx app/StartupCtx () app/schedule_startup 0 tr (fun t, c.
         appendEv t "core:startup"
         c)
+
     _ = ctx.attachNativeBeforeCtx app/FixedStepCtx () app/schedule_fixed_update 0 tr (fun t, c.
         t.fixed_ticks <- t.fixed_ticks + 1
         appendEv t "core:fixed"
         c)
+
     _ = ctx.attachNativeBeforeCtx app/FrameCtx () app/schedule_frame_update 0 tr (fun t, c.
         t.frame_calls <- t.frame_calls + 1
         appendEv t "core:frame"
         c)
+
     _ = ctx.attachNativeBeforeCtx app/RenderCtx () app/schedule_render 0 tr (fun t, c.
         t.render_calls <- t.render_calls + 1
         t.last_viewport_w <- c.width
         appendEv t "core:render"
         c)
+
     _ = ctx.attachNativeBeforeCtx app/ReloadCtx () app/schedule_reload 0 tr (fun t, c.
         t.reload_owner <- c.owner_id
         t.reload_gen <- c.generation
         appendEv t "core:reload"
         c)
+
     _ = ctx.attachNativeBeforeCtx app/ShutdownCtx () app/schedule_shutdown 0 tr (fun t, c.
         t.shutdown_code <- c.exit_code
         appendEv t "core:shutdown"
@@ -130,14 +137,19 @@ private coreWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
 
 private gameplayWire : mod/ModPhaseFn 'Shared = fun ctx, raw_u.
     tr : ptr 'Shared AppTrace = /unsafe/eraseAction. /refl/bitCast (ptr 'Shared AppTrace) (raw_u orelse unreachable)
+
     ;; Gameplay depends on core (dep_rank 1 > core dep_rank 0), so its hooks deterministically follow core's.
     _ = ctx.attachNativeBeforeCtx app/StartupCtx () app/schedule_startup 0 tr (fun t, c.
         appendEv t "game:startup"
         c)
+
     _ = ctx.attachNativeAroundCtx app/FrameCtx () app/schedule_frame_update 0 tr (fun t, tok, c.
         appendEv t "game:frame_enter"
         _ = /ext/callNext () tok c
         appendEv t "game:frame_exit")
+
+mod = ~/mod
+app = ~/app
 
 test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
     /mem/ReadWrite 'Shared
@@ -154,6 +166,7 @@ test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
 
         tr = /mem/create 'Shared AppTrace
         tr.* <- AppTrace{}
+
         defer do
             tr.events.deinit ()
             /mem/destroy tr
@@ -168,6 +181,7 @@ test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
             .user_ctx = tr
             .on_wire = coreWire
         }
+
         _ = my_app.addNativeExtension (mod/NativeExtensionDesc 'Shared){
             .manifest = m_game
             .user_ctx = tr
@@ -179,6 +193,7 @@ test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
         m_guest.addDep "app.gameplay" "^1.0.0"
         gm_json = local (/mem/ArrayList 'Shared U8).empty
         defer gm_json.deinit ()
+
         m_guest.toJson @gm_json
         m_guest.deinit ()
         guest_wasm = buildMinimalGuestWasm 'Shared guest_abi_json (gm_json.slice ())
@@ -195,6 +210,7 @@ test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
                 tr.guest_dropped <- true
             (/ext/GuestHookDispatch 'Shared).callGuest _ _ _ _ _ _ _ => U32 0
         defer rep.deinit ()
+
         /testing/expect. rep.isOk ()
         /testing/expectEqualStrings "core:startup|game:startup" (tr.events.slice ())
 
@@ -208,6 +224,7 @@ test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
 
         ;; Step one frame with dt = 0.035s at 60Hz (~0.01667s/tick) -> 2 fixed updates, 1 frame_update, 1 render.
         tr.events.clear ()
+
         fixed_ran = do
             my_app.stepFrameWithDispatch 0.035
         where
@@ -223,6 +240,7 @@ test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
         /testing/expectEqual (U64 1) (my_app.frameCount ())
         /testing/expectEqual (U32 1920) tr.last_viewport_w
         /testing/expectEqual (U32 1) tr.guest_frames
+
         /testing/expectEqualStrings
             "core:fixed|core:fixed|core:frame|game:frame_enter|game:frame_exit|guest:frame|core:render"
             (tr.events.slice ())
@@ -243,6 +261,7 @@ test app_six_schedules_fixed_step_wasm_and_shutdown = fun -> () with [
             (mod/ModWasmBackend 'Shared).callModServiceI32 _ _ a b => a + b
             (mod/ModWasmBackend 'Shared).dropMod _ => do
                 tr.guest_dropped <- true
+
         /testing/expectEqual (USize 1) unloaded_g
         /testing/expect tr.guest_dropped
 

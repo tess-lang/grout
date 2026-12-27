@@ -4,8 +4,6 @@
 ;;; imports provided by `grout/examples/web-host/web_host.mjs`; this module provides portable
 ;;; canvas configuration, DPR scaling, and DOM key-code translation helpers.
 
-wt = ~/window/types
-
 ;;; Configuration describing a browser HTML `<canvas>` surface bound to a WebGPU context.
 public WebCanvasConfig = struct {
     ;;; CSS selector identifying the target `<canvas>` element.
@@ -46,10 +44,12 @@ public computeCanvasSurface = fun
     dpr = if dpr_floor > dpr_cap. dpr_cap else dpr_floor
     cw = if css_width == 0. U32 1 else css_width
     ch = if css_height == 0. U32 1 else css_height
+
     fw_f = (/refl/convert F32 cw) * dpr
     fh_f = (/refl/convert F32 ch) * dpr
     fw = /instr/floatToIntSat U32 fw_f
     fh = /instr/floatToIntSat U32 fh_f
+
     BrowserSurfaceInfo{
         .css_width = cw
         .css_height = ch
@@ -89,12 +89,17 @@ public domCodeToKeyCode = fun code: str $R -> wt/KeyCode with [/mem/Read R].
     when /str/eql code "ControlLeft" or /str/eql code "ControlRight". return wt/key_ctrl
     when /str/eql code "AltLeft" or /str/eql code "AltRight". return wt/key_alt
     when /str/eql code "MetaLeft" or /str/eql code "MetaRight". return wt/key_super
+
     when code.len == 4, /str/startsWith code "Key".
         ch = code[3]
+
         when ch >= 'A', ch <= 'Z'. return wt/KeyCode ch
+
     when code.len == 6, /str/startsWith code "Digit".
         ch = code[5]
+
         when ch >= '0', ch <= '9'. return wt/KeyCode ch
+
     wt/key_unknown
 
 ;;; Map a browser `MouseEvent.button` index (`0` = left, `1` = middle, `2` = right) to a portable `MouseButton`.
@@ -103,3 +108,5 @@ public domButtonToMouseButton = fun button: U32 -> opt wt/MouseButton.
     else if button == 1. wt/mouse_middle
     else if button == 2. wt/mouse_right
     else null
+
+wt = ~/window/types

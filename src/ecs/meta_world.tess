@@ -6,13 +6,6 @@
 ;;; packs, and the asset registry—connected via `DependsOn`, `OwnedBy`, `OverridesHook`, and
 ;;; `ProvidesCap` relations so inspection, validation, and clean mod unload are relational queries.
 
-EntityId = ~/ecs/types/EntityId
-WorldId = ~/ecs/types/WorldId
-Component = ~/ecs/types/Component
-Relation = ~/ecs/types/Relation
-Priority = ~/ecs/types/Priority
-World = ~/ecs/world/World
-
 ;;; Fixed-capacity inline UTF-8 label (up to 64 bytes) with target-invariant portable layout.
 public ShortName = newtype struct {
     ;;; Inline UTF-8 byte buffer.
@@ -24,11 +17,15 @@ public ShortName = newtype struct {
     ;;; Construct a `ShortName` from a UTF-8 slice (truncating cleanly at 64 bytes if longer).
     fromSlice = fun s: str $R -> Self with [/mem/Read R].
         out = local Self{}
+
         n = if s.len > 64. USize 64 else s.len
+
         i = local USize 0
+
         while i < n.
             out.buf.append s[i] catch unreachable
             i <- i + 1
+
         out
 
     ;;; Borrow the stored UTF-8 bytes as a slice.
@@ -236,6 +233,7 @@ public MetaWorld = fun RM: Region -> Type.
 
             Self{
                 .world = w
+
                 .handles = MetaHandles{
                     .extension_meta = c_ext
                     .window_handle = c_win
@@ -285,8 +283,10 @@ public MetaWorld = fun RM: Region -> Type.
         -> EntityId with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             e = self.world.spawn ()
             self.world.add e self.handles.sim_world_handle sim
+
             when owner is val ow.
                 self.world.link e self.handles.owned_by ow
+
             self.world.flush ()
             e
 
@@ -298,8 +298,10 @@ public MetaWorld = fun RM: Region -> Type.
         -> EntityId with [/mem/Read R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             e = self.world.spawn ()
             self.world.add e self.handles.window_handle win
+
             when owner is val ow.
                 self.world.link e self.handles.owned_by ow
+
             self.world.flush ()
             e
 
@@ -372,3 +374,10 @@ public MetaWorld = fun RM: Region -> Type.
 
 ;;; Canonical Host/App Meta-World living in `'C` (`World 'C 'C`).
 public HostMetaWorld = MetaWorld 'C
+
+EntityId = ~/ecs/types/EntityId
+WorldId = ~/ecs/types/WorldId
+Component = ~/ecs/types/Component
+Relation = ~/ecs/types/Relation
+Priority = ~/ecs/types/Priority
+World = ~/ecs/world/World

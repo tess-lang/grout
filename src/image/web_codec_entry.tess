@@ -4,32 +4,6 @@
 ;;; implement `"grout.image"` with the exact same pure-Tess BMP/PNG/JPEG/KTX2 codecs and
 ;;; sRGB/alpha-aware mipmap generator as native desktop hosts.
 
-it = ~/image/types
-st = ~/image/store
-
-private g_heap_mem = shared (array 8388608 U8) undefined
-private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
-private g_heap_ready = shared false
-private g_store = shared (st/ImageStore 'Shared) undefined
-private g_initialized = shared false
-private g_xfer_buf = shared (opt str 'Shared) null
-private g_fmt_buf = shared (array 64 U8) undefined
-
-private withAlloc = fun
-    body: fun -> $O with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
--> O with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    unless g_heap_ready.
-        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
-        ok = g_heap_alloc.initSlice g_heap_mem[..]
-        /ctrl/assert 'OutOfMemory ok. "failed to initialize grout_image_host heap"
-        g_heap_ready <- true
-    g_heap_alloc.run body
-
-private ensureInit = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    unless g_initialized.
-        g_store <- withAlloc fun. (st/ImageStore 'Shared).init ()
-        g_initialized <- true
-
 ;;; Initialize (or re-initialize) the freestanding Wasm image host store.
 public grout_image_init = fun -> U32 with [/mem/ReadWrite 'Shared].
     do
@@ -37,6 +11,7 @@ public grout_image_init = fun -> U32 with [/mem/ReadWrite 'Shared].
             when g_initialized.
                 g_store.deinit ()
                 g_initialized <- false
+
             g_store <- (st/ImageStore 'Shared).init ()
             g_initialized <- true
             U32 1
@@ -51,7 +26,9 @@ public grout_image_alloc = fun byte_len: U32 -> U32 with [/mem/ReadWrite 'Shared
             when g_xfer_buf is val prev.
                 /mem/free prev
                 g_xfer_buf <- null
+
             when byte_len == 0. return U32 0
+
             sl = /mem/allocZeroed 'Shared U8 (USize byte_len)
             g_xfer_buf <- sl
             /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize sl.ptr))
@@ -118,13 +95,17 @@ public grout_image_encode_as = fun image_id: U32, fmt_len: U32, quality: U32 -> 
 ;;; Return linear-memory byte pointer of the most recent `grout_image_encode_as` output.
 public grout_image_encoded_ptr = fun -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return U32 0
+
     sl = g_store.lastEncodedBytes ()
+
     when sl.len == 0. return U32 0
+
     /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize sl.ptr))
 
 ;;; Return base width of `image_id` (`0` if invalid).
 public grout_image_width = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     match g_store.info (it/ImageId image_id).
         val info => info.width
         null => 0
@@ -132,6 +113,7 @@ public grout_image_width = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
 ;;; Return base height of `image_id` (`0` if invalid).
 public grout_image_height = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     match g_store.info (it/ImageId image_id).
         val info => info.height
         null => 0
@@ -139,6 +121,7 @@ public grout_image_height = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
 ;;; Return raw `PixelFormat` backing byte of `image_id`.
 public grout_image_format = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 3
+
     match g_store.info (it/ImageId image_id).
         val info => U32 (/refl/convert U8 info.format)
         null => 3
@@ -146,6 +129,7 @@ public grout_image_format = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
 ;;; Return raw `ColorSpace` backing byte of `image_id`.
 public grout_image_color_space = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     match g_store.info (it/ImageId image_id).
         val info => U32 (/refl/convert U8 info.color_space)
         null => 0
@@ -153,6 +137,7 @@ public grout_image_color_space = fun image_id: U32 -> U32 with [/mem/Read 'Share
 ;;; Return raw `AlphaMode` backing byte of `image_id`.
 public grout_image_alpha_mode = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     match g_store.info (it/ImageId image_id).
         val info => U32 (/refl/convert U8 info.alpha_mode)
         null => 0
@@ -160,6 +145,7 @@ public grout_image_alpha_mode = fun image_id: U32 -> U32 with [/mem/Read 'Shared
 ;;; Return mipmap level count of `image_id`.
 public grout_image_mip_levels = fun image_id: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     match g_store.info (it/ImageId image_id).
         val info => info.mip_levels
         null => 0
@@ -167,6 +153,7 @@ public grout_image_mip_levels = fun image_id: U32 -> U32 with [/mem/Read 'Shared
 ;;; Return width of mip `level` of `image_id`.
 public grout_image_mip_width = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     match g_store.mipInfo (it/ImageId image_id) level.
         val ml => ml.width
         null => 0
@@ -174,6 +161,7 @@ public grout_image_mip_width = fun image_id: U32, level: U32 -> U32 with [/mem/R
 ;;; Return height of mip `level` of `image_id`.
 public grout_image_mip_height = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     match g_store.mipInfo (it/ImageId image_id) level.
         val ml => ml.height
         null => 0
@@ -181,6 +169,7 @@ public grout_image_mip_height = fun image_id: U32, level: U32 -> U32 with [/mem/
 ;;; Return byte length of mip `level` of `image_id`.
 public grout_image_mip_byte_len = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     match g_store.mipInfo (it/ImageId image_id) level.
         val ml => /instr/castWrap U32 ml.byte_len
         null => 0
@@ -188,6 +177,7 @@ public grout_image_mip_byte_len = fun image_id: U32, level: U32 -> U32 with [/me
 ;;; Return row stride in bytes of mip `level` of `image_id`.
 public grout_image_mip_row_stride = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     match g_store.mipInfo (it/ImageId image_id) level.
         val ml => ml.row_stride
         null => 0
@@ -195,8 +185,11 @@ public grout_image_mip_row_stride = fun image_id: U32, level: U32 -> U32 with [/
 ;;; Return linear-memory byte pointer of mip `level` of `image_id` (`0` if invalid/empty).
 public grout_image_mip_ptr = fun image_id: U32, level: U32 -> U32 with [/mem/Read 'Shared].
     unless g_initialized. return 0
+
     sl = g_store.mipBytes (it/ImageId image_id) level
+
     when sl.len == 0. return U32 0
+
     /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize sl.ptr))
 
 ;;; Unload `image_id` and reclaim its backing memory.
@@ -206,3 +199,30 @@ public grout_image_unload = fun image_id: U32 -> () with [/mem/ReadWrite 'Shared
         _ = withAlloc fun. g_store.unload (it/ImageId image_id)
     where
         /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+private g_heap_mem = shared (array 8388608 U8) undefined
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+private g_store = shared (st/ImageStore 'Shared) undefined
+private g_initialized = shared false
+private g_xfer_buf = shared (opt str 'Shared) null
+private g_fmt_buf = shared (array 64 U8) undefined
+
+private withAlloc = fun
+    body: fun -> $O with [/mem/Alloc 'Shared, /mem/ReadWrite 'Shared, /ctrl/Err]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize grout_image_host heap"
+        g_heap_ready <- true
+
+    g_heap_alloc.run body
+
+private ensureInit = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    unless g_initialized.
+        g_store <- withAlloc fun. (st/ImageStore 'Shared).init ()
+        g_initialized <- true
+
+it = ~/image/types
+st = ~/image/store

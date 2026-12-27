@@ -7,9 +7,6 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-ecs = ~/ecs
-win = ~/window
-
 private test_heap = shared (array 262144 U8) undefined
 
 private withHeap = fun
@@ -23,6 +20,9 @@ private withHeap = fun
     /testing/expect. fl.initSlice test_heap[0 ..< 262144]
     fl.run body
 
+ecs = ~/ecs
+win = ~/window
+
 test window_state_input_transitions_and_effects = fun -> () with [/ctrl/Err].
     ws = local win/WindowState.fromConfig win/WindowConfig{
         .title = "Grout Window"
@@ -30,6 +30,7 @@ test window_state_input_transitions_and_effects = fun -> () with [/ctrl/Err].
         .height = 600
         .platform = .null_headless
     }
+
     ws.setFramebufferSize 2048 1200
     ws.content_scale <- 2.0
 
@@ -101,6 +102,7 @@ test window_meta_world_sync_and_web_canvas_helpers = fun -> () with [
             .height = 450
             .platform = .web_canvas
         }
+
         info = win/computeCanvasSurface 800 450 2.5 2.0
         /testing/expectEqual (U32 1600) info.fb_width
         /testing/expectEqual (U32 900) info.fb_height
@@ -127,6 +129,7 @@ test window_meta_world_sync_and_web_canvas_helpers = fun -> () with [
         ;; Sync `WindowState` into Host Meta-World `WindowHandle` entity.
         meta = local (ecs/MetaWorld 'Shared).init ()
         defer (meta.deinit () catch ())
+
         we = meta.spawnWindow (ws.toMetaWindowHandle ()) null
         mw = meta.worldPtr ()
         wh = mw.get we meta.handles.window_handle orelse unreachable
@@ -141,10 +144,12 @@ test window_main_thread_affinity_discharge = fun -> () with [/ctrl/Err].
         .width = 640
         .height = 480
     }
+
     ;; Simulate discharging `/thread/Affinity 'Main` cleanly without requiring OS thread syscalls on wasm32.
     res = do
         win/runWindowOnMainThread @ws fun.
             win/GroutWindow.width () + win/GroutWindow.height ()
     where
         (/thread/Affinity 'Main).check () => ()
+
     /testing/expectEqual (U32 1120) res

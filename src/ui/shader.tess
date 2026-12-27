@@ -4,13 +4,11 @@
 ;;; same SPIR-V 1.6 module translates cleanly via `naga` to both WGSL and GLSL ES 300 (which lacks
 ;;; shader storage buffers) with zero hand-written shader dialects.
 
-UiQuadInstance = ~/ui/types/UiQuadInstance
-UiQuadBatchUniform = ~/ui/types/UiQuadBatchUniform
-
 ;;; Portable multi-stage inline `.spirv32` shader rendering all Slate UI primitives in instanced batches.
 public ui_shader = shader.
     private sdRoundedBox = fun p: vec 2 F32, b: vec 2 F32, r4: vec 4 F32 -> F32.
         rx = if p[0] > 0.0. (if p[1] > 0.0. r4[2] else r4[1]) else (if p[1] > 0.0. r4[3] else r4[0])
+
         max_r = /math/min b[0] b[1]
         r = /math/clamp rx 0.0 max_r
         qx = /math/abs p[0] - b[0] + r
@@ -27,6 +25,7 @@ public ui_shader = shader.
         a = F32 0.14001229
         t = x2 * (1.27323954 + a * x2) / (1.0 + a * x2)
         e = /math/sqrt (/math/max (1.0 - /math/exp (-t)) 0.0)
+
         if x < 0.0. -e else e
 
     private srgbChanToLinear = fun c: F32 -> F32.
@@ -71,6 +70,7 @@ public ui_shader = shader.
         q: UiQuadInstance = batch.quads[instance_index]
 
         vi = vertex_index
+
         cx: F32 = if vi == 2 or vi == 3 or vi == 5. 1.0 else 0.0
         cy: F32 = if vi == 1 or vi == 4 or vi == 5. 1.0 else 0.0
 
@@ -83,10 +83,12 @@ public ui_shader = shader.
 
         ;; For drop shadows (`kind == kind_shadow`), forward the inner shadow box verbatim in `uv`.
         is_shadow = q.params[3] >= 3.5 and q.params[3] < 4.5
+
         uv_x = if is_shadow. q.uv[0] else q.uv[0] + (q.uv[2] - q.uv[0]) * cx
         uv_y = if is_shadow. q.uv[1] else q.uv[1] + (q.uv[3] - q.uv[1]) * cy
 
         position <- /math/vec4 ndc_x ndc_y 0.0 1.0
+
         vs_out <- Varyings{
             .px = /math/vec2 px_x px_y
             .uv = /math/vec4 uv_x uv_y q.uv[2] q.uv[3]
@@ -118,9 +120,12 @@ public ui_shader = shader.
         if kind >= 4.5.
             ;; Premultiplied RGBA8 color glyph (`COLR`/`CBDT`) modulated by inherited opacity.
             op = fill[3]
+
             if srgb_out.
                 a = tex[3]
+
                 inv_a = if a > 0.0001. 1.0 / a else 0.0
+
                 lr = srgbChanToLinear (tex[0] * inv_a)
                 lg = srgbChanToLinear (tex[1] * inv_a)
                 lb = srgbChanToLinear (tex[2] * inv_a)
@@ -162,6 +167,7 @@ public ui_shader = shader.
             d = sdRoundedBox (v.px - center) half_sz v.radii
             outer_cov = 1.0 - /math/smoothstep (-aa) aa d
             bw = v.params[0]
+
             if bw > 0.001.
                 inner_cov = 1.0 - /math/smoothstep (-aa) aa (d + bw)
                 border_cov = /math/max (outer_cov - inner_cov) 0.0
@@ -175,3 +181,6 @@ public ui_shader = shader.
             else
                 a = /math/clamp (fill[3] * outer_cov) 0.0 1.0
                 out_color <- /math/vec4 (fill[0] * a) (fill[1] * a) (fill[2] * a) a
+
+UiQuadInstance = ~/ui/types/UiQuadInstance
+UiQuadBatchUniform = ~/ui/types/UiQuadBatchUniform

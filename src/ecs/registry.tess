@@ -4,17 +4,6 @@
 ;;; re-register types while catching layout drift with `'LayoutMismatch`, and retaining full
 ;;; `/refl`-derived `TypeSchema` records for snapshots and hot-reload schema migration.
 
-ComponentId = ~/ecs/types/ComponentId
-ResourceId = ~/ecs/types/ResourceId
-EventId = ~/ecs/types/EventId
-RelationId = ~/ecs/types/RelationId
-Component = ~/ecs/types/Component
-Resource = ~/ecs/types/Resource
-Event = ~/ecs/types/Event
-Relation = ~/ecs/types/Relation
-RelationKind = ~/ecs/types/RelationKind
-TypeSchema = ~/ecs/schema/TypeSchema
-
 ;;; Metadata describing a registered component type.
 public ComponentInfo = struct {
     ;;; Assigned dense runtime component identifier.
@@ -106,10 +95,12 @@ public TypeRegistry = fun RM: Region -> Type.
         with [/mem/ReadWrite Rl, /mem/ReadWrite RM, /mem/Alloc RM].
             n = list.len ()
             i = local USize 0
+
             while i < n.
                 sp = list.getPtr i catch unreachable
                 sp.deinit ()
                 i <- i + 1
+
             list.deinit ()
 
     newtype struct {
@@ -153,12 +144,6 @@ public TypeRegistry = fun RM: Region -> Type.
             sl = self.name_bytes.slice ()
             start = /instr/castWrap USize off
             sl[start ..< start + /instr/castWrap USize len]
-
-        private internName = fun self: ptr $R Self, name: str $RN -> U32
-            with [/mem/ReadWrite R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
-                off = /instr/castWrap U32 (self.name_bytes.len ())
-                self.name_bytes.appendSlice name
-                off
 
         ;;; Return the number of registered component types.
         componentCount = fun self: ptr $R Self -> U32 with [/mem/Read R].
@@ -222,30 +207,39 @@ public TypeRegistry = fun RM: Region -> Type.
         findComponentByName = fun self: ptr $R Self, name: str $RN -> opt ComponentId
             with [/mem/Read R, /mem/Read RN, /mem/Read RM].
                 nh = /hash/fnv1aBytes name
+
                 when self.comp_by_name.get nh is val idx.
                     info = self.components.get (/instr/castWrap USize idx) catch unreachable
+
                     when /mem/eql (self.nameSlice info.name_off info.name_len) name.
                         return info.id
+
                 null
 
         ;;; Look up a registered resource by exact stable name.
         findResourceByName = fun self: ptr $R Self, name: str $RN -> opt ResourceId
             with [/mem/Read R, /mem/Read RN, /mem/Read RM].
                 nh = /hash/fnv1aBytes name
+
                 when self.res_by_name.get nh is val idx.
                     info = self.resources.get (/instr/castWrap USize idx) catch unreachable
+
                     when /mem/eql (self.nameSlice info.name_off info.name_len) name.
                         return info.id
+
                 null
 
         ;;; Look up a registered relation by exact stable name.
         findRelationByName = fun self: ptr $R Self, name: str $RN -> opt Relation
             with [/mem/Read R, /mem/Read RN, /mem/Read RM].
                 nh = /hash/fnv1aBytes name
+
                 when self.rel_by_name.get nh is val idx.
                     info = self.relations.get (/instr/castWrap USize idx) catch unreachable
+
                     when /mem/eql (self.nameSlice info.name_off info.name_len) name.
                         return Relation{ .id = info.id, .kind = info.kind }
+
                 null
 
         ;;; Register a component using a prebuilt `TypeSchema` (takes ownership of `schema`).
@@ -261,11 +255,14 @@ public TypeRegistry = fun RM: Region -> Type.
             sc = local schema_in
             name = sc.name ()
             nh = /hash/fnv1aBytes name
+
             when self.comp_by_name.get nh is val existing_idx.
                 info = self.components.get (/instr/castWrap USize existing_idx) catch unreachable
+
                 unless /mem/eql (self.nameSlice info.name_off info.name_len) name.
                     sc.deinit ()
                     /ctrl/fail 'LayoutMismatch "component name hash collision in TypeRegistry"
+
                 unless
                     info.layout_hash == sc.layout_hash
                     info.size == sc.size
@@ -273,8 +270,10 @@ public TypeRegistry = fun RM: Region -> Type.
                 .
                     sc.deinit ()
                     /ctrl/fail 'LayoutMismatch "component re-registered with mismatched layout_hash"
+
                 ;; Upgrade raw 0-field schema with richer reflected schema when available.
                 ex_sc = self.comp_schemas.getPtr (/instr/castWrap USize existing_idx) catch unreachable
+
                 if
                     ex_sc.fields.len () == 0 and sc.fields.len () > 0 or not ex_sc.has_default_instance
                     sc.has_default_instance
@@ -283,11 +282,13 @@ public TypeRegistry = fun RM: Region -> Type.
                     ex_sc.* <- sc
                 else
                     sc.deinit ()
+
                 return info.id
 
             new_idx = /instr/castWrap U32 (self.components.len ())
             new_id = ComponentId new_idx
             off = self.internName name
+
             self.components.append ComponentInfo{
                 .id = new_id
                 .name_off = off
@@ -299,6 +300,7 @@ public TypeRegistry = fun RM: Region -> Type.
                 .is_tag = sc.size == 0
                 .is_portable = sc.is_portable
             }
+
             self.comp_schemas.append sc
             self.comp_by_name.put nh new_idx
             new_id
@@ -316,14 +318,18 @@ public TypeRegistry = fun RM: Region -> Type.
         ].
             sc = local schema_in
             idx = /instr/castWrap USize (id.raw ())
+
             when idx >= self.components.len ().
                 sc.deinit ()
                 /ctrl/fail 'OutOfBounds "unknown ComponentId in replaceComponentSchema"
+
             info_p = self.components.getPtr idx catch unreachable
             name = sc.name ()
+
             unless /mem/eql (self.nameSlice info_p.name_off info_p.name_len) name.
                 sc.deinit ()
                 /ctrl/fail 'InvalidArgument "replaceComponentSchema requires matching stable component name"
+
             info_p.layout_hash <- sc.layout_hash
             info_p.size <- sc.size
             info_p.align <- sc.align
@@ -364,6 +370,7 @@ public TypeRegistry = fun RM: Region -> Type.
         ].
             /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T).
                 "ECS component type must have a target-invariant portable layout (use registerHostComponent for host-only types)"
+
             sc = Schema.fromType T name
             id = self.registerComponentWithSchema sc
             (Component T).fromId id
@@ -383,6 +390,7 @@ public TypeRegistry = fun RM: Region -> Type.
         ].
             /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T).
                 "ECS component type must have a target-invariant portable layout (use registerHostComponent for host-only types)"
+
             sc = Schema.fromTypeWithDefault T name default_val
             id = self.registerComponentWithSchema sc
             (Component T).fromId id
@@ -417,11 +425,14 @@ public TypeRegistry = fun RM: Region -> Type.
             sc = local schema_in
             name = sc.name ()
             nh = /hash/fnv1aBytes name
+
             when self.res_by_name.get nh is val existing_idx.
                 info = self.resources.get (/instr/castWrap USize existing_idx) catch unreachable
+
                 unless /mem/eql (self.nameSlice info.name_off info.name_len) name.
                     sc.deinit ()
                     /ctrl/fail 'LayoutMismatch "resource name hash collision in TypeRegistry"
+
                 unless
                     info.layout_hash == sc.layout_hash
                     info.size == sc.size
@@ -430,7 +441,9 @@ public TypeRegistry = fun RM: Region -> Type.
                 .
                     sc.deinit ()
                     /ctrl/fail 'LayoutMismatch "resource re-registered with mismatched layout_hash or portability"
+
                 ex_sc = self.res_schemas.getPtr (/instr/castWrap USize existing_idx) catch unreachable
+
                 if
                     ex_sc.fields.len () == 0 and sc.fields.len () > 0 or not ex_sc.has_default_instance
                     sc.has_default_instance
@@ -439,11 +452,13 @@ public TypeRegistry = fun RM: Region -> Type.
                     ex_sc.* <- sc
                 else
                     sc.deinit ()
+
                 return info.id
 
             new_idx = /instr/castWrap U32 (self.resources.len ())
             new_id = ResourceId new_idx
             off = self.internName name
+
             self.resources.append ResourceInfo{
                 .id = new_id
                 .name_off = off
@@ -454,6 +469,7 @@ public TypeRegistry = fun RM: Region -> Type.
                 .align = sc.align
                 .is_portable = sc.is_portable
             }
+
             self.res_schemas.append sc
             self.res_by_name.put nh new_idx
             new_id
@@ -471,14 +487,18 @@ public TypeRegistry = fun RM: Region -> Type.
         ].
             sc = local schema_in
             idx = /instr/castWrap USize (id.raw ())
+
             when idx >= self.resources.len ().
                 sc.deinit ()
                 /ctrl/fail 'OutOfBounds "unknown ResourceId in replaceResourceSchema"
+
             info_p = self.resources.getPtr idx catch unreachable
             name = sc.name ()
+
             unless /mem/eql (self.nameSlice info_p.name_off info_p.name_len) name.
                 sc.deinit ()
                 /ctrl/fail 'InvalidArgument "replaceResourceSchema requires matching stable resource name"
+
             info_p.layout_hash <- sc.layout_hash
             info_p.size <- sc.size
             info_p.align <- sc.align
@@ -518,6 +538,7 @@ public TypeRegistry = fun RM: Region -> Type.
         ].
             /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T).
                 "ECS resource type must have a target-invariant portable layout (use registerHostResource for host-only resources)"
+
             sc = Schema.fromType T name
             id = self.registerResourceWithSchema sc
             (Resource T).fromId id
@@ -537,6 +558,7 @@ public TypeRegistry = fun RM: Region -> Type.
         ].
             /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T).
                 "ECS resource type must have a target-invariant portable layout (use registerHostResource for host-only resources)"
+
             sc = Schema.fromTypeWithDefault T name default_val
             id = self.registerResourceWithSchema sc
             (Resource T).fromId id
@@ -571,11 +593,14 @@ public TypeRegistry = fun RM: Region -> Type.
             sc = local schema_in
             name = sc.name ()
             nh = /hash/fnv1aBytes name
+
             when self.event_by_name.get nh is val existing_idx.
                 info = self.events.get (/instr/castWrap USize existing_idx) catch unreachable
+
                 unless /mem/eql (self.nameSlice info.name_off info.name_len) name.
                     sc.deinit ()
                     /ctrl/fail 'LayoutMismatch "event name hash collision in TypeRegistry"
+
                 unless
                     info.layout_hash == sc.layout_hash
                     info.size == sc.size
@@ -583,12 +608,15 @@ public TypeRegistry = fun RM: Region -> Type.
                 .
                     sc.deinit ()
                     /ctrl/fail 'LayoutMismatch "event re-registered with mismatched layout_hash"
+
                 sc.deinit ()
+
                 return info.id
 
             new_idx = /instr/castWrap U32 (self.events.len ())
             new_id = EventId new_idx
             off = self.internName name
+
             self.events.append EventInfo{
                 .id = new_id
                 .name_off = off
@@ -599,6 +627,7 @@ public TypeRegistry = fun RM: Region -> Type.
                 .align = sc.align
                 .is_portable = sc.is_portable
             }
+
             self.event_schemas.append sc
             self.event_by_name.put nh new_idx
             new_id
@@ -634,6 +663,7 @@ public TypeRegistry = fun RM: Region -> Type.
         ].
             /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout E).
                 "ECS event payload type must have a target-invariant portable layout (use registerHostEvent for host-only events)"
+
             sc = Schema.fromType E name
             id = self.registerEventWithSchema sc
             (Event E).fromId id
@@ -668,17 +698,22 @@ public TypeRegistry = fun RM: Region -> Type.
             /ctrl/Err
         ].
             nh = /hash/fnv1aBytes name
+
             when self.rel_by_name.get nh is val existing_idx.
                 info = self.relations.get (/instr/castWrap USize existing_idx) catch unreachable
+
                 /ctrl/assert 'RelationKindMismatch (/mem/eql (self.nameSlice info.name_off info.name_len) name).
                     "relation name hash collision in TypeRegistry"
+
                 /ctrl/assert 'RelationKindMismatch (info.kind == kind).
                     "relation re-registered with conflicting RelationKind"
+
                 return Relation{ .id = info.id, .kind = info.kind }
 
             new_idx = /instr/castWrap U32 (self.relations.len ())
             new_id = RelationId new_idx
             off = self.internName name
+
             self.relations.append RelationInfo{
                 .id = new_id
                 .name_off = off
@@ -686,5 +721,23 @@ public TypeRegistry = fun RM: Region -> Type.
                 .name_hash = nh
                 .kind = kind
             }
+
             self.rel_by_name.put nh new_idx
             Relation{ .id = new_id, .kind = kind }
+
+        private internName = fun self: ptr $R Self, name: str $RN -> U32
+            with [/mem/ReadWrite R, /mem/Read RN, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
+                off = /instr/castWrap U32 (self.name_bytes.len ())
+                self.name_bytes.appendSlice name
+                off
+
+ComponentId = ~/ecs/types/ComponentId
+ResourceId = ~/ecs/types/ResourceId
+EventId = ~/ecs/types/EventId
+RelationId = ~/ecs/types/RelationId
+Component = ~/ecs/types/Component
+Resource = ~/ecs/types/Resource
+Event = ~/ecs/types/Event
+Relation = ~/ecs/types/Relation
+RelationKind = ~/ecs/types/RelationKind
+TypeSchema = ~/ecs/schema/TypeSchema

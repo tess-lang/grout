@@ -187,6 +187,7 @@ public ImageId = newtype U32 with
     ;;; Return the zero-based slot index (undefined for `invalid`).
     slot = fun self: Self -> USize.
         raw_slot = U32 self band 0xFFFF
+
         if raw_slot == 0. 0 else USize (raw_slot - 1)
 
     ;;; Return the 16-bit generation tag.
@@ -214,6 +215,7 @@ public pixelFormatIsCompressed = fun fmt: PixelFormat -> Bool.
             | .bc7_rgba_unorm
             | .etc2_rgba8_unorm
             | .astc_4x4_unorm => true
+
         _ => false
 
 ;;; Return block width in texels (`1` for uncompressed formats, `4` for 4x4 block-compressed formats).
@@ -235,6 +237,7 @@ public pixelFormatBytesPerBlock = fun fmt: PixelFormat -> U32.
         .rgba16_unorm | .rgba16_float => 8
         .rgba32_float => 16
         .bc1_rgba_unorm | .bc4_r_unorm => 8
+
         .bc3_rgba_unorm
             | .bc5_rg_unorm
             | .bc6h_rgb_ufloat
@@ -266,22 +269,29 @@ public pixelFormatSurfaceBytes = fun fmt: PixelFormat, width: U32, height: U32 -
 public mipDimension = fun base: U32, level: U32 -> U32.
     when base == 0. return 1
     when level >= 32. return 1
+
     d = base bshr level
+
     if d == 0. 1 else d
 
 ;;; Compute the full mipmap chain length for dimensions `(width, height, depth)`.
 public maxMipLevels = fun width: U32, height: U32, depth: U32 = 1 -> U32.
     m = local /math/max (/math/max width height) depth
+
     when m <= 1. return 1
+
     levels = local U32 1
+
     while m > 1.
         m <- m bshr 1
         levels <- levels + 1
+
     levels
 
 ;;; Map `(PixelFormat, ColorSpace)` to its canonical Vulkan `VkFormat` discriminant (for KTX2).
 public pixelFormatToVk = fun fmt: PixelFormat, cs: ColorSpace -> U32.
     is_srgb = cs == .srgb
+
     match fmt.
         .r8_unorm => if is_srgb. 15 else 9
         .rg8_unorm => if is_srgb. 22 else 16
@@ -402,27 +412,35 @@ public Image = fun R: Region -> Type.
         -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             /ctrl/assert 'InvalidImage (width > 0 and height > 0 and depth > 0).
                 "image dimensions must be non-zero"
+
             /ctrl/assert 'InvalidImage (width <= max_image_dim and height <= max_image_dim and depth <= max_image_dim).
                 "image dimensions exceed safety limit"
+
             /ctrl/assert 'InvalidImage (mip_levels > 0 and array_layers > 0 and face_count > 0).
                 "mip_levels, array_layers, and face_count must be >= 1"
 
             mips = local MipList.empty
             unwind defer mips.deinit ()
+
             total_sub = USize mip_levels * USize array_layers * USize face_count
             mips.ensureCapacity total_sub
 
             total_bytes = local USize 0
             lvl = local U32 0
+
             while lvl < mip_levels.
                 mw = mipDimension width lvl
                 mh = mipDimension height lvl
+
                 md = if kind == .tex_3d. mipDimension depth lvl else U32 1
+
                 row_stride = pixelFormatRowStride format mw
                 slice_bytes = pixelFormatSurfaceBytes format mw mh * USize md
                 layer = local U32 0
+
                 while layer < array_layers.
                     face = local U32 0
+
                     while face < face_count.
                         mips.append MipLevel{
                             .level = lvl
@@ -435,13 +453,17 @@ public Image = fun R: Region -> Type.
                             .byte_len = slice_bytes
                             .row_stride = row_stride
                         }
+
                         total_bytes <- total_bytes + slice_bytes
                         face <- face + 1
+
                     layer <- layer + 1
+
                 lvl <- lvl + 1
 
             data = local ByteBuf.empty
             unwind defer data.deinit ()
+
             data.resizeFill total_bytes 0
 
             Self{
@@ -469,12 +491,16 @@ public Image = fun R: Region -> Type.
             alpha_mode: AlphaMode = .straight
         -> Self with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             expected = pixelFormatSurfaceBytes format width height
+
             /ctrl/assert 'InvalidImage (src_pixels.len == expected).
                 "source pixel byte length does not match image dimensions and format"
+
             img = local init2D width height format color_space alpha_mode
             unwind defer img.deinit ()
+
             when expected > 0.
                 /mem/move (img.data.slice ())[0 ..< expected] src_pixels
+
             img
 
         ;;; Release owned mip metadata and pixel buffers.
@@ -514,7 +540,9 @@ public Image = fun R: Region -> Type.
         -> opt USize with [/mem/Read Rs].
             when level >= self.mip_levels or layer >= self.array_layers or face >= self.face_count.
                 return null
+
             idx = (USize level * USize self.array_layers + USize layer) * USize self.face_count + USize face
+
             if idx < self.mips.len (). idx else null
 
         ;;; Return the `MipLevel` metadata for `(level, layer, face)`.
@@ -561,22 +589,28 @@ public Image = fun R: Region -> Type.
                 w = USize self.width
                 ix = USize x
                 iy = USize y
+
                 match self.format.
                     .r8_unorm => do
                         v = px[iy * w + ix]
                         [v, v, v, U8 255]
+
                     .rg8_unorm => do
                         o = (iy * w + ix) * 2
                         [px[o], px[o + 1], U8 0, U8 255]
+
                     .rgb8_unorm => do
                         o = (iy * w + ix) * 3
                         [px[o], px[o + 1], px[o + 2], U8 255]
+
                     .rgba8_unorm => do
                         o = (iy * w + ix) * 4
                         [px[o], px[o + 1], px[o + 2], px[o + 3]]
+
                     .bgra8_unorm => do
                         o = (iy * w + ix) * 4
                         [px[o + 2], px[o + 1], px[o], px[o + 3]]
+
                     _ => /ctrl/fail 'UnsupportedFormat "getPixelRgba8 only supports 8-bit uncompressed formats"
 
         ;;; Write one `[R, G, B, A]` `U8` pixel at `(x, y)` in mip level `0` (uncompressed 8-bit formats).
@@ -587,28 +621,34 @@ public Image = fun R: Region -> Type.
                 w = USize self.width
                 ix = USize x
                 iy = USize y
+
                 match self.format.
                     .r8_unorm => do
                         px[iy * w + ix] <- rgba[0]
+
                     .rg8_unorm => do
                         o = (iy * w + ix) * 2
                         px[o] <- rgba[0]
                         px[o + 1] <- rgba[1]
+
                     .rgb8_unorm => do
                         o = (iy * w + ix) * 3
                         px[o] <- rgba[0]
                         px[o + 1] <- rgba[1]
                         px[o + 2] <- rgba[2]
+
                     .rgba8_unorm => do
                         o = (iy * w + ix) * 4
                         px[o] <- rgba[0]
                         px[o + 1] <- rgba[1]
                         px[o + 2] <- rgba[2]
                         px[o + 3] <- rgba[3]
+
                     .bgra8_unorm => do
                         o = (iy * w + ix) * 4
                         px[o] <- rgba[2]
                         px[o + 1] <- rgba[1]
                         px[o + 2] <- rgba[0]
                         px[o + 3] <- rgba[3]
+
                     _ => /ctrl/fail 'UnsupportedFormat "setPixelRgba8 only supports 8-bit uncompressed formats"

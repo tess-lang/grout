@@ -6,8 +6,6 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-reload = ~/reload
-
 private test_heap = shared (array 262144 U8) undefined
 
 private withHeap = fun
@@ -25,20 +23,24 @@ private dupStr = fun s: str $Rs -> /mem/ArrayList 'Shared U8
     with [/mem/Read Rs, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
         out = local (/mem/ArrayList 'Shared U8).empty
         unwind defer out.deinit ()
+
         out.appendSlice s
         out
 
 private appendTrace = fun buf: ptr $Rb (/mem/ArrayList 'Shared U8), tag: str 'Constant -> ()
     with [/mem/ReadWrite Rb, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
         when buf.len () > 0. buf.append (U8 '>')
+
         buf.appendSlice tag
 
 private clearNativeEvents = fun list: ptr $Rl (/mem/ArrayList 'Shared (reload/NativeReloadEvent 'Shared)) -> ()
     with [/mem/ReadWrite Rl, /mem/ReadWrite 'Shared, /mem/Alloc 'Shared].
         i = local USize 0
+
         while i < list.len ().
             (list.getPtr i catch unreachable).deinit ()
             i <- i + 1
+
         list.clear ()
 
 private MockNativeEnv = struct {
@@ -134,6 +136,8 @@ private runMockHost = fun
             env.saved_counter <- env.saved_counter + v
             env.saved_counter
 
+reload = ~/reload
+
 test native_reloader_versioning_state_handoff_rollback_and_unload = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -144,10 +148,12 @@ test native_reloader_versioning_state_handoff_rollback_and_unload = fun -> () wi
         /testing/expect. /str/eql (reload/sharedLibExtension .windows) ".dll"
         vp = local reload/buildVersionedLibPath 'Shared "/tmp/cache" "renderer" 3 ".so"
         defer vp.deinit ()
+
         /testing/expect. /str/eql (vp.slice ()) "/tmp/cache/renderer_v3.so"
 
         env = /mem/create 'Shared MockNativeEnv
         env.* <- MockNativeEnv{}
+
         defer do
             env.vfs.deinit ()
             env.trace.deinit ()
@@ -175,24 +181,29 @@ test native_reloader_versioning_state_handoff_rollback_and_unload = fun -> () wi
                 .source_path = dupStr "/host/renderer.tess"
                 .cache_dir = dupStr "/cache"
             }
+
         /testing/expect. /str/eql (reloader.currentLibPath "renderer") "/cache/renderer_v1.so"
         /testing/expect. /str/eql (env.trace.slice ()) "dlopen>on_load"
 
         step1 = runMockHost env fun.
             reloader.callStep "renderer" @shell 0.016
+
         /testing/expectEqual (I32 110) step1
 
         ;; Edit source to V2 -> poll triggers versioned `renderer_v2.so` reload with state handoff (`110 -> 110 + 20 = 130`).
         env.trace.clear ()
         env.vfs.putFile "/host/renderer.tess" "RENDER_V2" 2000
         events = local (/mem/ArrayList 'Shared (reload/NativeReloadEvent 'Shared)).empty
+
         defer do
             clearNativeEvents @events
             events.deinit ()
 
         env.clk.advance 200_000_000
+
         n_rel = runMockHost env fun.
             reloader.poll @shell @events
+
         /testing/expectEqual (U32 1) n_rel
         /testing/expectEqual (USize 1) (events.len ())
         ev1 = events.getPtr 0 catch unreachable
@@ -208,13 +219,16 @@ test native_reloader_versioning_state_handoff_rollback_and_unload = fun -> () wi
 
         step2 = runMockHost env fun.
             reloader.callStep "renderer" @shell 0.016
+
         /testing/expectEqual (I32 130) step2
 
         ;; Compile error rollback keeps V2 loaded and steppable (`130 + 20 = 150`).
         env.vfs.putFile "/host/renderer.tess" "BROKEN" 3000
         env.clk.advance 200_000_000
+
         n_fail = runMockHost env fun.
             reloader.poll @shell @events
+
         /testing/expectEqual (U32 0) n_fail
         /testing/expect. (events.getPtr 0 catch unreachable).outcome == .compile_failed
         /testing/expect. /str/eql (reloader.currentLibPath "renderer") "/cache/renderer_v2.so"
@@ -223,8 +237,10 @@ test native_reloader_versioning_state_handoff_rollback_and_unload = fun -> () wi
         ;; ABI version mismatch rollback closes candidate handle and keeps V2 loaded.
         env.vfs.putFile "/host/renderer.tess" "BAD_ABI" 4000
         env.clk.advance 200_000_000
+
         n_abi = runMockHost env fun.
             reloader.poll @shell @events
+
         /testing/expectEqual (U32 0) n_abi
         /testing/expect. (events.getPtr 0 catch unreachable).outcome == .abi_mismatch
         /testing/expect. /str/eql (reloader.currentLibPath "renderer") "/cache/renderer_v2.so"
@@ -232,6 +248,7 @@ test native_reloader_versioning_state_handoff_rollback_and_unload = fun -> () wi
 
         step3 = runMockHost env fun.
             reloader.callStep "renderer" @shell 0.016
+
         /testing/expectEqual (I32 150) step3
 
         st = reloader.moduleStats "renderer" orelse unreachable
@@ -243,5 +260,6 @@ test native_reloader_versioning_state_handoff_rollback_and_unload = fun -> () wi
         ;; Clean unload invokes `on_unload`, closes handle, and deletes `renderer_v2.so`.
         unloaded = runMockHost env fun.
             reloader.unloadAll @shell
+
         /testing/expectEqual (USize 1) unloaded
         /testing/expect. env.vfs.findEntry "/cache/renderer_v2.so" == null

@@ -4,42 +4,6 @@
 ;;; Runs identically on `native` hosts (including `GfxRecorder` and `VulkanGfxBackend`) and
 ;;; `wasm32` browser hosts (`WebGpuGfxHost` + `naga.wasm` -> WGSL).
 
-gfx = ~/gfx
-win = ~/window
-ut = ~/ui/types
-ush = ~/ui/shader
-sc = /slate/core
-st = /slate/text
-sf = /slate/font
-
-private ColorVec = fun c: sc/Color -> vec 4 F32.
-    [c[0], c[1], c[2], c[3]]
-
-private mapCursorToGrout = fun c: sc/CursorShape -> win/CursorShape.
-    match c.
-        .default => .default
-        .pointer => .pointer
-        .text => .text
-        .resize_ew => .resize_ew
-        .resize_ns => .resize_ns
-        .grab => .grab
-        .grabbing => .grabbing
-        .not_allowed => .not_allowed
-
-private CachedBatchBindGroup = struct {
-    .chunk_idx: U32 = 0
-    .texture_id: U32 = 0
-    .bind_group: gfx/BindGroupHandle = gfx/BindGroupHandle.invalid
-}
-
-private OwnedFontBytes = fun R: Region -> Type. /mem/ArrayList R U8
-
-private PreparedGlyph = struct {
-    .valid: Bool = false
-    .int_x: F32 = 0.0
-    .resolved: st/ResolvedAtlasGlyph = st/ResolvedAtlasGlyph{}
-}
-
 ;;; Input bridge translating `GroutWindow` + `GroutInput` into `/slate/core/FrameInput` and applying `FrameOutput`.
 public GroutUiInputBridge = newtype struct {
     ;;; Previous frame's mouse button bitmask for edge-triggered press/release synthesis.
@@ -68,9 +32,12 @@ public GroutUiInputBridge = newtype struct {
         out.nextFrame dt
         w = win/GroutWindow.width ()
         h = win/GroutWindow.height ()
+
         out.viewport_w <- if w > 0. /refl/convert F32 w else 1.0
         out.viewport_h <- if h > 0. /refl/convert F32 h else 1.0
+
         sc_f = win/GroutWindow.contentScale ()
+
         out.scale_factor <- if sc_f > 0.0. sc_f else 1.0
 
         mx = win/GroutInput.mouseX ()
@@ -79,14 +46,20 @@ public GroutUiInputBridge = newtype struct {
 
         cur_mb = local U8 0
         bi = local U8 0
+
         while bi < 3.
             down = win/GroutInput.isMouseDown bi
             bit = U8 1 bshl bi
+
             when down. cur_mb <- cur_mb bor bit
+
             was_down = self.prev_mouse_buttons band bit != 0
+
             when down, not was_down. out.pressMouse bi
             when not down, was_down. out.releaseMouse bi
+
             bi <- bi + 1
+
         out.mouse_down <- cur_mb
         self.prev_mouse_buttons <- cur_mb
 
@@ -96,39 +69,52 @@ public GroutUiInputBridge = newtype struct {
         out.scroll_dy <- sy * self.scroll_scale
 
         mods = local sc/Modifiers.none
+
         when win/GroutInput.isKeyDown win/key_shift.
             mods <- mods.withBit sc/Modifiers.bit_shift
+
         when win/GroutInput.isKeyDown win/key_ctrl.
             mods <- mods.withBit sc/Modifiers.bit_ctrl
+
         when win/GroutInput.isKeyDown win/key_alt.
             mods <- mods.withBit sc/Modifiers.bit_alt
+
         when win/GroutInput.isKeyDown win/key_super.
             mods <- mods.withBit sc/Modifiers.bit_super
+
         out.modifiers <- mods
 
         ;; Forward all freshly pressed and OS-repeated portable keycodes (`1 ..< 140`).
         k = local U16 1
+
         while k < 140.
             pressed = win/GroutInput.isKeyPressed k
             repeated = win/GroutInput.isKeyRepeated k
+
             when pressed or repeated.
                 out.pushKey k true (repeated and not pressed) mods
+
             k <- k + 1
 
         ;; Forward queued typed UTF-32 Unicode scalar values.
         cc = win/GroutInput.charCount ()
         ci = local U32 0
+
         while ci < cc.
             cp = win/GroutInput.charAt ci
+
             when cp != 0. out.pushChar cp
+
             ci <- ci + 1
 
         ;; Populate clipboard paste buffer on `Ctrl+V` or explicit widget paste request.
         ctrl_v = mods.ctrl () and win/GroutInput.isKeyPressed win/key_v
+
         when self.pending_paste or ctrl_v.
             self.pending_paste <- false
             clip_buf = local [U8 0] ** 1024
             got = win/GroutWindow.clipboardText clip_buf[0 ..< 1024]
+
             when got > 0.
                 n = /math/min (USize got) (USize 1024)
                 out.setPasteText clip_buf[0 ..< n]
@@ -145,8 +131,10 @@ public GroutUiInputBridge = newtype struct {
         when output.cursor_shape != self.last_cursor.
             self.last_cursor <- output.cursor_shape
             win/GroutWindow.setCursorShape (mapCursorToGrout output.cursor_shape)
+
         when output.clipboard_copy_len > 0.
             win/GroutWindow.setClipboardText (output.clipboardCopySlice ())
+
         when output.request_clipboard_paste.
             self.pending_paste <- true
 
@@ -224,6 +212,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         _ = out.fonts.registerBaked (out.default_font.asBakedFont ())
 
         out.shader <- gfx/registerShaderBlob ush/ui_shader
+
         out.pipeline <- gfx/GroutGfx.createRenderPipeline gfx/RenderPipelineDesc{
             .shader = out.shader
             .color_format = .surface_preferred
@@ -231,45 +220,55 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
             .blend = .premultiplied
             .cull = .none
         }
+
         out.batch_cap <- chunks
+
         out.batch_buf <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
             .size_bytes = chunks * ut/batch_uniform_stride
             .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
         }
+
         out.linear_samp <- gfx/GroutGfx.createSampler gfx/SamplerDesc{
             .min_filter = .linear
             .mag_filter = .linear
             .address_u = .clamp_to_edge
             .address_v = .clamp_to_edge
         }
+
         out.nearest_samp <- gfx/GroutGfx.createSampler gfx/SamplerDesc{
             .min_filter = .nearest
             .mag_filter = .nearest
             .address_u = .clamp_to_edge
             .address_v = .clamp_to_edge
         }
+
         out.atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
             .width = out.atlas.width
             .height = out.atlas.height
             .format = .r8_unorm
             .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
         }
+
         out.atlas_gpu_gen <- out.atlas.generation
         _ = out.atlas.takeDirtyRect ()
+
         out.color_atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
             .width = out.color_atlas.width
             .height = out.color_atlas.height
             .format = .rgba8_unorm
             .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
         }
+
         out.color_atlas_gpu_gen <- out.color_atlas.generation
         _ = out.color_atlas.takeDirtyRect ()
+
         out.white_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
             .width = 1
             .height = 1
             .format = .rgba8_unorm
             .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
         }
+
         white_px = local [U8 255, 255, 255, 255]
         gfx/GroutGfx.writeTextureRegion out.white_tex 0 0 1 1 4 (@white_px)[0 ..< 4]
         out.initialized <- true
@@ -283,27 +282,35 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         /mem/Alloc R
     ].
         self.destroyBatchBindGroups ()
+
         when self.white_tex.isValid ().
             gfx/GroutGfx.destroyTexture self.white_tex
             self.white_tex <- gfx/TextureHandle.invalid
+
         when self.color_atlas_tex.isValid ().
             gfx/GroutGfx.destroyTexture self.color_atlas_tex
             self.color_atlas_tex <- gfx/TextureHandle.invalid
+
         when self.atlas_tex.isValid ().
             gfx/GroutGfx.destroyTexture self.atlas_tex
             self.atlas_tex <- gfx/TextureHandle.invalid
+
         when self.nearest_samp.isValid ().
             gfx/GroutGfx.destroySampler self.nearest_samp
             self.nearest_samp <- gfx/SamplerHandle.invalid
+
         when self.linear_samp.isValid ().
             gfx/GroutGfx.destroySampler self.linear_samp
             self.linear_samp <- gfx/SamplerHandle.invalid
+
         when self.batch_buf.isValid ().
             gfx/GroutGfx.destroyBuffer self.batch_buf
             self.batch_buf <- gfx/BufferHandle.invalid
+
         when self.pipeline.isValid ().
             gfx/GroutGfx.destroyPipeline self.pipeline
             self.pipeline <- gfx/PipelineHandle.invalid
+
         when self.shader.isValid ().
             gfx/GroutGfx.destroyShader self.shader
             self.shader <- gfx/ShaderHandle.invalid
@@ -318,9 +325,11 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         self.fonts.deinit ()
         osl = self.owned_fonts.slice ()
         i = local USize 0
+
         while i < osl.len.
             osl[i].deinit ()
             i <- i + 1
+
         self.owned_fonts.deinit ()
         self.default_font.deinit ()
         self.color_atlas.deinit ()
@@ -331,14 +340,17 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
     loadTtfBytesFace = fun self: ptr $Rs Self, ttf_bytes: str $Rb, face_index: U32 -> st/FontId
         with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             owned = local (OwnedFontBytes R).empty
+
             do
                 unwind defer owned.deinit ()
                 owned.appendSlice ttf_bytes
                 self.owned_fonts.append owned
+
             unwind defer do
                 last = self.owned_fonts.len () - 1
                 (self.owned_fonts.getPtr last catch unreachable).deinit ()
                 self.owned_fonts.truncate last
+
             idx = self.owned_fonts.len () - 1
             stored_sl = (self.owned_fonts.getPtr idx catch unreachable).slice ()
             face = (sf/FontFace R).parse stored_sl face_index orelse /ctrl/fail 'InvalidFont "failed to parse TTF/OTF font"
@@ -402,245 +414,6 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
     -> O with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...Rest].
         (@self.fonts).run body
 
-    private destroyBatchBindGroups = fun self: ptr $Rs Self -> () with [
-        gfx/GroutGfx
-        /mem/ReadWrite Rs
-        /mem/Read R
-    ].
-        sl = self.batch_bgs.slice ()
-        i = local USize 0
-        while i < sl.len.
-            when sl[i].bind_group.isValid ().
-                gfx/GroutGfx.destroyBindGroup sl[i].bind_group
-            i <- i + 1
-        self.batch_bgs.clear ()
-
-    private makeBatchBindGroup = fun
-        self: ptr $Rs Self
-        chunk_idx: U32
-        tex: gfx/TextureHandle
-        samp: gfx/SamplerHandle
-    -> gfx/BindGroupHandle
-        with [gfx/GroutGfx, /mem/Read Rs].
-            entries = local [
-                gfx/BindEntry{
-                    .binding = 0
-                    .kind = .uniform_buffer
-                    .resource_id = self.batch_buf.raw ()
-                    .offset = chunk_idx * ut/batch_uniform_stride
-                    .size = /instr/castWrap U32 (/refl/sizeOf ut/UiQuadBatchUniform)
-                }
-                gfx/BindEntry{
-                    .binding = 1
-                    .kind = .sampled_texture
-                    .resource_id = tex.raw ()
-                }
-                gfx/BindEntry{
-                    .binding = 2
-                    .kind = .sampler
-                    .resource_id = samp.raw ()
-                }
-            ]
-            gfx/GroutGfx.createBindGroup 0 entries[0 ..< 3]
-
-    private bindGroupForBatch = fun
-        self: ptr $Rs Self
-        chunk_idx: U32
-        texture_id: U32
-    -> gfx/BindGroupHandle
-        with [gfx/GroutGfx, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-            sl = self.batch_bgs.slice ()
-            i = local USize 0
-            while i < sl.len.
-                when sl[i].chunk_idx == chunk_idx and sl[i].texture_id == texture_id.
-                    return sl[i].bind_group
-                i <- i + 1
-            tex = if texture_id == 0. self.atlas_tex else gfx/TextureHandle texture_id
-            samp = if texture_id == 0. self.nearest_samp else self.linear_samp
-            bg = self.makeBatchBindGroup chunk_idx tex samp
-            self.batch_bgs.append CachedBatchBindGroup{
-                .chunk_idx = chunk_idx
-                .texture_id = texture_id
-                .bind_group = bg
-            }
-            bg
-
-    private ensureBatchCapacity = fun self: ptr $Rs Self, needed_chunks: U32 -> () with [
-        gfx/GroutGfx
-        /mem/ReadWrite Rs
-        /mem/Read R
-    ].
-        when needed_chunks <= self.batch_cap. return
-        new_cap = local self.batch_cap
-        while new_cap < needed_chunks.
-            new_cap <- new_cap * 2
-        self.destroyBatchBindGroups ()
-        when self.batch_buf.isValid ().
-            gfx/GroutGfx.destroyBuffer self.batch_buf
-        self.batch_cap <- new_cap
-        self.batch_buf <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
-            .size_bytes = new_cap * ut/batch_uniform_stride
-            .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
-        }
-
-    private physicalScissor = fun
-        r: sc/Rect
-        scale_factor: F32
-        fb_w: U32
-        fb_h: U32
-    -> array 4 U32.
-        sf = if scale_factor > 0.0. scale_factor else 1.0
-        x0_f = /math/clamp (/math/floor (r.x * sf)) 0.0 (/refl/convert F32 fb_w)
-        y0_f = /math/clamp (/math/floor (r.y * sf)) 0.0 (/refl/convert F32 fb_h)
-        x1_f = /math/clamp (/math/ceil ((r.x + r.w) * sf)) x0_f (/refl/convert F32 fb_w)
-        y1_f = /math/clamp (/math/ceil ((r.y + r.h) * sf)) y0_f (/refl/convert F32 fb_h)
-        x0 = /instr/floatToIntSat U32 x0_f
-        y0 = /instr/floatToIntSat U32 y0_f
-        x1 = /instr/floatToIntSat U32 x1_f
-        y1 = /instr/floatToIntSat U32 y1_f
-        [x0, y0, x1 - x0, y1 - y0]
-
-    private pushQuad = fun
-        self: ptr $Rs Self
-        inst: ptr $Ri ut/UiQuadInstance
-        tex_id: U32
-        sc_x: U32
-        sc_y: U32
-        sc_w: U32
-        sc_h: U32
-    -> () with [/mem/ReadWrite Rs, /mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        when sc_w == 0 or sc_h == 0. return
-        idx = /instr/castWrap U32 (self.instances.len ())
-        self.instances.append inst.*
-        blen = self.batches.len ()
-        when blen > 0.
-            bp = self.batches.getPtr (blen - 1) catch unreachable
-            same_state = bp.texture_id == tex_id
-                and bp.scissor_x == sc_x
-                and bp.scissor_y == sc_y
-                and bp.scissor_w == sc_w
-                and bp.scissor_h == sc_h
-                and bp.instance_count < ut/max_quads_per_batch
-            when same_state.
-                bp.instance_count <- bp.instance_count + 1
-                return
-        self.batches.append ut/UiBatch{
-            .scissor_x = sc_x
-            .scissor_y = sc_y
-            .scissor_w = sc_w
-            .scissor_h = sc_h
-            .texture_id = tex_id
-            .first_instance = idx
-            .instance_count = 1
-        }
-
-    private syncAtlasToGpu = fun self: ptr $Rs Self -> U32 with [
-        gfx/GroutGfx
-        /mem/ReadWrite Rs
-        /mem/ReadWrite R
-        /mem/Alloc R
-        /ctrl/Err
-    ].
-        when self.atlas.generation != self.atlas_gpu_gen.
-            when self.atlas_tex.isValid ().
-                gfx/GroutGfx.destroyTexture self.atlas_tex
-            self.atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
-                .width = self.atlas.width
-                .height = self.atlas.height
-                .format = .r8_unorm
-                .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
-            }
-            self.atlas_gpu_gen <- self.atlas.generation
-            self.destroyBatchBindGroups ()
-            _ = self.atlas.takeDirtyRect ()
-            gfx/GroutGfx.writeTextureRegion
-                self.atlas_tex
-                0
-                0
-                self.atlas.width
-                self.atlas.height
-                self.atlas.width
-                (self.atlas.pixelSlice ())
-            return 1
-
-        dirty = self.atlas.takeDirtyRect () orelse return 0
-        when dirty.w == 0 or dirty.h == 0. return 0
-
-        ;; Pack the dirty sub-rectangle tightly into `dirty_buf` for minimal GPU transfer.
-        self.dirty_buf.clear ()
-        need = USize dirty.w * USize dirty.h
-        self.dirty_buf.ensureCapacity need
-        src = self.atlas.pixelSlice ()
-        aw = USize self.atlas.width
-        row = local USize 0
-        while row < USize dirty.h.
-            src_off = (USize dirty.y + row) * aw + USize dirty.x
-            self.dirty_buf.appendSlice src[src_off ..< src_off + USize dirty.w]
-            row <- row + 1
-
-        gfx/GroutGfx.writeTextureRegion
-            self.atlas_tex
-            dirty.x
-            dirty.y
-            dirty.w
-            dirty.h
-            dirty.w
-            (self.dirty_buf.slice ())
-        1
-
-    private syncColorAtlasToGpu = fun self: ptr $Rs Self -> U32 with [
-        gfx/GroutGfx
-        /mem/ReadWrite Rs
-        /mem/ReadWrite R
-        /mem/Alloc R
-        /ctrl/Err
-    ].
-        when self.color_atlas.generation != self.color_atlas_gpu_gen.
-            when self.color_atlas_tex.isValid ().
-                gfx/GroutGfx.destroyTexture self.color_atlas_tex
-            self.color_atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
-                .width = self.color_atlas.width
-                .height = self.color_atlas.height
-                .format = .rgba8_unorm
-                .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
-            }
-            self.color_atlas_gpu_gen <- self.color_atlas.generation
-            self.destroyBatchBindGroups ()
-            _ = self.color_atlas.takeDirtyRect ()
-            gfx/GroutGfx.writeTextureRegion
-                self.color_atlas_tex
-                0
-                0
-                self.color_atlas.width
-                self.color_atlas.height
-                (self.color_atlas.width * 4)
-                (self.color_atlas.pixelSlice ())
-            return 1
-
-        dirty = self.color_atlas.takeDirtyRect () orelse return 0
-        when dirty.w == 0 or dirty.h == 0. return 0
-
-        self.dirty_buf.clear ()
-        row_bytes = USize dirty.w * 4
-        self.dirty_buf.ensureCapacity (row_bytes * USize dirty.h)
-        src = self.color_atlas.pixelSlice ()
-        aw_bytes = USize self.color_atlas.width * 4
-        row = local USize 0
-        while row < USize dirty.h.
-            src_off = (USize dirty.y + row) * aw_bytes + USize dirty.x * 4
-            self.dirty_buf.appendSlice src[src_off ..< src_off + row_bytes]
-            row <- row + 1
-
-        gfx/GroutGfx.writeTextureRegion
-            self.color_atlas_tex
-            dirty.x
-            dirty.y
-            dirty.w
-            dirty.h
-            (dirty.w * 4)
-            (self.dirty_buf.slice ())
-        1
-
     ;;; Lower `commands` and `shaped_glyphs` into GPU buffers and upload any newly rasterized glyphs.
     uploadAndPrepare = fun
         self: ptr $Rs Self
@@ -665,8 +438,10 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         vp_w = if viewport_w > 0.0. viewport_w else 1.0
         vp_h = if viewport_h > 0.0. viewport_h else 1.0
         sf_arg = if scale_factor > 0.0. scale_factor else 1.0
+
         fb_w = gfx/GroutGfx.surfaceWidth ()
         fb_h = gfx/GroutGfx.surfaceHeight ()
+
         eff_fb_w = if fb_w > 0. fb_w else /instr/floatToIntSat U32 (vp_w * sf_arg)
         eff_fb_h = if fb_h > 0. fb_h else /instr/floatToIntSat U32 (vp_h * sf_arg)
         eff_sf = if eff_fb_w > 0. /refl/convert F32 eff_fb_w / vp_w else sf_arg
@@ -682,40 +457,50 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         cgen_before = self.color_atlas.generation
         retried_clear = local false
         done_preraster = local false
+
         while not done_preraster.
             self.prepared_glyphs.clear ()
             need_retry = local false
             pci = local USize 0
+
             while pci < commands.len.
                 when commands[pci] is .glyph_run gr.
                     pen_x = local gr.origin[0]
                     start = USize gr.glyph_offset
                     end_i = /math/min (start + USize gr.glyph_count) shaped_glyphs.len
                     gi = local start
+
                     while gi < end_i.
                         g = shaped_glyphs[gi]
                         phys_x = (pen_x + g.x_offset) * eff_sf
                         q4_x = /math/round (phys_x * 4.0)
                         int_x = /math/floor (q4_x * 0.25)
                         sub_bin = /instr/floatToIntSat U8 (q4_x - int_x * 4.0)
+
                         match self.fonts.ensureGlyphInAtlasesSubpixel @self.atlas @self.color_atlas gr.font_id g.glyph_id gr.font_size eff_sf sub_bin gr.color.
                             val rg => self.prepared_glyphs.append PreparedGlyph{
                                 .valid = true
                                 .int_x = int_x
                                 .resolved = rg
                             }
+
                             null => if not retried_clear.
                                 (@self.atlas).clear ()
                                 (@self.color_atlas).clear ()
                                 retried_clear <- true
                                 need_retry <- true
+
                                 break
                             else
                                 self.prepared_glyphs.append PreparedGlyph{}
+
                         pen_x <- pen_x + g.x_advance
                         gi <- gi + 1
+
                     when need_retry. break
+
                 pci <- pci + 1
+
             unless need_retry. done_preraster <- true
 
         atlas_resized = self.atlas.generation != gen_before or self.color_atlas.generation != cgen_before
@@ -725,6 +510,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
 
         ;; Pass 2: lower all render commands using finalized post-resize atlas UVs and texture handle.
         ci = local USize 0
+
         while ci < commands.len.
             match commands[ci].
                 .scissor_push clip_r => do
@@ -732,17 +518,20 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                     inter = top.intersect clip_r
                     self.clip_stack.append inter
                     sc_cur <- physicalScissor inter eff_sf eff_fb_w eff_fb_h
+
                 .scissor_pop => do
                     when self.clip_stack.len () > 1.
                         self.clip_stack.truncate (self.clip_stack.len () - 1)
                     top = (self.clip_stack.slice ())[self.clip_stack.len () - 1]
                     sc_cur <- physicalScissor top eff_sf eff_fb_w eff_fb_h
+
                 .rect rc => do
                     ;; Emit analytical soft drop shadow quad behind the rectangle when requested.
                     when rc.shadow_blur > 0.01 and rc.shadow_color[3] > 0.001.
                         expand = /math/max (rc.shadow_blur * 2.5) 2.0
                         sx = rc.bounds.x + rc.shadow_offset[0]
                         sy = rc.bounds.y + rc.shadow_offset[1]
+
                         sq = local ut/UiQuadInstance{
                             .rect = [sx - expand, sy - expand, rc.bounds.w + expand * 2.0, rc.bounds.h + expand * 2.0]
                             .uv = [sx, sy, rc.bounds.w, rc.bounds.h]
@@ -750,6 +539,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                             .corner_radii = ColorVec rc.corner_radii
                             .params = [0.0, rc.shadow_blur, 0.0, ut/kind_shadow]
                         }
+
                         self.pushQuad @sq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
 
                     bl = rc.border_widths[0]
@@ -761,6 +551,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
 
                     when rc.fill[3] > 0.001 or (has_border and uniform_border).
                         bw = if has_border and uniform_border. bl else 0.0
+
                         rq = local ut/UiQuadInstance{
                             .rect = [rc.bounds.x, rc.bounds.y, rc.bounds.w, rc.bounds.h]
                             .fill = ColorVec rc.fill
@@ -768,39 +559,49 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                             .corner_radii = ColorVec rc.corner_radii
                             .params = [bw, 0.0, 0.0, ut/kind_rect]
                         }
+
                         self.pushQuad @rq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
 
                     ;; Emit individual crisp edge strips when border thicknesses differ per side.
                     when has_border and not uniform_border.
                         bc = ColorVec rc.border_color
+
                         when bl > 0.0.
                             bq = local ut/UiQuadInstance{
                                 .rect = [rc.bounds.x, rc.bounds.y, bl, rc.bounds.h]
                                 .fill = bc
                                 .params = [0.0, 0.0, 0.0, ut/kind_rect]
                             }
+
                             self.pushQuad @bq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+
                         when bt > 0.0.
                             bq = local ut/UiQuadInstance{
                                 .rect = [rc.bounds.x, rc.bounds.y, rc.bounds.w, bt]
                                 .fill = bc
                                 .params = [0.0, 0.0, 0.0, ut/kind_rect]
                             }
+
                             self.pushQuad @bq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+
                         when br > 0.0.
                             bq = local ut/UiQuadInstance{
                                 .rect = [rc.bounds.x + rc.bounds.w - br, rc.bounds.y, br, rc.bounds.h]
                                 .fill = bc
                                 .params = [0.0, 0.0, 0.0, ut/kind_rect]
                             }
+
                             self.pushQuad @bq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+
                         when bb > 0.0.
                             bq = local ut/UiQuadInstance{
                                 .rect = [rc.bounds.x, rc.bounds.y + rc.bounds.h - bb, rc.bounds.w, bb]
                                 .fill = bc
                                 .params = [0.0, 0.0, 0.0, ut/kind_rect]
                             }
+
                             self.pushQuad @bq 0 sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+
                 .image im => do
                     im_tex = if im.texture_id == 0. self.white_tex.raw () else im.texture_id
                     iq = local ut/UiQuadInstance{
@@ -811,6 +612,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                         .params = [0.0, 0.0, 0.0, ut/kind_image]
                     }
                     self.pushQuad @iq im_tex sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
+
                 .glyph_run gr => do
                     pen_x = local gr.origin[0]
                     base_y = gr.origin[1]
@@ -824,58 +626,75 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                         g = shaped_glyphs[gi]
                         pg = prep_sl[prep_cursor]
                         prep_cursor <- prep_cursor + 1
+
                         when pg.valid.
                             rg = pg.resolved
+
                             when rg.entry.rect.w > 0 and rg.entry.rect.h > 0.
                                 qw = /refl/convert F32 rg.entry.rect.w * rg.px_scale
                                 qh = /refl/convert F32 rg.entry.rect.h * rg.px_scale
                                 snap_1to1 = not rg.entry.is_sdf and not is_baked
+
                                 qx = if snap_1to1.
                                     (pg.int_x + /refl/convert F32 rg.entry.bearing_x) / eff_sf
                                 else
                                     pen_x + g.x_offset + /refl/convert F32 rg.entry.bearing_x * rg.px_scale
+
                                 qy = if snap_1to1.
                                     base_y_px = if g.y_offset == 0.0. snapped_base_y else /math/round ((base_y - g.y_offset) * eff_sf)
+
                                     (base_y_px - /refl/convert F32 rg.entry.bearing_y) / eff_sf
                                 else
                                     base_y - g.y_offset - /refl/convert F32 rg.entry.bearing_y * rg.px_scale
+
                                 gk = if rg.entry.is_color. ut/kind_color_glyph
                                     else if rg.entry.is_sdf. ut/kind_sdf_glyph
                                     else ut/kind_alpha_glyph
+
                                 gtex = if rg.entry.is_color. self.color_atlas_tex.raw ()
                                     else if rg.entry.is_sdf. self.atlas_tex.raw ()
                                     else U32 0
+
                                 guv = if atlas_resized.
                                     if rg.entry.is_color. self.color_atlas.uvRect rg.entry else self.atlas.uvRect rg.entry
                                 else
                                     rg.uv
+
                                 sdf_soft = if rg.entry.is_sdf.
                                     /math/clamp (0.75 / /math/max (4.0 * rg.px_scale * eff_sf) 1.0) 0.02 0.25
                                 else
                                     0.0
+
                                 gq = local ut/UiQuadInstance{
                                     .rect = [qx, qy, qw, qh]
                                     .uv = guv
                                     .fill = col_v
                                     .params = [0.0, 0.0, sdf_soft, gk]
                                 }
+
                                 self.pushQuad @gq gtex sc_cur[0] sc_cur[1] sc_cur[2] sc_cur[3]
                                 glyph_quads <- glyph_quads + 1
+
                         pen_x <- pen_x + g.x_advance
                         gi <- gi + 1
+
                 .custom _ => ()
+
             ci <- ci + 1
 
         ;; Pack each draw batch into a 256-byte-strided `UiQuadBatchUniform` chunk and upload once.
         aa_mag = 0.75 / /math/max eff_sf 1.0
+
         u = local ut/UiFrameUniforms{
             .viewport_size = [vp_w, vp_h]
             .aa_px = if self.srgb_output. -aa_mag else aa_mag
             .y_flip = self.y_flip
         }
+
         hdr_bytes = /unsafe/eraseAction (/mem/asBytes @u)
         inst_sl = self.instances.slice ()
         bsl = self.batches.slice ()
+
         when bsl.len > 0.
             self.ensureBatchCapacity (/instr/castWrap U32 bsl.len)
             stride = USize ut/batch_uniform_stride
@@ -884,6 +703,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
             self.chunk_bytes.ensureCapacity total_bytes
             ;; Fill staging buffer sequentially chunk by chunk.
             bi = local USize 0
+
             while bi < bsl.len.
                 b = bsl[bi]
                 self.chunk_bytes.appendSlice hdr_bytes
@@ -893,18 +713,24 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
                 q_bytes = /unsafe/eraseAction (/mem/sliceAsBytes q_sl)
                 self.chunk_bytes.appendSlice q_bytes
                 written = hdr_bytes.len + q_bytes.len
+
                 ;; Pad tail of chunk to `batch_uniform_stride` (only between chunks or to full block size).
                 pad_end = if bi + 1 < bsl.len. stride else USize (/refl/sizeOf ut/UiQuadBatchUniform)
+
                 when written < pad_end.
                     rem = pad_end - written
                     pz = local [U8 0] ** 64
                     left = local rem
+
                     while left >= 64.
                         self.chunk_bytes.appendSlice (@pz)[0 ..< 64]
                         left <- left - 64
+
                     when left > 0.
                         self.chunk_bytes.appendSlice (@pz)[0 ..< left]
+
                 bi <- bi + 1
+
             gfx/GroutGfx.writeBuffer self.batch_buf 0 (self.chunk_bytes.slice ())
 
         stats = ut/UiRenderStats{
@@ -913,6 +739,7 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
             .glyph_quads = glyph_quads
             .atlas_uploads = uploads
         }
+
         self.last_stats <- stats
         stats
 
@@ -925,16 +752,21 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         /ctrl/Err
     ].
         bsl = self.batches.slice ()
+
         when bsl.len == 0. return
+
         gfx/GroutGfx.setPipeline self.pipeline
         bi = local USize 0
+
         while bi < bsl.len.
             b = bsl[bi]
+
             when b.instance_count > 0.
                 bg = self.bindGroupForBatch (/instr/castWrap U32 bi) b.texture_id
                 gfx/GroutGfx.setBindGroup 0 bg
                 gfx/GroutGfx.setScissorRect b.scissor_x b.scissor_y b.scissor_w b.scissor_h
                 gfx/GroutGfx.draw 6 b.instance_count 0 0
+
             bi <- bi + 1
 
     ;;; Prepare GPU uploads, open a render pass over `pass_desc`, and render all Slate UI batches.
@@ -956,6 +788,322 @@ public GroutUiRenderer = fun R: Region -> Type. newtype struct {
         /ctrl/Err
     ].
         stats = self.uploadAndPrepare viewport_w viewport_h scale_factor commands shaped_glyphs
+
         gfx/withRenderPass pass_desc fun.
             self.drawPrepared ()
+
         stats
+
+    private destroyBatchBindGroups = fun self: ptr $Rs Self -> () with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/Read R
+    ].
+        sl = self.batch_bgs.slice ()
+        i = local USize 0
+
+        while i < sl.len.
+            when sl[i].bind_group.isValid ().
+                gfx/GroutGfx.destroyBindGroup sl[i].bind_group
+
+            i <- i + 1
+
+        self.batch_bgs.clear ()
+
+    private makeBatchBindGroup = fun
+        self: ptr $Rs Self
+        chunk_idx: U32
+        tex: gfx/TextureHandle
+        samp: gfx/SamplerHandle
+    -> gfx/BindGroupHandle
+        with [gfx/GroutGfx, /mem/Read Rs].
+            entries = local [
+                gfx/BindEntry{
+                    .binding = 0
+                    .kind = .uniform_buffer
+                    .resource_id = self.batch_buf.raw ()
+                    .offset = chunk_idx * ut/batch_uniform_stride
+                    .size = /instr/castWrap U32 (/refl/sizeOf ut/UiQuadBatchUniform)
+                }
+
+                gfx/BindEntry{
+                    .binding = 1
+                    .kind = .sampled_texture
+                    .resource_id = tex.raw ()
+                }
+
+                gfx/BindEntry{
+                    .binding = 2
+                    .kind = .sampler
+                    .resource_id = samp.raw ()
+                }
+            ]
+
+            gfx/GroutGfx.createBindGroup 0 entries[0 ..< 3]
+
+    private bindGroupForBatch = fun
+        self: ptr $Rs Self
+        chunk_idx: U32
+        texture_id: U32
+    -> gfx/BindGroupHandle
+        with [gfx/GroutGfx, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            sl = self.batch_bgs.slice ()
+            i = local USize 0
+
+            while i < sl.len.
+                when sl[i].chunk_idx == chunk_idx and sl[i].texture_id == texture_id.
+                    return sl[i].bind_group
+
+                i <- i + 1
+
+            tex = if texture_id == 0. self.atlas_tex else gfx/TextureHandle texture_id
+            samp = if texture_id == 0. self.nearest_samp else self.linear_samp
+
+            bg = self.makeBatchBindGroup chunk_idx tex samp
+
+            self.batch_bgs.append CachedBatchBindGroup{
+                .chunk_idx = chunk_idx
+                .texture_id = texture_id
+                .bind_group = bg
+            }
+
+            bg
+
+    private ensureBatchCapacity = fun self: ptr $Rs Self, needed_chunks: U32 -> () with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/Read R
+    ].
+        when needed_chunks <= self.batch_cap. return
+
+        new_cap = local self.batch_cap
+
+        while new_cap < needed_chunks.
+            new_cap <- new_cap * 2
+
+        self.destroyBatchBindGroups ()
+
+        when self.batch_buf.isValid ().
+            gfx/GroutGfx.destroyBuffer self.batch_buf
+
+        self.batch_cap <- new_cap
+
+        self.batch_buf <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
+            .size_bytes = new_cap * ut/batch_uniform_stride
+            .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
+        }
+
+    private physicalScissor = fun
+        r: sc/Rect
+        scale_factor: F32
+        fb_w: U32
+        fb_h: U32
+    -> array 4 U32.
+        sf = if scale_factor > 0.0. scale_factor else 1.0
+
+        x0_f = /math/clamp (/math/floor (r.x * sf)) 0.0 (/refl/convert F32 fb_w)
+        y0_f = /math/clamp (/math/floor (r.y * sf)) 0.0 (/refl/convert F32 fb_h)
+        x1_f = /math/clamp (/math/ceil ((r.x + r.w) * sf)) x0_f (/refl/convert F32 fb_w)
+        y1_f = /math/clamp (/math/ceil ((r.y + r.h) * sf)) y0_f (/refl/convert F32 fb_h)
+        x0 = /instr/floatToIntSat U32 x0_f
+        y0 = /instr/floatToIntSat U32 y0_f
+        x1 = /instr/floatToIntSat U32 x1_f
+        y1 = /instr/floatToIntSat U32 y1_f
+        [x0, y0, x1 - x0, y1 - y0]
+
+    private pushQuad = fun
+        self: ptr $Rs Self
+        inst: ptr $Ri ut/UiQuadInstance
+        tex_id: U32
+        sc_x: U32
+        sc_y: U32
+        sc_w: U32
+        sc_h: U32
+    -> () with [/mem/ReadWrite Rs, /mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when sc_w == 0 or sc_h == 0. return
+
+        idx = /instr/castWrap U32 (self.instances.len ())
+        self.instances.append inst.*
+        blen = self.batches.len ()
+
+        when blen > 0.
+            bp = self.batches.getPtr (blen - 1) catch unreachable
+
+            same_state = bp.texture_id == tex_id
+                and bp.scissor_x == sc_x
+                and bp.scissor_y == sc_y
+                and bp.scissor_w == sc_w
+                and bp.scissor_h == sc_h
+                and bp.instance_count < ut/max_quads_per_batch
+
+            when same_state.
+                bp.instance_count <- bp.instance_count + 1
+
+                return
+
+        self.batches.append ut/UiBatch{
+            .scissor_x = sc_x
+            .scissor_y = sc_y
+            .scissor_w = sc_w
+            .scissor_h = sc_h
+            .texture_id = tex_id
+            .first_instance = idx
+            .instance_count = 1
+        }
+
+    private syncAtlasToGpu = fun self: ptr $Rs Self -> U32 with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        when self.atlas.generation != self.atlas_gpu_gen.
+            when self.atlas_tex.isValid ().
+                gfx/GroutGfx.destroyTexture self.atlas_tex
+
+            self.atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
+                .width = self.atlas.width
+                .height = self.atlas.height
+                .format = .r8_unorm
+                .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
+            }
+
+            self.atlas_gpu_gen <- self.atlas.generation
+            self.destroyBatchBindGroups ()
+            _ = self.atlas.takeDirtyRect ()
+
+            gfx/GroutGfx.writeTextureRegion
+                self.atlas_tex
+                0
+                0
+                self.atlas.width
+                self.atlas.height
+                self.atlas.width
+                (self.atlas.pixelSlice ())
+
+            return 1
+
+        dirty = self.atlas.takeDirtyRect () orelse return 0
+
+        when dirty.w == 0 or dirty.h == 0. return 0
+
+        ;; Pack the dirty sub-rectangle tightly into `dirty_buf` for minimal GPU transfer.
+        self.dirty_buf.clear ()
+        need = USize dirty.w * USize dirty.h
+        self.dirty_buf.ensureCapacity need
+        src = self.atlas.pixelSlice ()
+        aw = USize self.atlas.width
+        row = local USize 0
+
+        while row < USize dirty.h.
+            src_off = (USize dirty.y + row) * aw + USize dirty.x
+            self.dirty_buf.appendSlice src[src_off ..< src_off + USize dirty.w]
+            row <- row + 1
+
+        gfx/GroutGfx.writeTextureRegion
+            self.atlas_tex
+            dirty.x
+            dirty.y
+            dirty.w
+            dirty.h
+            dirty.w
+            (self.dirty_buf.slice ())
+
+        1
+
+    private syncColorAtlasToGpu = fun self: ptr $Rs Self -> U32 with [
+        gfx/GroutGfx
+        /mem/ReadWrite Rs
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        when self.color_atlas.generation != self.color_atlas_gpu_gen.
+            when self.color_atlas_tex.isValid ().
+                gfx/GroutGfx.destroyTexture self.color_atlas_tex
+
+            self.color_atlas_tex <- gfx/GroutGfx.createTexture gfx/TextureDesc{
+                .width = self.color_atlas.width
+                .height = self.color_atlas.height
+                .format = .rgba8_unorm
+                .usage = gfx/tex_usage_sampled bor gfx/tex_usage_copy_dst
+            }
+
+            self.color_atlas_gpu_gen <- self.color_atlas.generation
+            self.destroyBatchBindGroups ()
+            _ = self.color_atlas.takeDirtyRect ()
+
+            gfx/GroutGfx.writeTextureRegion
+                self.color_atlas_tex
+                0
+                0
+                self.color_atlas.width
+                self.color_atlas.height
+                (self.color_atlas.width * 4)
+                (self.color_atlas.pixelSlice ())
+
+            return 1
+
+        dirty = self.color_atlas.takeDirtyRect () orelse return 0
+
+        when dirty.w == 0 or dirty.h == 0. return 0
+
+        self.dirty_buf.clear ()
+        row_bytes = USize dirty.w * 4
+        self.dirty_buf.ensureCapacity (row_bytes * USize dirty.h)
+        src = self.color_atlas.pixelSlice ()
+        aw_bytes = USize self.color_atlas.width * 4
+        row = local USize 0
+
+        while row < USize dirty.h.
+            src_off = (USize dirty.y + row) * aw_bytes + USize dirty.x * 4
+            self.dirty_buf.appendSlice src[src_off ..< src_off + row_bytes]
+            row <- row + 1
+
+        gfx/GroutGfx.writeTextureRegion
+            self.color_atlas_tex
+            dirty.x
+            dirty.y
+            dirty.w
+            dirty.h
+            (dirty.w * 4)
+            (self.dirty_buf.slice ())
+
+        1
+
+private ColorVec = fun c: sc/Color -> vec 4 F32.
+    [c[0], c[1], c[2], c[3]]
+
+private mapCursorToGrout = fun c: sc/CursorShape -> win/CursorShape.
+    match c.
+        .default => .default
+        .pointer => .pointer
+        .text => .text
+        .resize_ew => .resize_ew
+        .resize_ns => .resize_ns
+        .grab => .grab
+        .grabbing => .grabbing
+        .not_allowed => .not_allowed
+
+private CachedBatchBindGroup = struct {
+    .chunk_idx: U32 = 0
+    .texture_id: U32 = 0
+    .bind_group: gfx/BindGroupHandle = gfx/BindGroupHandle.invalid
+}
+
+private OwnedFontBytes = fun R: Region -> Type. /mem/ArrayList R U8
+
+private PreparedGlyph = struct {
+    .valid: Bool = false
+    .int_x: F32 = 0.0
+    .resolved: st/ResolvedAtlasGlyph = st/ResolvedAtlasGlyph{}
+}
+
+gfx = ~/gfx
+win = ~/window
+ut = ~/ui/types
+ush = ~/ui/shader
+sc = /slate/core
+st = /slate/text
+sf = /slate/font

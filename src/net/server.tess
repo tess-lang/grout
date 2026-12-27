@@ -4,10 +4,6 @@
 ;;; servers (such as `mosaic/Server`) stay decoupled from the underlying wire transport and can
 ;;; add WebSocket or dual-transport listeners without changing gameplay code.
 
-net = /net
-ty = ~/net/types
-ch = ~/net/channel
-
 ;;; Unified event popped from a `NetServer R` combining peer lifecycle transitions and channel payloads.
 public ServerEvent = fun R: Region -> Type.
     newtype union [/attr/tagged] {
@@ -30,6 +26,7 @@ public ServerEvent = fun R: Region -> Type.
                     ml = local m
                     ml.deinit ()
                     self.* <- .peer_disconnected ty/PeerId.invalid
+
                 _ => ()
 
 ;;; Active transport kind backing a `NetServer R` (extensible to WebSocket or dual transports).
@@ -120,6 +117,7 @@ public NetServer = fun R: Region -> Type.
                 val u => do
                     ul = local u
                     ul.connectedCount ()
+
                 null => 0
 
         ;;; Return `true` when `peer_id` is currently connected.
@@ -131,6 +129,7 @@ public NetServer = fun R: Region -> Type.
                 val u => do
                     ul = local u
                     ul.isConnected peer_id
+
                 null => false
 
         ;;; Return live RTT and packet telemetry for `peer_id`, or `null` if unknown.
@@ -142,6 +141,7 @@ public NetServer = fun R: Region -> Type.
                 val u => do
                     ul = local u
                     ul.peerStats peer_id
+
                 null => null
 
         ;;; Return the remote socket address of `peer_id`, or `null` if unknown.
@@ -153,6 +153,7 @@ public NetServer = fun R: Region -> Type.
                 val u => do
                     ul = local u
                     ul.peerAddr peer_id
+
                 null => null
 
         ;;; Advance non-blocking socket I/O, handshakes, retransmits, heartbeats, and idle timeouts at `now_ms`.
@@ -176,16 +177,21 @@ public NetServer = fun R: Region -> Type.
             when self.udp is val u.
                 ul = local u
                 ev_opt = ul.pollEvent ()
+
                 when ev_opt is val pev.
                     self.udp <- ul
+
                     return match pev.kind.
                         .connected => .peer_connected pev.peer
                         .disconnected => .peer_disconnected pev.peer
                         .timed_out => .peer_timed_out pev.peer
+
                 msg_opt = ul.pollMessage ()
                 self.udp <- ul
+
                 when msg_opt is val msg.
                     return .message msg
+
             null
 
         ;;; Send a payload to a single connected `peer_id` on `channel` with delivery `mode`.
@@ -229,6 +235,7 @@ public NetServer = fun R: Region -> Type.
                     n = ul.broadcast channel mode payload now_ms
                     self.udp <- ul
                     n
+
                 null => 0
 
         ;;; Broadcast a payload to all connected peers except `exclude_peer`, returning the count sent to.
@@ -252,6 +259,7 @@ public NetServer = fun R: Region -> Type.
                     n = ul.broadcastExcept exclude_peer channel mode payload now_ms
                     self.udp <- ul
                     n
+
                 null => 0
 
         ;;; Disconnect `peer_id` and enqueue a `.peer_disconnected` event.
@@ -267,4 +275,9 @@ public NetServer = fun R: Region -> Type.
                     ok = ul.disconnectPeer peer_id now_ms
                     self.udp <- ul
                     ok
+
                 null => false
+
+net = /net
+ty = ~/net/types
+ch = ~/net/channel

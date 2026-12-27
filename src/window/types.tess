@@ -3,8 +3,6 @@
 ;;; Freestanding fixed-width types shared across desktop GLFW (`native`), headless tests,
 ;;; and browser canvas hosts (`wasm32`).
 
-ecs = ~/ecs
-
 ;;; Unique 32-bit identifier for a logical application window.
 public WindowId = newtype U32 with
     ;;; Sentinel invalid window identifier (`0`).
@@ -36,112 +34,166 @@ public MouseButton = U8
 
 ;;; Unknown or unmapped keyboard key.
 public key_unknown : KeyCode = 0
+
 ;;; Backspace key.
 public key_backspace : KeyCode = 8
+
 ;;; Tab key.
 public key_tab : KeyCode = 9
+
 ;;; Enter / Return key.
 public key_enter : KeyCode = 13
+
 ;;; Escape key.
 public key_escape : KeyCode = 27
+
 ;;; Spacebar key.
 public key_space : KeyCode = 32
+
 ;;; Digit `0` key.
 public key_0 : KeyCode = 48
+
 ;;; Digit `1` key.
 public key_1 : KeyCode = 49
+
 ;;; Digit `2` key.
 public key_2 : KeyCode = 50
+
 ;;; Digit `3` key.
 public key_3 : KeyCode = 51
+
 ;;; Digit `4` key.
 public key_4 : KeyCode = 52
+
 ;;; Digit `5` key.
 public key_5 : KeyCode = 53
+
 ;;; Digit `6` key.
 public key_6 : KeyCode = 54
+
 ;;; Digit `7` key.
 public key_7 : KeyCode = 55
+
 ;;; Digit `8` key.
 public key_8 : KeyCode = 56
+
 ;;; Digit `9` key.
 public key_9 : KeyCode = 57
+
 ;;; Letter `A` key.
 public key_a : KeyCode = 65
+
 ;;; Letter `B` key.
 public key_b : KeyCode = 66
+
 ;;; Letter `C` key.
 public key_c : KeyCode = 67
+
 ;;; Letter `D` key.
 public key_d : KeyCode = 68
+
 ;;; Letter `E` key.
 public key_e : KeyCode = 69
+
 ;;; Letter `F` key.
 public key_f : KeyCode = 70
+
 ;;; Letter `G` key.
 public key_g : KeyCode = 71
+
 ;;; Letter `H` key.
 public key_h : KeyCode = 72
+
 ;;; Letter `I` key.
 public key_i : KeyCode = 73
+
 ;;; Letter `J` key.
 public key_j : KeyCode = 74
+
 ;;; Letter `K` key.
 public key_k : KeyCode = 75
+
 ;;; Letter `L` key.
 public key_l : KeyCode = 76
+
 ;;; Letter `M` key.
 public key_m : KeyCode = 77
+
 ;;; Letter `N` key.
 public key_n : KeyCode = 78
+
 ;;; Letter `O` key.
 public key_o : KeyCode = 79
+
 ;;; Letter `P` key.
 public key_p : KeyCode = 80
+
 ;;; Letter `Q` key.
 public key_q : KeyCode = 81
+
 ;;; Letter `R` key.
 public key_r : KeyCode = 82
+
 ;;; Letter `S` key.
 public key_s : KeyCode = 83
+
 ;;; Letter `T` key.
 public key_t : KeyCode = 84
+
 ;;; Letter `U` key.
 public key_u : KeyCode = 85
+
 ;;; Letter `V` key.
 public key_v : KeyCode = 86
+
 ;;; Letter `W` key.
 public key_w : KeyCode = 87
+
 ;;; Letter `X` key.
 public key_x : KeyCode = 88
+
 ;;; Letter `Y` key.
 public key_y : KeyCode = 89
+
 ;;; Letter `Z` key.
 public key_z : KeyCode = 90
+
 ;;; Delete key.
 public key_delete : KeyCode = 127
+
 ;;; Up arrow key.
 public key_up : KeyCode = 128
+
 ;;; Down arrow key.
 public key_down : KeyCode = 129
+
 ;;; Left arrow key.
 public key_left : KeyCode = 130
+
 ;;; Right arrow key.
 public key_right : KeyCode = 131
+
 ;;; Shift modifier key.
 public key_shift : KeyCode = 132
+
 ;;; Control modifier key.
 public key_ctrl : KeyCode = 133
+
 ;;; Alt modifier key.
 public key_alt : KeyCode = 134
+
 ;;; Home navigation key.
 public key_home : KeyCode = 135
+
 ;;; End navigation key.
 public key_end : KeyCode = 136
+
 ;;; Page Up navigation key.
 public key_page_up : KeyCode = 137
+
 ;;; Page Down navigation key.
 public key_page_down : KeyCode = 138
+
 ;;; Super / Command / Meta modifier key.
 public key_super : KeyCode = 139
 
@@ -167,8 +219,10 @@ public CursorShape = enum [/attr/backing U8] {
 
 ;;; Primary (left) mouse button.
 public mouse_left : MouseButton = 0
+
 ;;; Secondary (right) mouse button.
 public mouse_right : MouseButton = 1
+
 ;;; Middle (wheel) mouse button.
 public mouse_middle : MouseButton = 2
 
@@ -293,10 +347,12 @@ public InputState = newtype struct {
     ;;; Clear per-frame edge transitions (`keys_pressed`, `keys_repeated`, mouse edges, scroll deltas, and typed chars).
     clearFrameTransitions = fun self: ptr $R Self -> () with [/mem/Write R].
         i = local USize 0
+
         while i < 256.
             self.keys_pressed[i] <- 0
             self.keys_repeated[i] <- 0
             i <- i + 1
+
         self.mouse_buttons_pressed <- 0
         self.mouse_buttons_released <- 0
         self.scroll_x <- 0.0
@@ -306,34 +362,44 @@ public InputState = newtype struct {
     ;;; Update the level state of `key` and record a fresh press edge on `false -> true`.
     setKey = fun self: ptr $R Self, key: KeyCode, down: Bool -> () with [/mem/ReadWrite R].
         idx = /instr/castWrap USize key
+
         when idx < 256.
             was_down = self.keys_down[idx] != 0
+
             self.keys_down[idx] <- if down. 1 else 0
+
             when down, not was_down.
                 self.keys_pressed[idx] <- 1
 
     ;;; Record a discrete OS key-repeat event for `key` on the current frame.
     setKeyRepeat = fun self: ptr $R Self, key: KeyCode -> () with [/mem/ReadWrite R].
         idx = /instr/castWrap USize key
+
         when idx < 256.
             self.keys_repeated[idx] <- 1
 
     ;;; Return `true` while `key` is held down.
     isKeyDown = fun self: ptr $R Self, key: KeyCode -> Bool with [/mem/Read R].
         idx = /instr/castWrap USize key
+
         when idx >= 256. return false
+
         self.keys_down[idx] != 0
 
     ;;; Return `true` on the frame `key` transitioned from up to down.
     isKeyPressed = fun self: ptr $R Self, key: KeyCode -> Bool with [/mem/Read R].
         idx = /instr/castWrap USize key
+
         when idx >= 256. return false
+
         self.keys_pressed[idx] != 0
 
     ;;; Return `true` on the frame `key` generated an OS key-repeat event.
     isKeyRepeated = fun self: ptr $R Self, key: KeyCode -> Bool with [/mem/Read R].
         idx = /instr/castWrap USize key
+
         when idx >= 256. return false
+
         self.keys_repeated[idx] != 0
 
     ;;; Append a typed UTF-32 Unicode scalar value to this frame's character queue.
@@ -349,6 +415,7 @@ public InputState = newtype struct {
     ;;; Return the `index`-th typed UTF-32 character queued for this frame (`0` if out of bounds).
     charAt = fun self: ptr $R Self, index: U32 -> U32 with [/mem/Read R].
         when index >= U32 self.char_count. return 0
+
         self.chars[USize index]
 
     ;;; Update the pointer coordinates `(x, y)`.
@@ -367,30 +434,36 @@ public InputState = newtype struct {
         when btn < 8.
             bit = U8 1 bshl btn
             was_down = self.mouse_buttons band bit != 0
+
             if down.
                 self.mouse_buttons <- self.mouse_buttons bor bit
+
                 unless was_down.
                     self.mouse_buttons_pressed <- self.mouse_buttons_pressed bor bit
             else
                 self.mouse_buttons <- self.mouse_buttons band bnot bit
+
                 when was_down.
                     self.mouse_buttons_released <- self.mouse_buttons_released bor bit
 
     ;;; Return `true` while mouse button `btn` is held down.
     isMouseDown = fun self: ptr $R Self, btn: MouseButton -> Bool with [/mem/Read R].
         when btn >= 8. return false
+
         bit = U8 1 bshl btn
         self.mouse_buttons band bit != 0
 
     ;;; Return `true` when mouse button `btn` transitioned from up to down on this frame.
     isMousePressed = fun self: ptr $R Self, btn: MouseButton -> Bool with [/mem/Read R].
         when btn >= 8. return false
+
         bit = U8 1 bshl btn
         self.mouse_buttons_pressed band bit != 0
 
     ;;; Return `true` when mouse button `btn` transitioned from down to up on this frame.
     isMouseReleased = fun self: ptr $R Self, btn: MouseButton -> Bool with [/mem/Read R].
         when btn >= 8. return false
+
         bit = U8 1 bshl btn
         self.mouse_buttons_released band bit != 0
 
@@ -479,9 +552,11 @@ public WindowState = newtype struct {
     ].
         n = /math/min text.len (USize 256)
         i = local USize 0
+
         while i < n.
             self.clipboard[i] <- text[i]
             i <- i + 1
+
         self.clipboard_len <- /instr/castWrap U16 n
 
     ;;; Copy stored clipboard bytes into `dst`, returning the number of bytes written.
@@ -491,9 +566,11 @@ public WindowState = newtype struct {
     ].
         n = /math/min (USize self.clipboard_len) dst.len
         i = local USize 0
+
         while i < n.
             dst[i] <- self.clipboard[i]
             i <- i + 1
+
         /instr/castWrap U32 n
 
     ;;; Project this window state into a Host Meta-World `ecs/WindowHandle` component.
@@ -506,3 +583,5 @@ public WindowState = newtype struct {
             .is_open = self.is_open and not self.should_close
             .native_handle = self.native_handle
         }
+
+ecs = ~/ecs

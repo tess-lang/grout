@@ -1,63 +1,11 @@
 ;;; Host-side `AudioEngine R` owning clip buffers, codec decoding, `AssetServer` integration,
 ;;; lock-free command submission, and epoch-based deferred memory retirement.
 
-at = ~/audio/types
-wav = ~/audio/codec_wav
-qoa = ~/audio/codec_qoa
-ogg = ~/audio/codec_ogg
-ring = ~/audio/ring
-mx = ~/audio/mixer
-asset = ~/asset
-
-private ClipStorage = fun R: Region -> Type.
-    union [/attr/tagged] {
-        .none: ()
-        .pcm: /mem/ArrayList R F32
-        .qoa: /mem/ArrayList R U8
-    }
-
-private freeStorage = fun st: ptr $Rs (ClipStorage $R) -> () with [
-    /mem/ReadWrite Rs
-    /mem/Alloc R
-].
-    match st.*.
-        .none => ()
-        .pcm buf => do
-            b = local buf
-            b.deinit ()
-        .qoa buf => do
-            b = local buf
-            b.deinit ()
-    st.* <- .none
-
-private OwnedClip = fun R: Region -> Type.
-    struct {
-        .active: Bool = false
-        .gen: U32 = 0
-        .clip_id: at/ClipId = at/ClipId.invalid
-        .storage: ClipStorage R = .none
-    }
-
-private RetiredClip = fun R: Region -> Type.
-    struct {
-        .retire_seq: U64 = 0
-        .storage: ClipStorage R = .none
-    }
-
-private dataAddrOfPcm = fun buf: ptr $R (/mem/ArrayList $Rm F32) -> USize with [/mem/Read R].
-    sl = buf.slice ()
-    when sl.len == 0. return 0
-    /unsafe/eraseAction (/refl/bitCast USize sl.ptr)
-
-private dataAddrOfBytes = fun buf: ptr $R (/mem/ArrayList $Rm U8) -> USize with [/mem/Read R].
-    sl = buf.slice ()
-    when sl.len == 0. return 0
-    /unsafe/eraseAction (/refl/bitCast USize sl.ptr)
-
 ;;; Host-side audio engine owning the pure-Tess `AudioMixer`, SPSC `AudioCmdRing`, and clip lifetimes.
 public AudioEngine = fun R: Region -> Type.
     OwnedClipList = /mem/ArrayList R (OwnedClip R)
     RetiredClipList = /mem/ArrayList R (RetiredClip R)
+
     newtype struct {
         ;;; Heap-pinned real-time deterministic stereo mixer (`1`-element slice in region `R`).
         .mixer_box: opt ptr R slice (mx/AudioMixer R) = null
@@ -82,19 +30,24 @@ public AudioEngine = fun R: Region -> Type.
         ].
             mbox = /mem/alloc R (mx/AudioMixer R) 1
             unwind defer /mem/free mbox
+
             (@mbox[0]).initAt sample_rate
 
             rbox = /mem/alloc R ring/AudioCmdRing 1
             unwind defer /mem/free rbox
+
             (@rbox[0]).initAt ()
 
             clips = local OwnedClipList.empty
             unwind defer clips.deinit ()
+
             clips.ensureCapacity at/max_clips
             i = local USize 0
+
             while i < at/max_clips.
                 clips.append (OwnedClip R){}
                 i <- i + 1
+
             Self{
                 .mixer_box = mbox
                 .ring_box = rbox
@@ -118,23 +71,28 @@ public AudioEngine = fun R: Region -> Type.
             /mem/Alloc R
         ].
             i = local USize 0
+
             while i < self.clips.len ().
                 slot = self.clips.getPtr i catch unreachable
                 freeStorage @slot.storage
                 slot.active <- false
                 i <- i + 1
+
             self.clips.deinit ()
 
             ri = local USize 0
+
             while ri < self.retired.len ().
                 rc = self.retired.getPtr ri catch unreachable
                 freeStorage @rc.storage
                 ri <- ri + 1
+
             self.retired.deinit ()
 
             when self.ring_box is val rb.
                 /mem/free rb
                 self.ring_box <- null
+
             when self.mixer_box is val mb.
                 /mem/free mb
                 self.mixer_box <- null
@@ -148,7 +106,9 @@ public AudioEngine = fun R: Region -> Type.
             slot = self.next_voice_slot
             gen = self.next_voice_gen
             self.next_voice_slot <- (slot + 1) % /instr/castWrap U32 at/max_voices
+
             self.next_voice_gen <- if gen >= 0xFFFE. U32 1 else gen + 1
+
             at/VoiceId.make slot gen
 
         ;;; Find a free clip slot index or fail with `'AudioClipTableFull`.
@@ -158,10 +118,14 @@ public AudioEngine = fun R: Region -> Type.
             /ctrl/Err
         ].
             i = local USize 0
+
             while i < self.clips.len ().
                 slot = self.clips.getPtr i catch unreachable
+
                 unless slot.active. return i
+
                 i <- i + 1
+
             /ctrl/fail 'AudioClipTableFull "audio clip table reached max_clips capacity"
 
         ;;; Register a decoded `DecodedPcm R` buffer and return `(ClipId, AudioClipDesc)` without enqueueing.
@@ -171,7 +135,9 @@ public AudioEngine = fun R: Region -> Type.
         -> ring/AudioClipDesc with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             idx = self.findFreeClipSlot ()
             slot = self.clips.getPtr idx catch unreachable
+
             next_gen = if slot.gen >= 0xFFFE. U32 1 else slot.gen + 1
+
             cid = at/ClipId.make (/instr/castWrap U32 idx) next_gen
             pcm_loc = local pcm
             addr = dataAddrOfPcm @pcm_loc.samples
@@ -179,6 +145,7 @@ public AudioEngine = fun R: Region -> Type.
             slot.gen <- next_gen
             slot.clip_id <- cid
             slot.storage <- .pcm pcm_loc.samples
+
             ring/AudioClipDesc{
                 .clip_id = cid
                 .format = .pcm_f32
@@ -204,16 +171,20 @@ public AudioEngine = fun R: Region -> Type.
             idx = self.findFreeClipSlot ()
             copy = local (/mem/ArrayList R U8).empty
             unwind defer copy.deinit ()
+
             copy.appendSlice bytes
             addr = dataAddrOfBytes @copy
 
             slot = self.clips.getPtr idx catch unreachable
+
             next_gen = if slot.gen >= 0xFFFE. U32 1 else slot.gen + 1
+
             cid = at/ClipId.make (/instr/castWrap U32 idx) next_gen
             slot.active <- true
             slot.gen <- next_gen
             slot.clip_id <- cid
             slot.storage <- .qoa copy
+
             ring/AudioClipDesc{
                 .clip_id = cid
                 .format = .qoa_stream
@@ -232,9 +203,13 @@ public AudioEngine = fun R: Region -> Type.
             /ctrl/Err
         ].
             unless clip_id.isValid (). return null
+
             idx = clip_id.slot ()
+
             when idx >= self.clips.len (). return null
+
             slot = self.clips.getPtr idx catch unreachable
+
             when not slot.active or slot.clip_id != clip_id. return null
 
             seq = self.next_retire_seq
@@ -275,8 +250,10 @@ public AudioEngine = fun R: Region -> Type.
             write_i = local USize 0
             read_i = local USize 0
             n = self.retired.len ()
+
             while read_i < n.
                 entry = self.retired.getPtr read_i catch unreachable
+
                 if entry.retire_seq <= done_seq.
                     freeStorage @entry.storage
                     freed <- freed + 1
@@ -284,8 +261,11 @@ public AudioEngine = fun R: Region -> Type.
                     when write_i != read_i.
                         dst = self.retired.getPtr write_i catch unreachable
                         dst.* <- entry.*
+
                     write_i <- write_i + 1
+
                 read_i <- read_i + 1
+
             self.retired.truncate write_i
             freed
 
@@ -383,16 +363,20 @@ public AudioEngine = fun R: Region -> Type.
         ].
             when channels == 0 or channels > 2 or sample_rate == 0.
                 /ctrl/fail 'InvalidAudioPcm "loadPcmF32 requires 1 or 2 channels and non-zero sample_rate"
+
             buf = local (/mem/ArrayList R F32).empty
             unwind defer buf.deinit ()
+
             buf.appendSlice samples
             fc = /instr/castWrap U32 (samples.len / USize channels)
+
             desc = self.stagePcmClip (at/DecodedPcm R){
                 .samples = buf
                 .sample_rate = sample_rate
                 .channels = channels
                 .frame_count = fc
             }
+
             _ = (self.ringPtr ()).push (.register_clip desc)
             desc.clip_id
 
@@ -412,16 +396,20 @@ public AudioEngine = fun R: Region -> Type.
         ].
             when channels == 0 or channels > 2 or sample_rate == 0.
                 /ctrl/fail 'InvalidAudioPcm "loadPcmF32 requires 1 or 2 channels and non-zero sample_rate"
+
             buf = local (/mem/ArrayList R F32).empty
             unwind defer buf.deinit ()
+
             buf.appendSlice samples
             fc = /instr/castWrap U32 (samples.len / USize channels)
+
             desc = self.stagePcmClip (at/DecodedPcm R){
                 .samples = buf
                 .sample_rate = sample_rate
                 .channels = channels
                 .frame_count = fc
             }
+
             _ = (self.ringPtr ()).pushAtomic (.register_clip desc)
             desc.clip_id
 
@@ -435,10 +423,13 @@ public AudioEngine = fun R: Region -> Type.
         ].
             when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "RIFF".
                 return self.loadWavBytes bytes
+
             when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "qoaf".
                 return self.loadQoaBytes bytes
+
             when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "OggS".
                 return self.loadOggBytes bytes
+
             /ctrl/fail 'UnsupportedAudioFormat "unrecognized audio header (expected RIFF/WAV, qoaf/QOA, or OggS/Vorbis)"
 
         ;;; Load an audio clip directly from a Layer 2 `AssetBytes RM` view (auto-detecting format).
@@ -481,12 +472,15 @@ public AudioEngine = fun R: Region -> Type.
             params: at/PlayParams
         -> at/VoiceId with [/mem/ReadWrite Rs, /mem/ReadWrite R].
             unless clip_id.isValid (). return at/VoiceId.invalid
+
             vid = self.allocVoiceId ()
+
             _ = (self.ringPtr ()).push (.play_voice ring/PlayCmd{
                 .voice_id = vid
                 .clip_id = clip_id
                 .params = params
             })
+
             vid
 
         ;;; Enqueue a voice start command with hardware atomics (native multi-threaded).
@@ -496,12 +490,15 @@ public AudioEngine = fun R: Region -> Type.
             params: at/PlayParams
         -> at/VoiceId with [/mem/ReadWrite Rs, /mem/ReadWrite R, /host/Interop].
             unless clip_id.isValid (). return at/VoiceId.invalid
+
             vid = self.allocVoiceId ()
+
             _ = (self.ringPtr ()).pushAtomic (.play_voice ring/PlayCmd{
                 .voice_id = vid
                 .clip_id = clip_id
                 .params = params
             })
+
             vid
 
         ;;; Render `frame_count` interleaved stereo `F32` frames directly into `out` (freestanding).
@@ -524,6 +521,7 @@ public AudioEngine = fun R: Region -> Type.
         stats = fun self: ptr $Rs Self -> at/AudioStats with [/mem/Read Rs, /mem/Read R].
             mp = self.mixerPtr ()
             rp = self.ringPtr ()
+
             at/AudioStats{
                 .active_voices = mp.activeVoiceCount ()
                 .clips_loaded = mp.loadedClipCount ()
@@ -532,3 +530,63 @@ public AudioEngine = fun R: Region -> Type.
                 .peak_l = mp.peak_l
                 .peak_r = mp.peak_r
             }
+
+private ClipStorage = fun R: Region -> Type.
+    union [/attr/tagged] {
+        .none: ()
+        .pcm: /mem/ArrayList R F32
+        .qoa: /mem/ArrayList R U8
+    }
+
+private freeStorage = fun st: ptr $Rs (ClipStorage $R) -> () with [
+    /mem/ReadWrite Rs
+    /mem/Alloc R
+].
+    match st.*.
+        .none => ()
+
+        .pcm buf => do
+            b = local buf
+            b.deinit ()
+
+        .qoa buf => do
+            b = local buf
+            b.deinit ()
+
+    st.* <- .none
+
+private OwnedClip = fun R: Region -> Type.
+    struct {
+        .active: Bool = false
+        .gen: U32 = 0
+        .clip_id: at/ClipId = at/ClipId.invalid
+        .storage: ClipStorage R = .none
+    }
+
+private RetiredClip = fun R: Region -> Type.
+    struct {
+        .retire_seq: U64 = 0
+        .storage: ClipStorage R = .none
+    }
+
+private dataAddrOfPcm = fun buf: ptr $R (/mem/ArrayList $Rm F32) -> USize with [/mem/Read R].
+    sl = buf.slice ()
+
+    when sl.len == 0. return 0
+
+    /unsafe/eraseAction (/refl/bitCast USize sl.ptr)
+
+private dataAddrOfBytes = fun buf: ptr $R (/mem/ArrayList $Rm U8) -> USize with [/mem/Read R].
+    sl = buf.slice ()
+
+    when sl.len == 0. return 0
+
+    /unsafe/eraseAction (/refl/bitCast USize sl.ptr)
+
+at = ~/audio/types
+wav = ~/audio/codec_wav
+qoa = ~/audio/codec_qoa
+ogg = ~/audio/codec_ogg
+ring = ~/audio/ring
+mx = ~/audio/mixer
+asset = ~/asset

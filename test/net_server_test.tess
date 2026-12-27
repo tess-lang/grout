@@ -1,9 +1,6 @@
 ;;; Tests for Layer 2 `/grout/net` server lifecycle, `NetServer`, policy-gated `udpListen`,
 ;;; binary packet codec, and client prediction/interpolation helpers.
 
-GNet = ~/net
-net = /net
-
 private withTestHeap = fun
     body: fun R: Region -> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err]
 -> () with [/mem/ReadWrite 'Shared, /host/Interop, /ctrl/Err].
@@ -34,6 +31,9 @@ private tickBoth = fun
     c2.tick now_ms
     srv.tick now_ms
 
+GNet = ~/net
+net = /net
+
 test net_server_multi_peer_events_broadcast_and_max_peers = fun -> () with [
     /mem/ReadWrite 'Shared
     /host/Interop
@@ -46,25 +46,30 @@ test net_server_multi_peer_events_broadcast_and_max_peers = fun -> () with [
         sim.run R fun.
             scfg = GNet/ServerConfig{
                 .max_peers = 2
+
                 .channel_cfg = {
                     .heartbeat_ms = 100
                     .idle_timeout_ms = 1000
                     .rate_bytes_per_sec = 0
                 }
             }
+
             srv = local (GNet/NetServer R).bindUdpHostPort "127.0.0.1" 9100 scfg
             defer srv.deinit ()
+
             srv_addr = srv.localAddr ()
             /testing/expect. srv.localPort () == 9100
             /testing/expect. srv.maxPeers () == 2
 
             c1 = local (GNet/UdpChannelPeer R).connect srv_addr scfg.channel_cfg 10
             defer c1.deinit ()
+
             c2 = local (GNet/UdpChannelPeer R).connect srv_addr scfg.channel_cfg 10
             defer c2.deinit ()
 
             now = local U64 10
             step = local U32 0
+
             while step < 8.
                 tickBoth @srv @c1 @c2 now
                 now <- now + 20
@@ -77,6 +82,7 @@ test net_server_multi_peer_events_broadcast_and_max_peers = fun -> () with [
             ;; Collect both `.peer_connected` lifecycle events.
             p1 = local GNet/PeerId.invalid
             p2 = local GNet/PeerId.invalid
+
             loop do
                 ev_opt = srv.pollEvent ()
                 ev = local ev_opt orelse break
@@ -84,7 +90,9 @@ test net_server_multi_peer_events_broadcast_and_max_peers = fun -> () with [
                 match ev.
                     .peer_connected pid => do
                         if not p1.isValid (). p1 <- pid else p2 <- pid
+
                     _ => ()
+
             /testing/expect. p1.isValid ()
             /testing/expect. p2.isValid ()
             /testing/expect. p1 != p2
@@ -94,13 +102,16 @@ test net_server_multi_peer_events_broadcast_and_max_peers = fun -> () with [
             ;; Third peer is rejected while `max_peers == 2` is full.
             c3 = local (GNet/UdpChannelPeer R).connect srv_addr scfg.channel_cfg now
             defer c3.deinit ()
+
             k = local U32 0
+
             while k < 6.
                 c3.tick now
                 srv.tick now
                 c3.tick now
                 now <- now + 25
                 k <- k + 1
+
             /testing/expect. not c3.isConnected ()
             /testing/expect. srv.connectedCount () == 2
 
@@ -116,31 +127,38 @@ test net_server_multi_peer_events_broadcast_and_max_peers = fun -> () with [
 
             ;; Count messages across `c1` and `c2`: one peer received 1 message, the other 2.
             c1_cnt = local U32 0
+
             loop do
                 m_opt = c1.pollMessage ()
                 m = local m_opt orelse break
                 defer m.deinit ()
                 c1_cnt <- c1_cnt + 1
+
             c2_cnt = local U32 0
+
             loop do
                 m_opt = c2.pollMessage ()
                 m = local m_opt orelse break
                 defer m.deinit ()
                 c2_cnt <- c2_cnt + 1
+
             /testing/expect. c1_cnt + c2_cnt == 3
 
             ;; Disconnecting `p1` emits `.peer_disconnected`, frees a slot, and lets `c3` connect.
             /testing/expect. srv.disconnectPeer p1 now
             got_disc = local false
+
             loop do
                 ev_opt = srv.pollEvent ()
                 ev = local ev_opt orelse break
                 defer ev.deinit ()
                 when ev is .peer_disconnected pid, pid == p1. got_disc <- true
+
             /testing/expect. got_disc
             /testing/expect. srv.connectedCount () == 1
 
             k2 = local U32 0
+
             while k2 < 10 and not c3.isConnected ().
                 c2.tick now
                 c3.tick now
@@ -148,6 +166,7 @@ test net_server_multi_peer_events_broadcast_and_max_peers = fun -> () with [
                 c3.tick now
                 now <- now + 40
                 k2 <- k2 + 1
+
             /testing/expect. c3.isConnected ()
             /testing/expect. srv.connectedCount () == 2
 
@@ -155,11 +174,13 @@ test net_server_multi_peer_events_broadcast_and_max_peers = fun -> () with [
             now <- now + 2000
             srv.tick now
             timed_out = local U32 0
+
             loop do
                 ev_opt = srv.pollEvent ()
                 ev = local ev_opt orelse break
                 defer ev.deinit ()
                 when ev is .peer_timed_out _. timed_out <- timed_out + 1
+
             /testing/expect. timed_out == 2
             /testing/expect. srv.connectedCount () == 0
 
@@ -172,11 +193,13 @@ test net_policy_and_engine_udp_listen_sandbox = fun -> () with [
         ;; Default policy denies UDP listening.
         pol_def = local (GNet/NetPolicy R).init ()
         defer pol_def.deinit ()
+
         /testing/expect. not pol_def.checkUdpListen "127.0.0.1" 7777
 
         ;; Explicit listen policy permits only whitelisted loopback port.
         pol_srv = local (GNet/NetPolicy R).init ()
         defer pol_srv.deinit ()
+
         pol_srv.allow_udp_listen <- true
         pol_srv.allowListenPort 7777
         /testing/expect. pol_srv.checkUdpListen "127.0.0.1" 7777
@@ -186,6 +209,7 @@ test net_policy_and_engine_udp_listen_sandbox = fun -> () with [
         ;; Round-trip server <-> client via `NetEngine` & `GroutNet` over `MemoryNet`.
         sim = local (net/MemoryNet R).withSim net/NetSimConfig{}
         defer sim.deinit ()
+
         sim.run R fun.
             dev = (GNet/NetPolicy R).localhostDev ()
             eng = local (GNet/NetEngine R).init dev GNet/ChannelConfig{ .rate_bytes_per_sec = 0 }
@@ -201,6 +225,7 @@ test net_policy_and_engine_udp_listen_sandbox = fun -> () with [
 
             t = local U64 120
             step = local U32 0
+
             while step < 8.
                 eng.tick t
                 t <- t + 25
@@ -248,6 +273,7 @@ test net_codec_binary_roundtrip_and_truncation = fun -> () with [
     withTestHeap fun R.
         w = local (GNet/ByteWriter R).init ()
         defer w.deinit ()
+
         w.writeU8 42
         w.writeU16 12345
         w.writeU32 0xDEAD_BEEF
@@ -272,20 +298,25 @@ test net_codec_binary_roundtrip_and_truncation = fun -> () with [
 
         ;; Reading past EOF fails cleanly rather than panicking.
         failed = local false
+
         _ = (r.readU8 ()) catch do
             failed <- true
             U8 0
+
         /testing/expect. failed
 
         ;; Reject fields larger than caller's `max_len`.
         w2 = local (GNet/ByteWriter R).init ()
         defer w2.deinit ()
+
         w2.writeBytes "too-long-payload"
         r2 = local (GNet/ByteReader R).init (w2.data ())
         rejected = local false
+
         _ = (r2.readBytes 4) catch do
             rejected <- true
             /mem/emptySlice R U8
+
         /testing/expect. rejected
 
 test net_prediction_input_ring_and_snapshot_clock = fun -> () with [
@@ -316,6 +347,7 @@ test net_prediction_input_ring_and_snapshot_clock = fun -> () with [
         ;; InputRing push, cap eviction, and ackThrough pruning.
         ring = local (GNet/InputRing R U32).init 4
         defer ring.deinit ()
+
         ring.push 1 10
         ring.push 2 20
         ring.push 3 30

@@ -5,9 +5,6 @@
 ;;; hosts (`grout/examples/web-host/` via `naga-wasm`), plus a freestanding `GfxRecorder RM`
 ;;; backend for headless testing and `HotPipeline` shader reload integration.
 
-ecs = ~/ecs
-reload = ~/reload
-
 ;;; Opaque 32-bit handle identifying a registered SPIR-V / WGSL shader module.
 public ShaderHandle = newtype U32 with
     ;;; Sentinel invalid shader handle (`0`).
@@ -150,27 +147,37 @@ public TextureFormat = enum [/attr/backing U8] {
 
 ;;; Buffer usage flag: vertex attribute input buffer.
 public buf_usage_vertex : U32 = 1 bshl 0
+
 ;;; Buffer usage flag: index buffer.
 public buf_usage_index : U32 = 1 bshl 1
+
 ;;; Buffer usage flag: uniform buffer (`'Uniform`).
 public buf_usage_uniform : U32 = 1 bshl 2
+
 ;;; Buffer usage flag: storage buffer (`'Storage`).
 public buf_usage_storage : U32 = 1 bshl 3
+
 ;;; Buffer usage flag: copy/transfer source.
 public buf_usage_copy_src : U32 = 1 bshl 4
+
 ;;; Buffer usage flag: copy/transfer destination (`writeBuffer` target).
 public buf_usage_copy_dst : U32 = 1 bshl 5
+
 ;;; Buffer usage flag: indirect draw/dispatch argument buffer.
 public buf_usage_indirect : U32 = 1 bshl 6
 
 ;;; Texture usage flag: shader sampled texture (`Image2D`).
 public tex_usage_sampled : U32 = 1 bshl 0
+
 ;;; Texture usage flag: shader storage texture.
 public tex_usage_storage : U32 = 1 bshl 1
+
 ;;; Texture usage flag: color or depth render pass attachment.
 public tex_usage_render_attachment : U32 = 1 bshl 2
+
 ;;; Texture usage flag: copy/transfer source.
 public tex_usage_copy_src : U32 = 1 bshl 3
+
 ;;; Texture usage flag: copy/transfer destination (`writeTexture` target).
 public tex_usage_copy_dst : U32 = 1 bshl 4
 
@@ -354,6 +361,7 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
         spv_bytes: str $Rs
         manifest_json: str $Rm
     -> ShaderHandle with [/mem/Read Rn, /mem/Read Rs, /mem/Read Rm]
+
     ;;; Replace an existing shader's SPIR-V bytecode and manifest in place for live `HotPipeline` reload.
     replaceShader : fun
         handle: ShaderHandle
@@ -361,20 +369,25 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
         spv_bytes: str $Rs
         manifest_json: str $Rm
     -> Bool with [/mem/Read Rs, /mem/Read Rm]
+
     ;;; Release a registered shader handle.
     destroyShader : fun handle: ShaderHandle -> ()
     ;;; Allocate a GPU buffer matching `desc`.
     createBuffer : fun desc: BufferDesc -> BufferHandle
+
     ;;; Upload raw `data` bytes into `handle` starting at byte `offset`.
     writeBuffer : fun handle: BufferHandle, offset: U32, data: str $R -> ()
         with [/mem/Read R]
+
     ;;; Release a GPU buffer handle.
     destroyBuffer : fun handle: BufferHandle -> ()
     ;;; Allocate a 2D GPU texture matching `desc`.
     createTexture : fun desc: TextureDesc -> TextureHandle
+
     ;;; Upload tightly packed RGBA/texel `pixels` into `handle`.
     writeTexture : fun handle: TextureHandle, width: U32, height: U32, pixels: str $R -> ()
         with [/mem/Read R]
+
     ;;; Upload a sub-rectangle `(x, y, width, height)` of texel `pixels` with row stride `bytes_per_row` into `handle`.
     writeTextureRegion : fun
         handle: TextureHandle
@@ -385,6 +398,7 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
         bytes_per_row: U32
         pixels: str $R
     -> () with [/mem/Read R]
+
     ;;; Upload a full mipmap level `mip_level` (`width`, `height`, row stride `bytes_per_row`) into `handle`.
     writeTextureMip : fun
         handle: TextureHandle
@@ -394,6 +408,7 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
         bytes_per_row: U32
         pixels: str $R
     -> () with [/mem/Read R]
+
     ;;; Release a GPU texture handle.
     destroyTexture : fun handle: TextureHandle -> ()
     ;;; Create a GPU texture sampler matching `desc`.
@@ -406,9 +421,11 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
     createComputePipeline : fun desc: ComputePipelineDesc -> PipelineHandle
     ;;; Release a render or compute pipeline handle.
     destroyPipeline : fun handle: PipelineHandle -> ()
+
     ;;; Create a descriptor set / bind group at `set_index` with `entries`.
     createBindGroup : fun set_index: U32, entries: ptr $R slice BindEntry -> BindGroupHandle
         with [/mem/Read R]
+
     ;;; Release a bind group handle.
     destroyBindGroup : fun handle: BindGroupHandle -> ()
     ;;; Return the current presentation surface width in physical pixels.
@@ -421,9 +438,11 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
     setPipeline : fun pipeline: PipelineHandle -> ()
     ;;; Bind `group` to descriptor set / `@group(set_index)` inside the active pass.
     setBindGroup : fun set_index: U32, group: BindGroupHandle -> ()
+
     ;;; Upload inline push-constant bytes at `offset` (Vulkan native push constants / WebGPU uniform fallback).
     setPushConstants : fun offset: U32, data: str $R -> ()
         with [/mem/Read R]
+
     ;;; Bind vertex buffer `buffer` at input `slot` starting at byte `offset`.
     setVertexBuffer : fun slot: U32, \buffer: BufferHandle, offset: U32 -> ()
     ;;; Restrict fragment rasterization to physical pixel rectangle `(x, y, width, height)` inside the active render pass.
@@ -439,10 +458,6 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
     ;;; Close the active compute pass.
     endComputePass : fun -> ()
 
-private spirvWordsAsBytes = fun words: ptr $R slice U32 -> str R.
-    when words.len == 0. return /mem/emptySlice R U8
-    /unsafe/eraseAction (/mem/sliceAsBytes words)
-
 ;;; Register an inline `shader.` or `/gpu/ShaderBlob` through `GroutGfx` (zero-copy over SPIR-V words).
 public registerShaderBlob = fun blob: /gpu/ShaderBlob -> ShaderHandle with [GroutGfx].
     spv_bytes = spirvWordsAsBytes blob.spirv
@@ -454,6 +469,7 @@ public registerEmbeddedShader = fun entry: /ext/EmbeddedShaderEntry $Rw -> Shade
     /mem/Read Rw
 ].
     tgt: /gpu/ShaderTarget = if entry.target == 1. .spirv64 else .spirv32
+
     GroutGfx.registerShader entry.name tgt entry.spv_hash entry.spv_bytes entry.manifest_json
 
 ;;; Upload a typed value `value` into GPU buffer `handle` at byte `offset`.
@@ -473,6 +489,7 @@ public withRenderPass = fun
 -> Out with [GroutGfx, ...Rest].
     GroutGfx.beginRenderPass desc
     defer GroutGfx.endRenderPass ()
+
     body ()
 
 ;;; Execute `body` inside a scoped compute pass, always closing the pass via `defer`.
@@ -482,6 +499,7 @@ public withComputePass = fun body: fun -> $Out with [GroutGfx, ...$Rest] -> Out 
 ].
     GroutGfx.beginComputePass ()
     defer GroutGfx.endComputePass ()
+
     body ()
 
 ;;; Recorded metadata for one shader registered with `GfxRecorder`.
@@ -648,10 +666,14 @@ public GfxRecorder = fun RM: Region -> Type.
         findShaderPtr = fun self: ptr $Rs Self, handle: ShaderHandle -> opt ptr RM RecordedShader
             with [/mem/Read Rs, /mem/Read RM].
                 i = local USize 0
+
                 while i < self.shaders.len ().
                     sp = self.shaders.getPtr i catch unreachable
+
                     when sp.handle == handle. return sp
+
                     i <- i + 1
+
                 null
 
         ;;; Look up an alive recorded shader by `name`.
@@ -660,30 +682,42 @@ public GfxRecorder = fun RM: Region -> Type.
             name: str $Rn
         -> opt ptr RM RecordedShader with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
             i = local USize 0
+
             while i < self.shaders.len ().
                 sp = self.shaders.getPtr i catch unreachable
+
                 when sp.alive, sp.name.eqlSlice name. return sp
+
                 i <- i + 1
+
             null
 
         ;;; Look up a recorded buffer by `handle`.
         findBufferPtr = fun self: ptr $Rs Self, handle: BufferHandle -> opt ptr RM RecordedBuffer
             with [/mem/Read Rs, /mem/Read RM].
                 i = local USize 0
+
                 while i < self.buffers.len ().
                     bp = self.buffers.getPtr i catch unreachable
+
                     when bp.handle == handle. return bp
+
                     i <- i + 1
+
                 null
 
         ;;; Return the number of currently alive registered shaders.
         aliveShaderCount = fun self: ptr $Rs Self -> U32 with [/mem/Read Rs, /mem/Read RM].
             cnt = local U32 0
             i = local USize 0
+
             while i < self.shaders.len ().
                 sp = self.shaders.getPtr i catch unreachable
+
                 when sp.alive. cnt <- cnt + 1
+
                 i <- i + 1
+
             cnt
 
         ;;; Return the total number of recorded commands.
@@ -732,6 +766,7 @@ public runWithGfxRecorder = fun
                     sp.manifest_byte_len <- /instr/castWrap U32 manifest_json.len
                     sp.replace_count <- sp.replace_count + 1
                     true
+
                 null => false
         GroutGfx.destroyShader handle => do
             when rec.findShaderPtr handle is val sp.
@@ -751,6 +786,7 @@ public runWithGfxRecorder = fun
                 bp.write_count <- bp.write_count + 1
                 bp.bytes_written <- bp.bytes_written + U64 data.len
                 rec.last_buffer_write.clear ()
+
                 when data.len > 0.
                     rec.last_buffer_write.appendSlice data
         GroutGfx.destroyBuffer handle => do
@@ -802,9 +838,12 @@ public runWithGfxRecorder = fun
             i = local USize 0
             while i < rec.pipelines.len ().
                 pp = rec.pipelines.getPtr i catch unreachable
+
                 when pp.handle == handle.
                     pp.alive <- false
+
                     break
+
                 i <- i + 1
         GroutGfx.createBindGroup _set_idx _entries => do
             h = BindGroupHandle rec.next_bind_group_id
@@ -896,7 +935,16 @@ public runRecorderShaderSwapper = fun
                         ok = GroutGfx.replaceShader existing.handle entry.spv_hash entry.spv_bytes entry.manifest_json
                         unless ok.
                             /ctrl/fail 'ShaderSwapFailed "failed to replace inline shader in GfxRecorder"
+
                     null => do
                         h = registerEmbeddedShader entry
                         unless h.isValid ().
                             /ctrl/fail 'ShaderSwapFailed "failed to register reloaded inline shader in GfxRecorder"
+
+private spirvWordsAsBytes = fun words: ptr $R slice U32 -> str R.
+    when words.len == 0. return /mem/emptySlice R U8
+
+    /unsafe/eraseAction (/mem/sliceAsBytes words)
+
+ecs = ~/ecs
+reload = ~/reload

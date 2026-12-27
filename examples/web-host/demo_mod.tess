@@ -7,10 +7,6 @@
 ;;; Compiles identically to a standalone `.wasm` guest (run in browsers via `tess-runtime.mjs` +
 ;;; `naga-wasm` + WebGPU) and to a trusted native plugin executed via `where` handlers.
 
-ecs = ~/ecs
-gfx = ~/gfx
-win = ~/window
-
 ;;; Pure-Tess declarative palette schema matching `palette.asset.tess`.
 public PaletteAsset = struct {
     ;;; Display title shown by the host UI or window title bar.
@@ -78,9 +74,6 @@ public DemoMetrics = struct {
     .mouse_y: F32 = 0.5
 }
 
-private waveBoost = fun x: F32 -> F32.
-    0.5 + 0.5 * (/math/sin x)
-
 ;;; Inline `.spirv32` graphics shader (WebGPU + Vulkan compatible) rendering an interactive procedural wave field.
 public wave_shader = shader.
     Varyings = struct {
@@ -100,10 +93,12 @@ public wave_shader = shader.
         /mem/Write 'Output
     ].
         vid: U32 = vertex_index
+
         px: F32 = if vid == 1. 3.0 else -1.0
         py: F32 = if vid == 2. 3.0 else -1.0
         ux: F32 = if vid == 1. 2.0 else 0.0
         uy: F32 = if vid == 2. 2.0 else 0.0
+
         position <- /math/vec4 px py 0.0 1.0
         vs_out <- Varyings{ .uv = /math/vec2 ux uy }
 
@@ -130,28 +125,15 @@ public wave_shader = shader.
         base_r = /math/mix u.color_a[0] u.color_b[0] mix_t
         base_g = /math/mix u.color_a[1] u.color_b[1] mix_t
         base_b = /math/mix u.color_a[2] u.color_b[2] mix_t
+
         dim = if u.paused > 0.5. 0.55 else 1.0
+
         glow = /math/clamp (halo * (0.35 + 0.25 * u.energy)) 0.0 0.9
 
         r = /math/clamp (base_r * (0.28 + 0.72 * w2) * dim + glow * 0.95) 0.0 1.0
         g = /math/clamp (base_g * (0.28 + 0.72 * w2) * dim + glow * 0.85) 0.0 1.0
         b = /math/clamp (base_b * (0.28 + 0.72 * w2) * dim + glow) 0.0 1.0
         out_color <- /math/vec4 r g b 1.0
-
-private g_c_orbit_id = shared U32 0
-private g_r_metrics_id = shared U32 0
-private g_shader_id = shared U32 0
-private g_ubo_id = shared U32 0
-private g_bind_group_id = shared U32 0
-private g_pipeline_id = shared U32 0
-private g_entities = shared (array 16 ecs/EntityId) undefined
-private g_entity_len = shared U32 0
-private g_elapsed = shared F32 0.0
-private g_ticks = shared U32 0
-private g_energy = shared F32 1.0
-private g_paused = shared false
-private g_mouse_x = shared F32 0.5
-private g_mouse_y = shared F32 0.5
 
 ;;; Return the byte length of the embedded `.asset.tess` palette title string.
 public asset_title_len = fun -> U32.
@@ -189,18 +171,23 @@ public on_load = fun -> () with [
     g_r_metrics_id <- r_met.id.raw ()
 
     want = if palette_asset.initial_entities > 16. U32 16 else palette_asset.initial_entities
+
     i = local U32 0
+
     while i < want.
         e = ecs/GroutEcs.spawn ()
         fi = /refl/convert F32 i
+
         node = OrbitNode{
             .phase = fi * 0.5235988
             .radius = 0.25 + fi * 0.05
             .speed = palette_asset.wave_speed * (0.7 + fi * 0.08)
         }
+
         ecs/sdkAdd e c_orb node
         g_entities[/instr/castWrap USize i] <- e
         i <- i + 1
+
     g_entity_len <- want
     ecs/GroutEcs.flush ()
 
@@ -213,10 +200,12 @@ public on_load = fun -> () with [
     }
 
     sh = gfx/registerShaderBlob wave_shader
+
     ubo = gfx/GroutGfx.createBuffer gfx/BufferDesc{
         .size_bytes = /instr/castWrap U32 (/refl/sizeOf FrameUniforms)
         .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
     }
+
     entries = local [
         gfx/BindEntry{
             .binding = 0
@@ -226,7 +215,9 @@ public on_load = fun -> () with [
             .size = /instr/castWrap U32 (/refl/sizeOf FrameUniforms)
         }
     ]
+
     bg = gfx/GroutGfx.createBindGroup 0 entries[0 ..< 1]
+
     pipe = gfx/GroutGfx.createRenderPipeline gfx/RenderPipelineDesc{
         .shader = sh
         .color_format = .surface_preferred
@@ -252,20 +243,24 @@ public on_frame = fun dt: F32 -> U32 with [
 ].
     when win/isKeyPressed win/key_space.
         g_paused <- not g_paused
+
     when win/isKeyPressed win/key_r.
         g_elapsed <- 0.0
         g_ticks <- 0
 
     w = win/GroutWindow.width ()
     h = win/GroutWindow.height ()
+
     wf: F32 = if w > 0. /refl/convert F32 w else 1.0
     hf: F32 = if h > 0. /refl/convert F32 h else 1.0
+
     mx = /math/clamp (win/GroutInput.mouseX () / wf) 0.0 1.0
     my = /math/clamp (win/GroutInput.mouseY () / hf) 0.0 1.0
     g_mouse_x <- mx
     g_mouse_y <- my
 
     step_dt: F32 = if g_paused. 0.0 else /math/clamp dt 0.0 0.1
+
     g_elapsed <- g_elapsed + step_dt
     g_ticks <- g_ticks + 1
 
@@ -273,24 +268,31 @@ public on_frame = fun dt: F32 -> U32 with [
     acc = local F32 0.0
     n = g_entity_len
     i = local U32 0
+
     while i < n.
         e = g_entities[/instr/castWrap USize i]
+
         when ecs/sdkRead e c_orb is val cur.
             next_phase = cur.phase + step_dt * cur.speed
+
             next_node = OrbitNode{
                 .phase = next_phase
                 .radius = cur.radius
                 .speed = cur.speed
             }
+
             _ = ecs/sdkWrite e c_orb next_node
             acc <- acc + (0.5 + 0.5 * (/math/sin next_phase)) * cur.radius
+
         i <- i + 1
 
     energy = if n > 0. acc / (/refl/convert F32 n) * 2.4 else 1.0
+
     g_energy <- energy
     live_count = ecs/GroutEcs.entityCount ()
 
     r_met = (ecs/Resource DemoMetrics).fromId (ecs/ResourceId g_r_metrics_id)
+
     ecs/sdkInsertResource r_met DemoMetrics{
         .tick_count = g_ticks
         .entity_count = live_count
@@ -301,7 +303,9 @@ public on_frame = fun dt: F32 -> U32 with [
 
     sw = gfx/GroutGfx.surfaceWidth ()
     sh = gfx/GroutGfx.surfaceHeight ()
+
     aspect: F32 = if sw > 0, sh > 0. (/refl/convert F32 sw) / (/refl/convert F32 sh) else wf / hf
+
     u = FrameUniforms{
         .time = g_elapsed * palette_asset.wave_speed
         .aspect = aspect
@@ -314,6 +318,7 @@ public on_frame = fun dt: F32 -> U32 with [
         .paused = if g_paused. 1.0 else 0.0
         .pad = 0.0
     }
+
     gfx/writeUniform (gfx/BufferHandle g_ubo_id) 0 u
     live_count
 
@@ -328,6 +333,7 @@ public on_render = fun _time_s: F32 -> () with [
     /ctrl/Err
 ].
     cc = palette_asset.clear_color
+
     pass = gfx/RenderPassDesc{
         .target = gfx/TextureHandle.swapchain
         .load_op = .clear
@@ -337,6 +343,7 @@ public on_render = fun _time_s: F32 -> () with [
         .clear_b = cc[2]
         .clear_a = cc[3]
     }
+
     gfx/withRenderPass pass fun.
         gfx/GroutGfx.setPipeline (gfx/PipelineHandle g_pipeline_id)
         gfx/GroutGfx.setBindGroup 0 (gfx/BindGroupHandle g_bind_group_id)
@@ -355,12 +362,15 @@ public on_unload = fun -> () with [
     when g_pipeline_id != 0.
         gfx/GroutGfx.destroyPipeline (gfx/PipelineHandle g_pipeline_id)
         g_pipeline_id <- 0
+
     when g_bind_group_id != 0.
         gfx/GroutGfx.destroyBindGroup (gfx/BindGroupHandle g_bind_group_id)
         g_bind_group_id <- 0
+
     when g_ubo_id != 0.
         gfx/GroutGfx.destroyBuffer (gfx/BufferHandle g_ubo_id)
         g_ubo_id <- 0
+
     when g_shader_id != 0.
         gfx/GroutGfx.destroyShader (gfx/ShaderHandle g_shader_id)
         g_shader_id <- 0
@@ -380,6 +390,28 @@ protected trustedCallbacks = fun -> gfx/TrustedPluginCallbacks.
         .on_unload = @on_unload
     }
 
+private waveBoost = fun x: F32 -> F32.
+    0.5 + 0.5 * (/math/sin x)
+
+private g_c_orbit_id = shared U32 0
+private g_r_metrics_id = shared U32 0
+private g_shader_id = shared U32 0
+private g_ubo_id = shared U32 0
+private g_bind_group_id = shared U32 0
+private g_pipeline_id = shared U32 0
+private g_entities = shared (array 16 ecs/EntityId) undefined
+private g_entity_len = shared U32 0
+private g_elapsed = shared F32 0.0
+private g_ticks = shared U32 0
+private g_energy = shared F32 1.0
+private g_paused = shared false
+private g_mouse_x = shared F32 0.5
+private g_mouse_y = shared F32 0.5
+
+ecs = ~/ecs
+gfx = ~/gfx
+win = ~/window
+
 test demo_mod_trusted_native_plugin_parity = fun -> () with [
     /mem/ReadWrite 'C
     /mem/ReadWrite 'Shared
@@ -398,8 +430,10 @@ test demo_mod_trusted_native_plugin_parity = fun -> () with [
 
         world = local (ecs/World 'C 'C).initWithId (ecs/WorldId 1)
         defer (world.deinit () catch ())
+
         rec = local (gfx/GfxRecorder 'C).init 960 540
         defer rec.deinit ()
+
         wstate = local win/WindowState.fromConfig win/WindowConfig{
             .title = "initial"
             .width = 960

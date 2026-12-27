@@ -7,23 +7,6 @@
 ;;; `runHostDynLibLoader` (`/host/dlOpen`, `/host/dlSym`, `/host/dlClose`, `/host/dlError`) and
 ;;; `SharedLibCompiler` via `CliSharedLibCompiler` (`tess build --target=native --emit=sharedlib`).
 
-ecs = ~/ecs
-asset = ~/asset
-
-private dupBytes = fun
-    R: Region
-    src: str $Rs
--> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    (/mem/ArrayList R U8).fromSlice src
-
-private statMtimeOrZero = fun R: Region, path: str $Rs -> I128
-    with [/mem/Read Rs, /fs/FsRead R].
-        when path.len == 0. return 0
-        do
-            /fs/mtimeNs R path
-        where
-            /ctrl/Err => fun _: /ctrl/Error -> I128. 0
-
 ;;; Canonical C-ABI contract version checked against `tess_host_mod_abi_version`.
 public native_module_abi_version : U32 = 1
 
@@ -54,11 +37,14 @@ public buildVersionedLibPath = fun
 ].
     out = local (/mem/ArrayList RM U8).empty
     unwind defer out.deinit ()
+
     when cache_dir.len > 0.
         out.appendSlice cache_dir
         last_ch = cache_dir[cache_dir.len - 1]
+
         when last_ch != '/' and last_ch != '\\'.
             out.append (U8 '/')
+
     /io/appendFmt @out "{}_v{}{}" name generation ext
     out
 
@@ -81,6 +67,7 @@ public NativeSymbolNames = struct {
 ;;; Thin persistent host shell owning long-lived references and state handoff storage across native `.so`/`.dll` reloads.
 public PersistentShell = fun RM: Region -> Type.
     ByteBuf = /mem/ArrayList RM U8
+
     newtype struct {
         ;;; Optional pointer to the long-lived Host `MetaWorld`.
         .meta: opt ptr RM (ecs/MetaWorld RM) = null
@@ -122,27 +109,34 @@ public PersistentShell = fun RM: Region -> Type.
 public DynLibLoader = effect RM: Region.
     ;;; Load dynamic library at `path`, returning a non-zero opaque handle token or `null` on failure.
     dlOpen : fun path: str RM -> opt U64 with [/mem/ReadWrite RM, /mem/Alloc RM]
+
     ;;; Look up exported symbol `symbol` inside loaded library `handle`, returning a non-zero token or `null`.
     dlSym : fun handle: U64, symbol: str RM -> opt U64 with [
         /mem/ReadWrite RM
         /mem/Alloc RM
     ]
+
     ;;; Unload dynamic library `handle`, returning `true` on success.
     dlClose : fun handle: U64 -> Bool with [/mem/ReadWrite RM, /mem/Alloc RM]
+
     ;;; Append the most recent dynamic-loader error string into `out`.
     dlLastError : fun out: ptr RM (/mem/ArrayList RM U8) -> () with [
         /mem/ReadWrite RM
         /mem/Alloc RM
         /ctrl/Err
     ]
+
     ;;; Invoke resolved `abi_version` symbol `sym_token` (`fun -> U32`).
     callAbiVersion : fun sym_token: U64 -> U32 with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+
     ;;; Invoke resolved `on_load` or `on_unload` symbol `sym_token` (`fun shell -> I32`).
     callLifecycle : fun sym_token: U64, shell_ptr: opt ptr 'C Opaque -> I32
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+
     ;;; Invoke resolved `on_reload` symbol `sym_token` passing `state_bytes` (`fun shell, ptr, len -> I32`).
     callOnReload : fun sym_token: U64, shell_ptr: opt ptr 'C Opaque, state_bytes: str RM -> I32
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+
     ;;; Invoke resolved `export_state` symbol `sym_token`, writing captured bytes into `out_state`; return status (`0` = ok).
     callExportState : fun
         sym_token: U64
@@ -150,6 +144,7 @@ public DynLibLoader = effect RM: Region.
         out_state: ptr RM (/mem/ArrayList RM U8)
         max_bytes: USize
     -> I32 with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
+
     ;;; Invoke resolved `step` symbol `sym_token` (`fun shell, dt -> I32`).
     callStep : fun sym_token: U64, shell_ptr: opt ptr 'C Opaque, dt: F32 -> I32
         with [/mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err]
@@ -162,28 +157,6 @@ public SharedLibCompiler = effect RM: Region.
         out_lib_path: str RM
         diag_out: ptr RM (/mem/ArrayList RM U8)
     -> Bool with [/mem/ReadWrite RM, /mem/Alloc RM, /fs/FsRead RM, /fs/FsWrite RM, /ctrl/Err]
-
-private CAbiVersionFn = ptr 'Constant (fun -> U32 with [/host/Interop])
-private CLifecycleFn = ptr 'Constant (fun opt ptr 'C Opaque -> I32 with [/host/Interop])
-private COnReloadFn = ptr 'Constant (fun opt ptr 'C Opaque, opt ptr 'C buffer U8, USize -> I32 with [
-    /host/Interop
-])
-private CExportStateFn = ptr 'Constant (fun opt ptr 'C Opaque, opt ptr 'C buffer U8, USize, opt ptr 'C USize -> I32 with [
-    /host/Interop
-])
-private CStepFn = ptr 'Constant (fun opt ptr 'C Opaque, F32 -> I32 with [/host/Interop])
-
-private ptrToToken = fun p: opt ptr 'C Opaque -> opt U64.
-    match p.
-        val raw => do
-            addr : USize = /unsafe/eraseAction (/refl/bitCast USize raw)
-            U64 addr
-        null => null
-
-private tokenToOpaque = fun tok: U64 -> opt ptr 'C Opaque.
-    when tok == 0. return null
-    addr = /instr/castWrap USize tok
-    /unsafe/eraseAction (/refl/bitCast (opt ptr 'C Opaque) addr)
 
 ;;; Discharge `DynLibLoader RM` against real OS dynamic loading (`/host/dlOpen`, `/host/dlSym`, `/host/dlClose`, `/host/dlError`).
 public runHostDynLibLoader = fun
@@ -232,6 +205,7 @@ public runHostDynLibLoader = fun
 ;;; Subprocess CLI compiler adapter discharging `SharedLibCompiler RM` via `tess build --target=native --emit=sharedlib`.
 public CliSharedLibCompiler = fun RM: Region -> Type.
     ByteBuf = /mem/ArrayList RM U8
+
     newtype struct {
         ;;; Path to the `tess` CLI executable.
         .tess_bin: ByteBuf = ByteBuf.empty
@@ -310,8 +284,10 @@ public CliSharedLibCompiler = fun RM: Region -> Type.
                     else
                         when cap.stderr.len > 0.
                             diag_out.appendSlice cap.stderr
+
                         when cap.stderr.len == 0 and cap.stdout.len > 0.
                             diag_out.appendSlice cap.stdout
+
                         false
 
 ;;; High-level outcome of polling or reloading a native shared-library host module.
@@ -335,6 +311,7 @@ public NativeReloadOutcome = enum [/attr/backing U8] {
 ;;; Structured event emitted for each reload attempt by `NativeReloader`.
 public NativeReloadEvent = fun RM: Region -> Type.
     ByteBuf = /mem/ArrayList RM U8
+
     newtype struct {
         ;;; Logical name of the native host module.
         .name: ByteBuf = ByteBuf.empty
@@ -386,6 +363,7 @@ public NativeModuleStats = struct {
 public NativeModuleDesc = fun RM: Region -> Type.
     ByteBuf = /mem/ArrayList RM U8
     PathList = /mem/ArrayList RM ByteBuf
+
     newtype struct {
         ;;; Logical module name (used to name `<cache_dir>/<name>_v<gen><ext>`).
         .name: ByteBuf = ByteBuf.empty
@@ -407,86 +385,13 @@ public NativeModuleDesc = fun RM: Region -> Type.
             self.name.deinit ()
             self.source_path.deinit ()
             i = local USize 0
+
             while i < self.dep_paths.len ().
                 (self.dep_paths.getPtr i catch unreachable).deinit ()
                 i <- i + 1
+
             self.dep_paths.deinit ()
             self.cache_dir.deinit ()
-
-private ResolvedNativeSyms = struct {
-    .abi_version: U64 = 0
-    .on_load: U64 = 0
-    .on_unload: U64 = 0
-    .on_reload: U64 = 0
-    .export_state: U64 = 0
-    .step: U64 = 0
-}
-
-private NativeModuleEntry = fun RM: Region -> Type.
-    ByteBuf = /mem/ArrayList RM U8
-    PathList = /mem/ArrayList RM ByteBuf
-    MtimeList = /mem/ArrayList RM I128
-    newtype struct {
-        .name: ByteBuf = ByteBuf.empty
-        .source_path: ByteBuf = ByteBuf.empty
-        .dep_paths: PathList = PathList.empty
-        .cache_dir: ByteBuf = ByteBuf.empty
-        .symbols: NativeSymbolNames = NativeSymbolNames{}
-        .current_lib_path: ByteBuf = ByteBuf.empty
-        .lib_handle: U64 = 0
-        .resolved: ResolvedNativeSyms = ResolvedNativeSyms{}
-        .last_src_mtime: I128 = 0
-        .last_dep_mtimes: MtimeList = MtimeList.empty
-        .pending_rebuild: Bool = false
-        .last_change_ns: I128 = 0
-        .generation: U64 = 0
-        .next_version_seq: U64 = 0
-        .rebuild_count: U32 = 0
-        .fail_count: U32 = 0
-        .last_error: ByteBuf = ByteBuf.empty
-        .active: Bool = true
-    } with
-        deinit = fun self: ptr $Rs Self -> () with [
-            /mem/ReadWrite Rs
-            /mem/ReadWrite RM
-            /mem/Alloc RM
-        ].
-            self.name.deinit ()
-            self.source_path.deinit ()
-            i = local USize 0
-            while i < self.dep_paths.len ().
-                (self.dep_paths.getPtr i catch unreachable).deinit ()
-                i <- i + 1
-            self.dep_paths.deinit ()
-            self.cache_dir.deinit ()
-            self.current_lib_path.deinit ()
-            self.last_dep_mtimes.deinit ()
-            self.last_error.deinit ()
-
-private resolveAllSymbols = fun
-    RM: Region
-    handle: U64
-    names: NativeSymbolNames
--> ResolvedNativeSyms with [/mem/ReadWrite RM, /mem/Alloc RM, DynLibLoader RM, /ctrl/Err].
-    lookup = fun sym: str 'Constant -> U64 with [
-        /mem/ReadWrite RM
-        /mem/Alloc RM
-        DynLibLoader RM
-        /ctrl/Err
-    ].
-        when sym.len == 0. return 0
-        b = local dupBytes RM sym
-        defer b.deinit ()
-        (DynLibLoader RM).dlSym handle (b.slice ()) orelse U64 0
-
-    ResolvedNativeSyms{
-        .abi_version = lookup names.abi_version
-        .on_load = lookup names.on_load
-        .on_unload = lookup names.on_unload
-        .on_reload = lookup names.on_reload
-        .export_state = lookup names.export_state
-        .step = lookup names.step
-    }
 
 ;;; Versioned `--emit=sharedlib` native host module reloader managing `dlopen`/`LoadLibrary` swaps
 ;;; and state handoff against a `PersistentShell RM`.
@@ -519,19 +424,12 @@ public NativeReloader = fun RM: Region -> Type.
             /mem/Alloc RM
         ].
             i = local USize 0
+
             while i < self.entries.len ().
                 (self.entries.getPtr i catch unreachable).deinit ()
                 i <- i + 1
-            self.entries.deinit ()
 
-        private findSlot = fun self: ptr $Rs Self, name: str $Rn -> opt USize
-            with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
-                i = local USize 0
-                while i < self.entries.len ().
-                    ep = self.entries.getPtr i catch unreachable
-                    when ep.active, /str/eql (ep.name.slice ()) name. return i
-                    i <- i + 1
-                null
+            self.entries.deinit ()
 
         ;;; Compile, ABI-check, `dlOpen`, and invoke `on_load` for a new native host module (takes ownership of `desc_in`).
         loadModule = fun
@@ -561,10 +459,13 @@ public NativeReloader = fun RM: Region -> Type.
 
             diag = /mem/create RM (/mem/ArrayList RM U8)
             diag.* <- (/mem/ArrayList RM U8).empty
+
             defer do
                 diag.deinit ()
                 /mem/destroy diag
+
             ok_c = (SharedLibCompiler RM).compileSharedLib (desc.source_path.slice ()) (lib_path.slice ()) diag
+
             unless ok_c.
                 /ctrl/fail 'NativeCompileFailed "failed to compile native sharedlib module"
 
@@ -574,24 +475,31 @@ public NativeReloader = fun RM: Region -> Type.
                 where
                     /ctrl/Err => fun _: /ctrl/Error -> (). ()
                 /ctrl/fail 'DynLibLoadFailed "failed to dlopen compiled native sharedlib module"
+
             opened = local true
+
             unwind defer when opened.
                 _ = (DynLibLoader RM).dlClose h
 
             syms = resolveAllSymbols RM h desc.symbols
+
             when syms.abi_version != 0.
                 ver = (DynLibLoader RM).callAbiVersion syms.abi_version
+
                 when ver != self.config.expected_abi_version.
                     /ctrl/fail 'NativeAbiMismatch "native sharedlib module ABI version mismatch"
 
             when syms.on_load != 0.
                 rc = (DynLibLoader RM).callLifecycle syms.on_load (shell.callbackShellPtr ())
+
                 when rc != 0.
                     /ctrl/fail 'NativeInitFailed "native sharedlib module on_load returned non-zero status"
 
             dep_mtimes = local (/mem/ArrayList RM I128).empty
             unwind defer dep_mtimes.deinit ()
+
             di = local USize 0
+
             while di < desc.dep_paths.len ().
                 dp = (desc.dep_paths.getPtr di catch unreachable).slice ()
                 dep_mtimes.append (statMtimeOrZero RM dp)
@@ -599,6 +507,7 @@ public NativeReloader = fun RM: Region -> Type.
 
             src_mtime = statMtimeOrZero RM (desc.source_path.slice ())
             slot_idx = self.entries.len ()
+
             self.entries.append (NativeModuleEntry RM){
                 .name = desc.name
                 .source_path = desc.source_path
@@ -614,6 +523,7 @@ public NativeReloader = fun RM: Region -> Type.
                 .next_version_seq = 1
                 .active = true
             }
+
             transferred <- true
             opened <- false
             slot_idx
@@ -635,8 +545,10 @@ public NativeReloader = fun RM: Region -> Type.
         ].
             slot = self.findSlot name orelse /ctrl/fail 'NativeModuleNotFound "unknown native host module"
             ep = self.entries.getPtr slot catch unreachable
+
             when ep.lib_handle == 0 or ep.resolved.step == 0.
                 /ctrl/fail 'MissingSymbol "native host module does not export step symbol"
+
             (DynLibLoader RM).callStep ep.resolved.step (shell.callbackShellPtr ()) dt
 
         ;;; Dynamically resolve an arbitrary exported symbol from loaded native module `name`.
@@ -655,9 +567,12 @@ public NativeReloader = fun RM: Region -> Type.
         ].
             slot = self.findSlot name orelse return null
             ep = self.entries.getPtr slot catch unreachable
+
             when ep.lib_handle == 0. return null
+
             sb = local dupBytes RM symbol
             defer sb.deinit ()
+
             (DynLibLoader RM).dlSym ep.lib_handle (sb.slice ())
 
         ;;; Return reload statistics for native module `name`, or `null` if unknown.
@@ -665,6 +580,7 @@ public NativeReloader = fun RM: Region -> Type.
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 slot = self.findSlot name orelse return null
                 ep = self.entries.getPtr slot catch unreachable
+
                 NativeModuleStats{
                     .generation = ep.generation
                     .rebuild_count = ep.rebuild_count
@@ -683,165 +599,6 @@ public NativeReloader = fun RM: Region -> Type.
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
                 slot = self.findSlot name orelse return /mem/emptySlice RM U8
                 (self.entries.getPtr slot catch unreachable).last_error.slice ()
-
-        private executeReloadForSlot = fun
-            self: ptr $Rs Self
-            shell: ptr $Rsh (PersistentShell RM)
-            slot: USize
-        -> NativeReloadEvent RM with [
-            /mem/ReadWrite Rs
-            /mem/ReadWrite Rsh
-            /mem/ReadWrite RM
-            /mem/Alloc RM
-            /fs/FsRead RM
-            /fs/FsWrite RM
-            DynLibLoader RM
-            SharedLibCompiler RM
-            /ctrl/Err
-        ].
-            ep = self.entries.getPtr slot catch unreachable
-            mod_name = local dupBytes RM (ep.name.slice ())
-            defer mod_name.deinit ()
-
-            ;; Always advance version sequence so failed attempts never collide with OS/Windows file locks.
-            ep.next_version_seq <- ep.next_version_seq + 1
-            cand_ver = ep.next_version_seq
-            new_lib_path = local buildVersionedLibPath RM (ep.cache_dir.slice ()) (mod_name.slice ()) cand_ver self.config.lib_ext
-            path_transferred = local false
-            defer unless path_transferred. new_lib_path.deinit ()
-
-            ev = local (NativeReloadEvent RM){
-                .name = dupBytes RM (mod_name.slice ())
-                .outcome = .unchanged
-                .generation = ep.generation
-                .lib_path = dupBytes RM (new_lib_path.slice ())
-            }
-            unwind defer ev.deinit ()
-
-            ;; Compile new versioned `.so`/`.dylib`/`.dll`.
-            diag = /mem/create RM (/mem/ArrayList RM U8)
-            diag.* <- (/mem/ArrayList RM U8).empty
-            defer do
-                diag.deinit ()
-                /mem/destroy diag
-            ok_c = (SharedLibCompiler RM).compileSharedLib (ep.source_path.slice ()) (new_lib_path.slice ()) diag
-            unless ok_c.
-                ep.fail_count <- ep.fail_count + 1
-                ep.last_error.clear ()
-                if diag.len () > 0.
-                    ep.last_error.appendSlice (diag.slice ())
-                else
-                    ep.last_error.appendSlice "native sharedlib compilation failed"
-                ev.outcome <- .compile_failed
-                ev.detail.appendSlice (ep.last_error.slice ())
-                do
-                    /fs/remove RM (new_lib_path.slice ())
-                where
-                    /ctrl/Err => fun _: /ctrl/Error -> (). ()
-                return ev
-
-            ;; Open the newly compiled versioned library while the previous version stays live.
-            new_h_opt = (DynLibLoader RM).dlOpen (new_lib_path.slice ())
-            new_h = match new_h_opt.
-                val h => h
-                null => do
-                    ep.fail_count <- ep.fail_count + 1
-                    ep.last_error.clear ()
-                    (DynLibLoader RM).dlLastError @ep.last_error
-                    when ep.last_error.len () == 0.
-                        ep.last_error.appendSlice "dlOpen failed for reloaded native sharedlib"
-                    ev.outcome <- .load_failed
-                    ev.detail.appendSlice (ep.last_error.slice ())
-                    do
-                        /fs/remove RM (new_lib_path.slice ())
-                    where
-                        /ctrl/Err => fun _: /ctrl/Error -> (). ()
-                    return ev
-
-            new_syms = resolveAllSymbols RM new_h ep.symbols
-
-            ;; Verify ABI version before touching the currently running library.
-            when new_syms.abi_version != 0.
-                ver = (DynLibLoader RM).callAbiVersion new_syms.abi_version
-                when ver != self.config.expected_abi_version.
-                    _ = (DynLibLoader RM).dlClose new_h
-                    ep.fail_count <- ep.fail_count + 1
-                    ep.last_error.clear ()
-                    ep.last_error.appendSlice "reloaded native sharedlib ABI version mismatch"
-                    ev.outcome <- .abi_mismatch
-                    ev.detail.appendSlice (ep.last_error.slice ())
-                    when self.config.cleanup_old_files.
-                        do
-                            /fs/remove RM (new_lib_path.slice ())
-                        where
-                            /ctrl/Err => fun _: /ctrl/Error -> (). ()
-                    return ev
-
-            ;; Export state from outgoing generation and invoke `on_unload`.
-            shell_ptr = shell.callbackShellPtr ()
-            shell.state_handoff.clear ()
-            handoff_box = /mem/create RM (/mem/ArrayList RM U8)
-            handoff_box.* <- (/mem/ArrayList RM U8).empty
-            defer do
-                handoff_box.deinit ()
-                /mem/destroy handoff_box
-            old_h = ep.lib_handle
-            old_syms = ep.resolved
-            when old_h != 0.
-                when old_syms.export_state != 0.
-                    _ = (DynLibLoader RM).callExportState old_syms.export_state shell_ptr handoff_box shell.handoff_cap
-                    when handoff_box.len () > 0.
-                        shell.state_handoff.appendSlice (handoff_box.slice ())
-                when old_syms.on_unload != 0.
-                    do
-                        _ = (DynLibLoader RM).callLifecycle old_syms.on_unload shell_ptr
-                    where
-                        /ctrl/Err => fun _: /ctrl/Error -> (). ()
-
-            ;; Initialize incoming generation (`on_reload` with handed-off state, falling back to `on_load`).
-            init_rc = local I32 0
-            if new_syms.on_reload != 0.
-                init_rc <- (DynLibLoader RM).callOnReload new_syms.on_reload shell_ptr (shell.state_handoff.slice ())
-            else when new_syms.on_load != 0.
-                init_rc <- (DynLibLoader RM).callLifecycle new_syms.on_load shell_ptr
-
-            when init_rc != 0.
-                _ = (DynLibLoader RM).dlClose new_h
-                ep.fail_count <- ep.fail_count + 1
-                ep.last_error.clear ()
-                ep.last_error.appendSlice "reloaded native sharedlib on_reload returned non-zero status"
-                ev.outcome <- .init_failed
-                ev.detail.appendSlice (ep.last_error.slice ())
-                when self.config.cleanup_old_files.
-                    do
-                        /fs/remove RM (new_lib_path.slice ())
-                    where
-                        /ctrl/Err => fun _: /ctrl/Error -> (). ()
-                return ev
-
-            ;; Commit atomic swap, close old handle, and clean up superseded versioned file.
-            old_path = local ep.current_lib_path
-            defer old_path.deinit ()
-            ep.current_lib_path <- new_lib_path
-            path_transferred <- true
-            ep.lib_handle <- new_h
-            ep.resolved <- new_syms
-            ep.generation <- ep.generation + 1
-            ep.rebuild_count <- ep.rebuild_count + 1
-            ep.last_error.clear ()
-            shell.generation <- shell.generation + 1
-
-            when old_h != 0.
-                _ = (DynLibLoader RM).dlClose old_h
-            when self.config.cleanup_old_files and old_path.len () > 0.
-                do
-                    /fs/remove RM (old_path.slice ())
-                where
-                    /ctrl/Err => fun _: /ctrl/Error -> (). ()
-
-            ev.outcome <- .reloaded
-            ev.generation <- ep.generation
-            ev
 
         ;;; Force an immediate reload of native module `name` regardless of poll interval or mtime.
         reloadModuleNow = fun
@@ -882,33 +639,42 @@ public NativeReloader = fun RM: Region -> Type.
             /ctrl/Err
         ].
             now = /time/now ()
+
             when self.poll_initialized.
                 elapsed = now.since self.last_poll
+
                 when elapsed.asNs () < self.config.poll_interval.asNs ().
                     return 0
+
             self.last_poll <- now
             self.poll_initialized <- true
 
             reloaded = local U32 0
             n = self.entries.len ()
             i = local USize 0
+
             while i < n.
                 ep = self.entries.getPtr i catch unreachable
+
                 when ep.active.
                     changed = local false
                     cur_src = statMtimeOrZero RM (ep.source_path.slice ())
+
                     when cur_src != ep.last_src_mtime.
                         ep.last_src_mtime <- cur_src
                         changed <- true
 
                     di = local USize 0
+
                     while di < ep.dep_paths.len ().
                         dp = (ep.dep_paths.getPtr di catch unreachable).slice ()
                         cur_d = statMtimeOrZero RM dp
                         prev_d = ep.last_dep_mtimes.get di catch unreachable
+
                         when cur_d != prev_d.
                             ep.last_dep_mtimes[di] <- cur_d
                             changed <- true
+
                         di <- di + 1
 
                     when changed.
@@ -917,6 +683,7 @@ public NativeReloader = fun RM: Region -> Type.
 
                     when ep.pending_rebuild.
                         quiet_ns = now.asNs () - ep.last_change_ns
+
                         if quiet_ns < self.config.debounce_window.asNs ().
                             ev_d = (NativeReloadEvent RM){
                                 .name = dupBytes RM (ep.name.slice ())
@@ -924,14 +691,19 @@ public NativeReloader = fun RM: Region -> Type.
                                 .generation = ep.generation
                                 .lib_path = dupBytes RM (ep.current_lib_path.slice ())
                             }
+
                             events_out.append ev_d
                         else
                             ep.pending_rebuild <- false
                             ev = self.executeReloadForSlot shell i
+
                             when ev.outcome == .reloaded.
                                 reloaded <- reloaded + 1
+
                             events_out.append ev
+
                 i <- i + 1
+
             reloaded
 
         ;;; Cleanly invoke `on_unload`, close the OS handle, and remove the versioned library for `name`.
@@ -951,19 +723,23 @@ public NativeReloader = fun RM: Region -> Type.
         ].
             slot = self.findSlot name orelse return false
             ep = self.entries.getPtr slot catch unreachable
+
             when ep.lib_handle != 0.
                 when ep.resolved.on_unload != 0.
                     do
                         _ = (DynLibLoader RM).callLifecycle ep.resolved.on_unload (shell.callbackShellPtr ())
                     where
                         /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
                 _ = (DynLibLoader RM).dlClose ep.lib_handle
                 ep.lib_handle <- 0
+
             when self.config.cleanup_old_files and ep.current_lib_path.len () > 0.
                 do
                     /fs/remove RM (ep.current_lib_path.slice ())
                 where
                     /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
             ep.active <- false
             true
 
@@ -982,12 +758,335 @@ public NativeReloader = fun RM: Region -> Type.
         ].
             unloaded = local USize 0
             i = local self.entries.len ()
+
             while i > 0.
                 i <- i - 1
                 ep = self.entries.getPtr i catch unreachable
+
                 when ep.active.
                     nm = local dupBytes RM (ep.name.slice ())
                     defer nm.deinit ()
+
                     when self.unloadModule shell (nm.slice ()).
                         unloaded <- unloaded + 1
+
             unloaded
+
+        private findSlot = fun self: ptr $Rs Self, name: str $Rn -> opt USize
+            with [/mem/Read Rs, /mem/Read Rn, /mem/Read RM].
+                i = local USize 0
+
+                while i < self.entries.len ().
+                    ep = self.entries.getPtr i catch unreachable
+
+                    when ep.active, /str/eql (ep.name.slice ()) name. return i
+
+                    i <- i + 1
+
+                null
+
+        private executeReloadForSlot = fun
+            self: ptr $Rs Self
+            shell: ptr $Rsh (PersistentShell RM)
+            slot: USize
+        -> NativeReloadEvent RM with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite Rsh
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+            /fs/FsRead RM
+            /fs/FsWrite RM
+            DynLibLoader RM
+            SharedLibCompiler RM
+            /ctrl/Err
+        ].
+            ep = self.entries.getPtr slot catch unreachable
+            mod_name = local dupBytes RM (ep.name.slice ())
+            defer mod_name.deinit ()
+
+            ;; Always advance version sequence so failed attempts never collide with OS/Windows file locks.
+            ep.next_version_seq <- ep.next_version_seq + 1
+            cand_ver = ep.next_version_seq
+            new_lib_path = local buildVersionedLibPath RM (ep.cache_dir.slice ()) (mod_name.slice ()) cand_ver self.config.lib_ext
+            path_transferred = local false
+            defer unless path_transferred. new_lib_path.deinit ()
+
+            ev = local (NativeReloadEvent RM){
+                .name = dupBytes RM (mod_name.slice ())
+                .outcome = .unchanged
+                .generation = ep.generation
+                .lib_path = dupBytes RM (new_lib_path.slice ())
+            }
+            unwind defer ev.deinit ()
+
+            ;; Compile new versioned `.so`/`.dylib`/`.dll`.
+            diag = /mem/create RM (/mem/ArrayList RM U8)
+            diag.* <- (/mem/ArrayList RM U8).empty
+
+            defer do
+                diag.deinit ()
+                /mem/destroy diag
+
+            ok_c = (SharedLibCompiler RM).compileSharedLib (ep.source_path.slice ()) (new_lib_path.slice ()) diag
+
+            unless ok_c.
+                ep.fail_count <- ep.fail_count + 1
+                ep.last_error.clear ()
+
+                if diag.len () > 0.
+                    ep.last_error.appendSlice (diag.slice ())
+                else
+                    ep.last_error.appendSlice "native sharedlib compilation failed"
+
+                ev.outcome <- .compile_failed
+                ev.detail.appendSlice (ep.last_error.slice ())
+
+                do
+                    /fs/remove RM (new_lib_path.slice ())
+                where
+                    /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+                return ev
+
+            ;; Open the newly compiled versioned library while the previous version stays live.
+            new_h_opt = (DynLibLoader RM).dlOpen (new_lib_path.slice ())
+
+            new_h = match new_h_opt.
+                val h => h
+
+                null => do
+                    ep.fail_count <- ep.fail_count + 1
+                    ep.last_error.clear ()
+                    (DynLibLoader RM).dlLastError @ep.last_error
+                    when ep.last_error.len () == 0.
+                        ep.last_error.appendSlice "dlOpen failed for reloaded native sharedlib"
+                    ev.outcome <- .load_failed
+                    ev.detail.appendSlice (ep.last_error.slice ())
+                    do
+                        /fs/remove RM (new_lib_path.slice ())
+                    where
+                        /ctrl/Err => fun _: /ctrl/Error -> (). ()
+                    return ev
+
+            new_syms = resolveAllSymbols RM new_h ep.symbols
+
+            ;; Verify ABI version before touching the currently running library.
+            when new_syms.abi_version != 0.
+                ver = (DynLibLoader RM).callAbiVersion new_syms.abi_version
+
+                when ver != self.config.expected_abi_version.
+                    _ = (DynLibLoader RM).dlClose new_h
+                    ep.fail_count <- ep.fail_count + 1
+                    ep.last_error.clear ()
+                    ep.last_error.appendSlice "reloaded native sharedlib ABI version mismatch"
+                    ev.outcome <- .abi_mismatch
+                    ev.detail.appendSlice (ep.last_error.slice ())
+
+                    when self.config.cleanup_old_files.
+                        do
+                            /fs/remove RM (new_lib_path.slice ())
+                        where
+                            /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+                    return ev
+
+            ;; Export state from outgoing generation and invoke `on_unload`.
+            shell_ptr = shell.callbackShellPtr ()
+            shell.state_handoff.clear ()
+            handoff_box = /mem/create RM (/mem/ArrayList RM U8)
+            handoff_box.* <- (/mem/ArrayList RM U8).empty
+
+            defer do
+                handoff_box.deinit ()
+                /mem/destroy handoff_box
+
+            old_h = ep.lib_handle
+            old_syms = ep.resolved
+
+            when old_h != 0.
+                when old_syms.export_state != 0.
+                    _ = (DynLibLoader RM).callExportState old_syms.export_state shell_ptr handoff_box shell.handoff_cap
+
+                    when handoff_box.len () > 0.
+                        shell.state_handoff.appendSlice (handoff_box.slice ())
+
+                when old_syms.on_unload != 0.
+                    do
+                        _ = (DynLibLoader RM).callLifecycle old_syms.on_unload shell_ptr
+                    where
+                        /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+            ;; Initialize incoming generation (`on_reload` with handed-off state, falling back to `on_load`).
+            init_rc = local I32 0
+
+            if new_syms.on_reload != 0.
+                init_rc <- (DynLibLoader RM).callOnReload new_syms.on_reload shell_ptr (shell.state_handoff.slice ())
+            else when new_syms.on_load != 0.
+                init_rc <- (DynLibLoader RM).callLifecycle new_syms.on_load shell_ptr
+
+            when init_rc != 0.
+                _ = (DynLibLoader RM).dlClose new_h
+                ep.fail_count <- ep.fail_count + 1
+                ep.last_error.clear ()
+                ep.last_error.appendSlice "reloaded native sharedlib on_reload returned non-zero status"
+                ev.outcome <- .init_failed
+                ev.detail.appendSlice (ep.last_error.slice ())
+
+                when self.config.cleanup_old_files.
+                    do
+                        /fs/remove RM (new_lib_path.slice ())
+                    where
+                        /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+                return ev
+
+            ;; Commit atomic swap, close old handle, and clean up superseded versioned file.
+            old_path = local ep.current_lib_path
+            defer old_path.deinit ()
+
+            ep.current_lib_path <- new_lib_path
+            path_transferred <- true
+            ep.lib_handle <- new_h
+            ep.resolved <- new_syms
+            ep.generation <- ep.generation + 1
+            ep.rebuild_count <- ep.rebuild_count + 1
+            ep.last_error.clear ()
+            shell.generation <- shell.generation + 1
+
+            when old_h != 0.
+                _ = (DynLibLoader RM).dlClose old_h
+
+            when self.config.cleanup_old_files and old_path.len () > 0.
+                do
+                    /fs/remove RM (old_path.slice ())
+                where
+                    /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+            ev.outcome <- .reloaded
+            ev.generation <- ep.generation
+            ev
+
+private dupBytes = fun
+    R: Region
+    src: str $Rs
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    (/mem/ArrayList R U8).fromSlice src
+
+private statMtimeOrZero = fun R: Region, path: str $Rs -> I128
+    with [/mem/Read Rs, /fs/FsRead R].
+        when path.len == 0. return 0
+
+        do
+            /fs/mtimeNs R path
+        where
+            /ctrl/Err => fun _: /ctrl/Error -> I128. 0
+
+private CAbiVersionFn = ptr 'Constant (fun -> U32 with [/host/Interop])
+private CLifecycleFn = ptr 'Constant (fun opt ptr 'C Opaque -> I32 with [/host/Interop])
+
+private COnReloadFn = ptr 'Constant (fun opt ptr 'C Opaque, opt ptr 'C buffer U8, USize -> I32 with [
+    /host/Interop
+])
+
+private CExportStateFn = ptr 'Constant (fun opt ptr 'C Opaque, opt ptr 'C buffer U8, USize, opt ptr 'C USize -> I32 with [
+    /host/Interop
+])
+
+private CStepFn = ptr 'Constant (fun opt ptr 'C Opaque, F32 -> I32 with [/host/Interop])
+
+private ptrToToken = fun p: opt ptr 'C Opaque -> opt U64.
+    match p.
+        val raw => do
+            addr : USize = /unsafe/eraseAction (/refl/bitCast USize raw)
+            U64 addr
+
+        null => null
+
+private tokenToOpaque = fun tok: U64 -> opt ptr 'C Opaque.
+    when tok == 0. return null
+
+    addr = /instr/castWrap USize tok
+    /unsafe/eraseAction (/refl/bitCast (opt ptr 'C Opaque) addr)
+
+private ResolvedNativeSyms = struct {
+    .abi_version: U64 = 0
+    .on_load: U64 = 0
+    .on_unload: U64 = 0
+    .on_reload: U64 = 0
+    .export_state: U64 = 0
+    .step: U64 = 0
+}
+
+private NativeModuleEntry = fun RM: Region -> Type.
+    ByteBuf = /mem/ArrayList RM U8
+    PathList = /mem/ArrayList RM ByteBuf
+    MtimeList = /mem/ArrayList RM I128
+
+    newtype struct {
+        .name: ByteBuf = ByteBuf.empty
+        .source_path: ByteBuf = ByteBuf.empty
+        .dep_paths: PathList = PathList.empty
+        .cache_dir: ByteBuf = ByteBuf.empty
+        .symbols: NativeSymbolNames = NativeSymbolNames{}
+        .current_lib_path: ByteBuf = ByteBuf.empty
+        .lib_handle: U64 = 0
+        .resolved: ResolvedNativeSyms = ResolvedNativeSyms{}
+        .last_src_mtime: I128 = 0
+        .last_dep_mtimes: MtimeList = MtimeList.empty
+        .pending_rebuild: Bool = false
+        .last_change_ns: I128 = 0
+        .generation: U64 = 0
+        .next_version_seq: U64 = 0
+        .rebuild_count: U32 = 0
+        .fail_count: U32 = 0
+        .last_error: ByteBuf = ByteBuf.empty
+        .active: Bool = true
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite RM
+            /mem/Alloc RM
+        ].
+            self.name.deinit ()
+            self.source_path.deinit ()
+            i = local USize 0
+
+            while i < self.dep_paths.len ().
+                (self.dep_paths.getPtr i catch unreachable).deinit ()
+                i <- i + 1
+
+            self.dep_paths.deinit ()
+            self.cache_dir.deinit ()
+            self.current_lib_path.deinit ()
+            self.last_dep_mtimes.deinit ()
+            self.last_error.deinit ()
+
+private resolveAllSymbols = fun
+    RM: Region
+    handle: U64
+    names: NativeSymbolNames
+-> ResolvedNativeSyms with [/mem/ReadWrite RM, /mem/Alloc RM, DynLibLoader RM, /ctrl/Err].
+    lookup = fun sym: str 'Constant -> U64 with [
+        /mem/ReadWrite RM
+        /mem/Alloc RM
+        DynLibLoader RM
+        /ctrl/Err
+    ].
+        when sym.len == 0. return 0
+
+        b = local dupBytes RM sym
+        defer b.deinit ()
+
+        (DynLibLoader RM).dlSym handle (b.slice ()) orelse U64 0
+
+    ResolvedNativeSyms{
+        .abi_version = lookup names.abi_version
+        .on_load = lookup names.on_load
+        .on_unload = lookup names.on_unload
+        .on_reload = lookup names.on_reload
+        .export_state = lookup names.export_state
+        .step = lookup names.step
+    }
+
+ecs = ~/ecs
+asset = ~/asset

@@ -1,22 +1,18 @@
 ;;; Compiler-lowered boundary effect (`"grout.image"`), `ImageStore` handler, and
 ;;; end-to-end `/grout/gfx` mipmap upload helpers.
 
-it = ~/image/types
-mip = ~/image/mipmap
-store = ~/image/store
-gfx = ~/gfx
-asset = ~/asset
-
 ;;; Compiler-lowered boundary effect (`"grout.image"`) enabling Wasm mods to offload image
 ;;; decoding, mipmap generation, encoding, and host custom codecs to the host `ImageStore`.
 public GroutImage = effect [/attr/abi "grout.image"].
     ;;; Auto-detect and decode encoded image bytes into a host `ImageId` (`invalid` on error).
     decodeAuto : fun bytes: str $R -> it/ImageId with [/mem/Read R]
+
     ;;; Explicitly decode `bytes` using host codec `format_name`, returning `ImageId` (`invalid` on error).
     decodeAs : fun format_name: str $Rf, bytes: str $Rb -> it/ImageId with [
         /mem/Read Rf
         /mem/Read Rb
     ]
+
     ;;; Generate a full mipmap chain in place on host image `id` using `filter`.
     generateMipmaps : fun id: it/ImageId, filter: it/MipFilter -> Bool
     ;;; Encode host image `id` using `format_name` and `quality` (`1..=100`), returning encoded byte length (`0` on error).
@@ -51,6 +47,7 @@ public GroutImage = effect [/attr/abi "grout.image"].
 ;;; Map `(PixelFormat, ColorSpace)` to a portable `/grout/gfx/TextureFormat`, or `null` if conversion is needed.
 public pixelFormatToGfx = fun fmt: it/PixelFormat, cs: it/ColorSpace -> opt gfx/TextureFormat.
     is_srgb = cs == .srgb
+
     match fmt.
         .r8_unorm => .r8_unorm
         .rg8_unorm => .rg8_unorm
@@ -91,6 +88,7 @@ public uploadImageToGfx = fun
     /ctrl/Err
 ].
     /ctrl/assert 'InvalidImage (img.isValid ()). "cannot upload empty image to GroutGfx"
+
     match pixelFormatToGfx img.format img.color_space.
         val gfx_fmt => do
             tex = gfx/GroutGfx.createTexture gfx/TextureDesc{
@@ -107,6 +105,7 @@ public uploadImageToGfx = fun
                 gfx/GroutGfx.writeTextureMip tex lvl ml.width ml.height ml.row_stride sl
                 lvl <- lvl + 1
             tex
+
         null => do
             when img.isCompressed ().
                 /ctrl/fail 'UnsupportedFormat "compressed PixelFormat has no portable GroutGfx TextureFormat mapping"
@@ -148,6 +147,7 @@ public uploadHostImageToGfx = fun
     cs = GroutImage.colorSpace id
 
     is_rgb8 = fmt == .rgb8_unorm
+
     gfx_fmt: gfx/TextureFormat = if is_rgb8.
         if cs == .srgb. .rgba8_srgb else .rgba8_unorm
     else
@@ -163,34 +163,42 @@ public uploadHostImageToGfx = fun
 
     buf = local (/mem/ArrayList R U8).empty
     defer buf.deinit ()
+
     rgba_buf = local (/mem/ArrayList R U8).empty
     defer rgba_buf.deinit ()
 
     lvl = local U32 0
+
     while lvl < levels.
         mw = GroutImage.mipWidth id lvl
         mh = GroutImage.mipHeight id lvl
         blen = USize (GroutImage.mipByteLen id lvl)
         bpr = GroutImage.mipRowStride id lvl
+
         when blen > 0.
             buf.resizeFill blen 0
             got = USize (GroutImage.readMipBytes id lvl (buf.slice ()))
+
             if is_rgb8.
                 px_cnt = USize mw * USize mh
                 rgba_buf.resizeFill (px_cnt * 4) 255
                 src_s = buf.slice ()
                 dst_s = rgba_buf.slice ()
                 pi = local USize 0
+
                 while pi < px_cnt and pi * 3 + 2 < got.
                     dst_s[pi * 4] <- src_s[pi * 3]
                     dst_s[pi * 4 + 1] <- src_s[pi * 3 + 1]
                     dst_s[pi * 4 + 2] <- src_s[pi * 3 + 2]
                     dst_s[pi * 4 + 3] <- 255
                     pi <- pi + 1
+
                 gfx/GroutGfx.writeTextureMip tex lvl mw mh (mw * 4) (rgba_buf.slice ())
             else
                 gfx/GroutGfx.writeTextureMip tex lvl mw mh bpr (buf.slice ())[0 ..< got]
+
         lvl <- lvl + 1
+
     tex
 
 ;;; Discharge `GroutImage` directly against a freestanding `ImageStore Rm` (zero `/host/Interop`).
@@ -260,3 +268,9 @@ public runWithImageStore = fun
             /instr/castWrap U32 n
         GroutImage.unload id => do
             _ = st.unload id
+
+it = ~/image/types
+mip = ~/image/mipmap
+store = ~/image/store
+gfx = ~/gfx
+asset = ~/asset

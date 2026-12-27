@@ -6,9 +6,6 @@
 ;;; - Headless `GLFW_PLATFORM_NULL` initialization, window creation, `runGlfwWindow` (`GroutWindow` +
 ;;;   `GroutInput`), Host `MetaWorld` sync, and clean teardown (passes in both headless CI and desktops).
 
-ecs = ~/ecs
-win = ~/window
-
 public main = fun -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
     /c/c_allocator.run fun -> () with [
         /mem/ReadWrite 'C
@@ -27,19 +24,23 @@ private runGlfwSmoke = fun -> () with [
     /ctrl/Err
 ].
     ver = win/GlfwRuntime.version ()
+
     /ctrl/assert 'GlfwVersionMismatch (ver.major == 3 and ver.minor == 4 and ver.rev == 0).
         "expected vendored GLFW 3.4.0"
+
     /ctrl/assert 'GlfwPlatformMissing (win/GlfwRuntime.platformSupported .null_headless).
         "vendored GLFW must support GLFW_PLATFORM_NULL"
 
     when /host/os () == .linux.
         /ctrl/assert 'GlfwPlatformMissing (win/GlfwRuntime.platformSupported .x11).
             "vendored Linux GLFW must compile X11 runtime dlopen backend"
+
         /ctrl/assert 'GlfwPlatformMissing (win/GlfwRuntime.platformSupported .wayland).
             "vendored Linux GLFW must compile Wayland runtime dlopen backend"
 
     rt = local win/GlfwRuntime.initWithPlatform .null_headless
     defer rt.deinit ()
+
     /ctrl/assert 'GlfwPlatformMismatch (rt.activePlatform () == .null_headless).
         "expected active platform to be .null_headless"
 
@@ -50,38 +51,54 @@ private runGlfwSmoke = fun -> () with [
         .flags = win/WindowFlags{ .visible = false }
         .platform = .null_headless
     }
+
     gw = local win/GlfwWindow.create cfg
     defer gw.destroy ()
+
     /ctrl/assert 'GlfwHandleNull (gw.nativeHandleU64 () != 0).
         "expected non-zero GLFWwindow native handle"
 
     ws = local win/WindowState.fromConfig cfg
+
     win/runGlfwWindow @gw @ws fun.
         w = win/GroutWindow.width ()
         h = win/GroutWindow.height ()
+
         /ctrl/assert 'GlfwSizeMismatch (w == 640 and h == 360).
             "expected 640x360 GLFW null window dimensions"
+
         win/GroutWindow.setTitle "Grout GLFW Renamed"
         win/GroutWindow.pollEvents ()
+
         /ctrl/assert 'GlfwShouldNotClose (not win/GroutWindow.shouldClose ()).
             "window should not be marked closed initially"
+
         win/GroutWindow.requestClose ()
+
         /ctrl/assert 'GlfwShouldClose (win/GroutWindow.shouldClose ()).
             "requestClose must set GLFW window close flag"
 
     /ctrl/assert 'GlfwTitleSync (ws.title.eqlSlice "Grout GLFW Renamed").
         "WindowState title did not sync"
+
     /ctrl/assert 'GlfwPollCount (ws.poll_count == 1).
         "WindowState poll_count expected 1"
 
     meta = local (ecs/MetaWorld 'C).init ()
     defer (meta.deinit () catch ())
+
     we = meta.spawnWindow (ws.toMetaWindowHandle ()) null
     gw.syncMetaWorld @ws @meta we
     mw = meta.worldPtr ()
     wh = mw.get we meta.handles.window_handle orelse /ctrl/fail 'MissingWindow "missing WindowHandle"
+
     /ctrl/assert 'MetaWidthMismatch (wh.width == 640 and wh.height == 360).
         "MetaWorld WindowHandle dimensions mismatch"
+
     /ctrl/assert 'MetaHandleMismatch (wh.native_handle == gw.nativeHandleU64 ()).
         "MetaWorld WindowHandle native_handle mismatch"
+
     /io/stdout.println "GLFW_SMOKE_OK"
+
+ecs = ~/ecs
+win = ~/window

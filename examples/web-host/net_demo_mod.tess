@@ -1,14 +1,6 @@
 ;;; Portable Layer 2 Wasm32 networking demo mod exercising the `"grout.net"` capability
 ;;; (async HTTP `GET`, WebSocket echo, and reliable/unreliable UDP game channel calls).
 
-GNet = ~/net
-
-private mod_req_id = shared U32 0
-private mod_ws_id = shared U32 0
-private mod_peer_id = shared U32 0
-private mod_last_status = shared U32 0
-private mod_last_body_len = shared U32 0
-
 ;;; Start an asynchronous HTTP `GET /api/ping` request via `"grout.net"`.
 public net_start_ping = fun -> U32 with [
     GNet/GroutNet
@@ -25,9 +17,11 @@ public net_poll_ping = fun -> I32 with [
 ].
     rid = GNet/HttpReqId mod_req_id
     st = GNet/GroutNet.httpPoll rid
+
     when st == 1.
         mod_last_status <- GNet/GroutNet.httpStatus rid
         mod_last_body_len <- GNet/GroutNet.httpBodyLen rid
+
     st
 
 ;;; Return the HTTP status code of the last completed ping request.
@@ -69,3 +63,11 @@ public net_udp_send_ping = fun -> U32 with [
     /mem/Read 'Shared
 ].
     if GNet/sendChannel (GNet/PeerId mod_peer_id) 0 .reliable_ordered "ping". 1 else 0
+
+private mod_req_id = shared U32 0
+private mod_ws_id = shared U32 0
+private mod_peer_id = shared U32 0
+private mod_last_status = shared U32 0
+private mod_last_body_len = shared U32 0
+
+GNet = ~/net

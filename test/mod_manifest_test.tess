@@ -3,10 +3,7 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-mod = ~/mod
-
 private embedded_manifest : ptr 'Constant mod/ModManifestData = /comptime/embedAsset "fixtures/sample_mod.data.tess"
-
 private test_heap = shared (array 131072 U8) undefined
 
 private withHeap = fun
@@ -23,6 +20,7 @@ private withHeap = fun
 private appendUleb32 = fun buf: ptr $Rb (/mem/ArrayList $R U8), v_in: U32 -> ()
     with [/mem/ReadWrite Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         v = local v_in
+
         loop do
             b = /instr/castWrap U8 (v band 0x7F)
             v <- v bshr 7
@@ -39,11 +37,13 @@ private buildSyntheticWasmWithSection = fun
 -> /mem/ArrayList R U8 with [/mem/Read Rn, /mem/Read Rp, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R U8).empty
     unwind defer out.deinit ()
+
     magic = local (array _ U8) [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
     out.appendSlice magic[0 ..< 8]
 
     body = local (/mem/ArrayList R U8).empty
     defer body.deinit ()
+
     appendUleb32 @body (/instr/castWrap U32 sec_name.len)
     body.appendSlice sec_name
     body.appendSlice payload
@@ -52,6 +52,8 @@ private buildSyntheticWasmWithSection = fun
     appendUleb32 @out (/instr/castWrap U32 (body.len ()))
     out.appendSlice (body.slice ())
     out
+
+mod = ~/mod
 
 test semver_and_version_req_matching = fun -> () with [/ctrl/Err].
     v100 = mod/SemVer.parse "1.0.0"
@@ -90,11 +92,13 @@ test semver_and_version_req_matching = fun -> () with [/ctrl/Err].
     /testing/expect. req_any.matches v021 and req_any.matches v200
 
     bad_ver = local false
+
     do
         _ = mod/SemVer.parse "1.2"
         ()
     where
         /ctrl/Err => fun _e. bad_ver <- true
+
     /testing/expect bad_ver
 
 test embedded_mod_data_and_wasm_section_roundtrip = fun -> () with [
@@ -132,6 +136,7 @@ test embedded_mod_data_and_wasm_section_roundtrip = fun -> () with [
         ;; Serialize to canonical `tess.mod` JSON, wrap in synthetic `.wasm`, and parse back.
         json_buf = local (/mem/ArrayList 'Shared U8).empty
         defer json_buf.deinit ()
+
         m.toJson @json_buf
 
         wasm = local buildSyntheticWasmWithSection 'Shared "tess.mod" (json_buf.slice ())

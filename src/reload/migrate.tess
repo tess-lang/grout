@@ -4,8 +4,6 @@
 ;;; `"KITWORLD"` snapshots across struct layout changes: added fields (filled via `/refl/defaults`),
 ;;; removed fields, reordered fields, and optional lossless numeric widening.
 
-ecs = ~/ecs
-
 ;;; Policy controlling which structural and numeric schema transformations are permitted.
 public MigrationPolicy = struct {
     ;;; Permit newly added fields in the target schema (initialized via `/refl/defaults` or zeroed).
@@ -108,151 +106,6 @@ public ResourceMigrationResult = fun T: Type -> Type.
         .report: MigrationReport = MigrationReport{}
     }
 
-private readUintLe = fun src: str $R, off: USize, sz: USize -> U64 with [/mem/Read R].
-    if sz == 1.
-        U64 src[off]
-    else if sz == 2.
-        U64 src[off] bor (U64 src[off + 1] bshl 8)
-    else if sz == 4.
-        U64 src[off]
-            bor (U64 src[off + 1] bshl 8)
-            bor (U64 src[off + 2] bshl 16)
-            bor (U64 src[off + 3] bshl 24)
-    else if sz == 8.
-        U64 src[off]
-            bor (U64 src[off + 1] bshl 8)
-            bor (U64 src[off + 2] bshl 16)
-            bor (U64 src[off + 3] bshl 24)
-            bor (U64 src[off + 4] bshl 32)
-            bor (U64 src[off + 5] bshl 40)
-            bor (U64 src[off + 6] bshl 48)
-            bor (U64 src[off + 7] bshl 56)
-    else
-        0
-
-private readSintLe = fun src: str $R, off: USize, sz: USize -> I64 with [/mem/Read R].
-    raw = readUintLe src off sz
-    if sz == 1.
-        I64 (/instr/castWrap I8 raw)
-    else if sz == 2.
-        I64 (/instr/castWrap I16 raw)
-    else if sz == 4.
-        I64 (/instr/castWrap I32 raw)
-    else if sz == 8.
-        /instr/castWrap I64 raw
-    else
-        0
-
-private writeUintLe = fun dst: str $R, off: USize, sz: USize, v: U64 -> ()
-    with [/mem/Write R].
-        when sz >= 1. dst[off] <- /instr/castWrap U8 v
-        when sz >= 2. dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
-        when sz >= 4.
-            dst[off + 2] <- /instr/castWrap U8 (v bshr 16)
-            dst[off + 3] <- /instr/castWrap U8 (v bshr 24)
-        when sz >= 8.
-            dst[off + 4] <- /instr/castWrap U8 (v bshr 32)
-            dst[off + 5] <- /instr/castWrap U8 (v bshr 40)
-            dst[off + 6] <- /instr/castWrap U8 (v bshr 48)
-            dst[off + 7] <- /instr/castWrap U8 (v bshr 56)
-
-private f16BitsToF32 = fun h: U16 -> F32.
-    sign = (U32 h bshr 15) bshl 31
-    exp = (U32 h bshr 10) band 0x1F
-    mant = U32 h band 0x3FF
-    bits = if exp == 0.
-        if mant == 0.
-            sign
-        else
-            ;; Normalize subnormal binary16 significand into binary32.
-            m = local mant
-            e = local I32 -14
-            while m band 0x400 == 0.
-                m <- m bshl 1
-                e <- e - 1
-            m <- m band 0x3FF
-            e32 = /instr/castWrap U32 (e + 127)
-            sign bor (e32 bshl 23) bor (m bshl 13)
-    else if exp == 31.
-        sign bor (U32 0xFF bshl 23) bor (mant bshl 13)
-    else
-        e32 = exp + 112
-        sign bor (e32 bshl 23) bor (mant bshl 13)
-    /refl/bitCast F32 bits
-
-private readFloatAsF64 = fun src: str $R, off: USize, sz: USize -> F64 with [/mem/Read R].
-    if sz == 2.
-        h = /instr/castWrap U16 (readUintLe src off 2)
-        F64 (f16BitsToF32 h)
-    else if sz == 4.
-        bits = /instr/castWrap U32 (readUintLe src off 4)
-        F64 (/refl/bitCast F32 bits)
-    else if sz == 8.
-        bits = readUintLe src off 8
-        /refl/bitCast F64 bits
-    else
-        0.0
-
-private isByteScalarIntWidth = fun sz: U32, bw: U16 -> Bool.
-    (sz == 1 and bw == 8) or (sz == 2 and bw == 16) or (sz == 4 and bw == 32) or (sz == 8 and bw == 64)
-
-private isByteFloatWidth = fun sz: U32, bw: U16 -> Bool.
-    (sz == 2 and bw == 16) or (sz == 4 and bw == 32) or (sz == 8 and bw == 64)
-
-private classifyFieldOp = fun
-    old_f: ecs/FieldSchema
-    new_f: ecs/FieldSchema
-    policy: MigrationPolicy
--> opt FieldMigrationOp.
-    when old_f.layout_hash == new_f.layout_hash and old_f.size == new_f.size.
-        return .copy_exact
-
-    when policy.allow_numeric_widening.
-        when
-            old_f.kind == .uint
-            new_f.kind == .uint
-            old_f.bit_width < new_f.bit_width
-            isByteScalarIntWidth old_f.size old_f.bit_width
-            isByteScalarIntWidth new_f.size new_f.bit_width
-        .
-            return .widen_uint_to_uint
-        when
-            old_f.kind == .sint
-            new_f.kind == .sint
-            old_f.bit_width < new_f.bit_width
-            isByteScalarIntWidth old_f.size old_f.bit_width
-            isByteScalarIntWidth new_f.size new_f.bit_width
-        .
-            return .widen_sint_to_sint
-        when
-            old_f.kind == .uint
-            new_f.kind == .sint
-            old_f.bit_width < new_f.bit_width
-            isByteScalarIntWidth old_f.size old_f.bit_width
-            isByteScalarIntWidth new_f.size new_f.bit_width
-        .
-            return .widen_uint_to_sint
-        when
-            old_f.kind == .float
-            new_f.kind == .float
-            old_f.bit_width < new_f.bit_width
-            isByteFloatWidth old_f.size old_f.bit_width
-            isByteFloatWidth new_f.size new_f.bit_width
-        .
-            return .widen_float_to_float
-
-    when policy.allow_int_to_float_widening.
-        when
-            (old_f.kind == .uint or old_f.kind == .sint)
-            new_f.kind == .float
-            isByteScalarIntWidth old_f.size old_f.bit_width
-            isByteFloatWidth new_f.size new_f.bit_width
-        .
-            when (new_f.bit_width == 32 and old_f.bit_width <= 16) or (new_f.bit_width == 64 and old_f.bit_width <= 32).
-                return .widen_int_to_float
-
-    null
-
 ;;; Precomputed, validated migration program transforming raw value bytes from one `TypeSchema` to another.
 public FieldMigrationPlan = fun RM: Region -> Type.
     StepList = /mem/ArrayList RM FieldMigrationStep
@@ -339,27 +192,34 @@ public FieldMigrationPlan = fun RM: Region -> Type.
             unwind defer plan.deinit ()
 
             def_inst = new_sc.defaultInstanceBytes ()
+
             when def_inst.len == USize new_sc.size and def_inst.len > 0.
                 plan.default_instance.appendSlice def_inst
 
             ;; Count removed fields present in `old_sc` but absent from `new_sc`.
             old_n = old_sc.fieldCount ()
             oi = local USize 0
+
             while oi < old_n.
                 of = old_sc.fieldAt oi
                 oname = old_sc.fieldName of
+
                 when new_sc.findFieldByName oname == null.
                     unless policy.allow_field_removal.
                         /ctrl/fail 'MigrationPolicyViolation "schema migration removed a field disallowed by MigrationPolicy"
+
                     plan.removed_fields <- plan.removed_fields + 1
+
                 oi <- oi + 1
 
             ;; Plan each destination field in `new_sc`.
             new_n = new_sc.fieldCount ()
             ni = local USize 0
+
             while ni < new_n.
                 nf = new_sc.fieldAt ni
                 nname = new_sc.fieldName nf
+
                 match old_sc.findFieldByName nname.
                     null => do
                         unless policy.allow_field_addition.
@@ -368,8 +228,10 @@ public FieldMigrationPlan = fun RM: Region -> Type.
                         when nf.size > 0.
                             fdef = new_sc.fieldDefaultBytes nf
                             d_off = /instr/castWrap U32 (plan.default_pool.len ())
+
                             when fdef.len == USize nf.size.
                                 plan.default_pool.appendSlice fdef
+
                             plan.steps.append FieldMigrationStep{
                                 .op = .fill_default
                                 .dst_off = nf.offset
@@ -377,10 +239,12 @@ public FieldMigrationPlan = fun RM: Region -> Type.
                                 .default_off = if fdef.len == USize nf.size. d_off else 0
                                 .default_len = if fdef.len == USize nf.size. nf.size else 0
                             }
+
                     val of => do
                         when of.offset != nf.offset.
                             unless policy.allow_field_reorder.
                                 /ctrl/fail 'MigrationPolicyViolation "schema migration reordered a field disallowed by MigrationPolicy"
+
                             plan.reordered_fields <- plan.reordered_fields + 1
 
                         match classifyFieldOp of nf policy.
@@ -396,6 +260,7 @@ public FieldMigrationPlan = fun RM: Region -> Type.
                                         .dst_size = nf.size
                                         .src_signed = of.kind == .sint
                                     }
+
                             null => do
                                 unless policy.reset_incompatible_to_default.
                                     /ctrl/fail 'IncompatibleSchema "incompatible field type change during schema migration"
@@ -403,8 +268,10 @@ public FieldMigrationPlan = fun RM: Region -> Type.
                                 when nf.size > 0.
                                     fdef = new_sc.fieldDefaultBytes nf
                                     d_off = /instr/castWrap U32 (plan.default_pool.len ())
+
                                     when fdef.len == USize nf.size.
                                         plan.default_pool.appendSlice fdef
+
                                     plan.steps.append FieldMigrationStep{
                                         .op = .fill_default
                                         .dst_off = nf.offset
@@ -412,7 +279,9 @@ public FieldMigrationPlan = fun RM: Region -> Type.
                                         .default_off = if fdef.len == USize nf.size. d_off else 0
                                         .default_len = if fdef.len == USize nf.size. nf.size else 0
                                     }
+
                 ni <- ni + 1
+
             plan
 
         ;;; Transform one raw value `src` into `dst` according to this precomputed plan.
@@ -429,18 +298,22 @@ public FieldMigrationPlan = fun RM: Region -> Type.
         ].
             /ctrl/assert 'InvalidArgument (src.len == USize self.old_size). "migration source slice size mismatch"
             /ctrl/assert 'InvalidArgument (dst.len == USize self.new_size). "migration destination slice size mismatch"
+
             when dst.len == 0. return
 
             when self.identical.
                 /mem/move dst src
+
                 return
 
             ;; Seed destination buffer from captured `/refl/defaults` instance bytes (or zero-fill).
             di_sl = self.default_instance.slice ()
+
             if di_sl.len == dst.len.
                 /mem/move dst di_sl
             else
                 zi = local USize 0
+
                 while zi < dst.len.
                     dst[zi] <- 0
                     zi <- zi + 1
@@ -448,24 +321,30 @@ public FieldMigrationPlan = fun RM: Region -> Type.
             dp_sl = self.default_pool.slice ()
             steps = self.steps.slice ()
             i = local USize 0
+
             while i < steps.len.
                 st = steps[i]
                 s_off = USize st.src_off
                 s_sz = USize st.src_size
                 d_off = USize st.dst_off
                 d_sz = USize st.dst_size
+
                 match st.op.
                     .copy_exact => do
                         /mem/move dst[d_off ..< d_off + d_sz] src[s_off ..< s_off + s_sz]
+
                     .widen_uint_to_uint => do
                         v = readUintLe src s_off s_sz
                         writeUintLe dst d_off d_sz v
+
                     .widen_sint_to_sint => do
                         v = readSintLe src s_off s_sz
                         writeUintLe dst d_off d_sz (/instr/castWrap U64 v)
+
                     .widen_uint_to_sint => do
                         v = readUintLe src s_off s_sz
                         writeUintLe dst d_off d_sz v
+
                     .widen_float_to_float => do
                         if d_sz == 4.
                             ;; F16 -> F32
@@ -476,19 +355,23 @@ public FieldMigrationPlan = fun RM: Region -> Type.
                             ;; F16/F32 -> F64
                             f64v = readFloatAsF64 src s_off s_sz
                             writeUintLe dst d_off 8 (/refl/bitCast U64 f64v)
+
                     .widen_int_to_float => do
                         if d_sz == 4.
                             f32v : F32 = if st.src_signed.
                                 /instr/intToFloat F32 (readSintLe src s_off s_sz)
                             else
                                 /instr/intToFloat F32 (readUintLe src s_off s_sz)
+
                             writeUintLe dst d_off 4 (U64 (/refl/bitCast U32 f32v))
                         else
                             f64v : F64 = if st.src_signed.
                                 /instr/intToFloat F64 (readSintLe src s_off s_sz)
                             else
                                 /instr/intToFloat F64 (readUintLe src s_off s_sz)
+
                             writeUintLe dst d_off 8 (/refl/bitCast U64 f64v)
+
                     .fill_default => do
                         if st.default_len == st.dst_size and st.default_len > 0.
                             doff = USize st.default_off
@@ -497,9 +380,11 @@ public FieldMigrationPlan = fun RM: Region -> Type.
                             ;; Only zero-fill when no `default_instance` already seeded this field.
                             when di_sl.len != dst.len.
                                 k = local USize 0
+
                                 while k < d_sz.
                                     dst[d_off + k] <- 0
                                     k <- k + 1
+
                 i <- i + 1
 
 ;;; Migrate all live archetype columns of a component in `world` to `new_schema_in` (takes ownership).
@@ -521,8 +406,10 @@ public migrateComponentSchema = fun
 
     st = world.statePtr ()
     name = new_sc.name ()
+
     existing_cid = match st.registry.findComponentByName name.
         val cid => cid
+
         null => do
             _ = st.registry.registerComponentWithSchema new_sc
             transferred <- true
@@ -535,6 +422,7 @@ public migrateComponentSchema = fun
     when plan.identical.
         st.registry.replaceComponentSchema existing_cid new_sc
         transferred <- true
+
         return MigrationReport{ .status = .unchanged }
 
     report = local MigrationReport{
@@ -550,14 +438,17 @@ public migrateComponentSchema = fun
     ;; `SlabAllocator.growOwned` cannot invalidate source slices during column reallocation.
     old_stage = local (/mem/ArrayList RM U8).empty
     defer old_stage.deinit ()
+
     new_stage = local (/mem/ArrayList RM U8).empty
     defer new_stage.deinit ()
 
     wid = st.world_id
     arch_n = st.archetypes.len ()
     ai = local U32 0
+
     while ai < arch_n.
         arch = st.archetypes.getPtr (ecs/ArchetypeId ai)
+
         when arch.findColumn existing_cid is val col_idx.
             col_p = arch.columns.getPtr (/instr/castWrap USize col_idx) catch unreachable
             row_count = arch.count
@@ -578,6 +469,7 @@ public migrateComponentSchema = fun
 
             when new_total > 0.
                 bi = local USize 0
+
                 while bi < new_total.
                     new_stage.append 0
                     bi <- bi + 1
@@ -585,15 +477,18 @@ public migrateComponentSchema = fun
             old_all = old_stage.slice ()
             new_all = new_stage.slice ()
             r = local USize 0
+
             while r < USize row_count.
                 src_sl = if old_sz > 0.
                     old_all[r * USize old_sz ..< (r + 1) * USize old_sz]
                 else
                     /mem/emptySlice RM U8
+
                 dst_sl = if new_sz > 0.
                     new_all[r * USize new_sz ..< (r + 1) * USize new_sz]
                 else
                     /mem/emptySlice RM U8
+
                 plan.migrateValue src_sl dst_sl
                 r <- r + 1
 
@@ -602,6 +497,7 @@ public migrateComponentSchema = fun
                 st.slab.freeBytesFor wid old_off old_byte_cap
 
             new_byte_cap = row_cap * new_sz
+
             new_off = if new_byte_cap > 0.
                 st.slab.allocBytesFor wid new_byte_cap new_al
             else
@@ -617,6 +513,7 @@ public migrateComponentSchema = fun
 
             report.archetypes_migrated <- report.archetypes_migrated + 1
             report.rows_migrated <- report.rows_migrated + row_count
+
         ai <- ai + 1
 
     st.registry.replaceComponentSchema existing_cid new_sc
@@ -640,9 +537,11 @@ public migrateComponent = fun
 ].
     /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T).
         "migrateComponent requires a target-invariant portable layout"
+
     sc = (ecs/TypeSchema RM).fromTypeWithDefault T stable_name default_val
     rep = migrateComponentSchema world sc policy
     cid = (world.registryPtr ()).findComponentByName stable_name orelse unreachable
+
     (ComponentMigrationResult T){
         .component = (ecs/Component T).fromId cid
         .report = rep
@@ -666,14 +565,17 @@ public migrateResourceSchema = fun
 
     st = world.statePtr ()
     name = new_sc.name ()
+
     existing_rid = match st.registry.findResourceByName name.
         val rid => rid
+
         null => do
             _ = st.registry.registerResourceWithSchema new_sc
             transferred <- true
             return MigrationReport{ .status = .registered_new }
 
     rinfo = st.registry.getResourceInfo existing_rid
+
     /ctrl/assert 'NonPortableLayout rinfo.is_portable.
         "migrateResourceSchema requires a portable slab-backed resource"
 
@@ -684,6 +586,7 @@ public migrateResourceSchema = fun
     when plan.identical.
         st.registry.replaceResourceSchema existing_rid new_sc
         transferred <- true
+
         return MigrationReport{ .status = .unchanged }
 
     report = local MigrationReport{
@@ -697,9 +600,11 @@ public migrateResourceSchema = fun
 
     when st.resources.by_id.get existing_rid is val slot_idx.
         sp = st.resources.slots.getPtr (/instr/castWrap USize slot_idx) catch unreachable
+
         when sp.present, sp.is_portable.
             old_buf = local (/mem/ArrayList RM U8).empty
             defer old_buf.deinit ()
+
             new_buf = local (/mem/ArrayList RM U8).empty
             defer new_buf.deinit ()
 
@@ -708,6 +613,7 @@ public migrateResourceSchema = fun
 
             new_sz = plan.new_size
             bi = local U32 0
+
             while bi < new_sz.
                 new_buf.append 0
                 bi <- bi + 1
@@ -751,68 +657,15 @@ public migrateResource = fun
 ].
     /ctrl/assert 'NonPortableLayout (/refl/isPortableLayout T).
         "migrateResource requires a target-invariant portable layout"
+
     sc = (ecs/TypeSchema RM).fromTypeWithDefault T stable_name default_val
     rep = migrateResourceSchema world sc policy
     rid = (world.registryPtr ()).findResourceByName stable_name orelse unreachable
+
     (ResourceMigrationResult T){
         .resource = (ecs/Resource T).fromId rid
         .report = rep
     }
-
-private readU8Checked = fun src: str $R, pos: ptr $Rp USize -> U8
-    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
-        when pos.* >= src.len.
-            /ctrl/fail 'CorruptSnapshot "unexpected end of world snapshot"
-        b = src[pos.*]
-        pos.* <- pos.* + 1
-        b
-
-private readU32LeChecked = fun src: str $R, pos: ptr $Rp USize -> U32
-    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
-        b0 = readU8Checked src pos
-        b1 = readU8Checked src pos
-        b2 = readU8Checked src pos
-        b3 = readU8Checked src pos
-        U32 b0 bor (U32 b1 bshl 8) bor (U32 b2 bshl 16) bor (U32 b3 bshl 24)
-
-private readU64LeChecked = fun src: str $R, pos: ptr $Rp USize -> U64
-    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
-        lo = readU32LeChecked src pos
-        hi = readU32LeChecked src pos
-        U64 lo bor (U64 hi bshl 32)
-
-private readBytesChecked = fun src: str $R, pos: ptr $Rp USize, len: USize -> str R
-    with [/mem/ReadWrite Rp, /ctrl/Err].
-        when len > src.len - pos.*.
-            /ctrl/fail 'CorruptSnapshot "snapshot payload extends past end of buffer"
-        start = pos.*
-        pos.* <- start + len
-        src[start ..< start + len]
-
-private sortCompIdsAsc = fun ids: ptr $R slice ecs/ComponentId -> () with [/mem/ReadWrite R].
-    i = local USize 1
-    while i < ids.len.
-        key = ids[i]
-        j = local i
-        while j > 0, ids[j - 1].raw () > key.raw ().
-            ids[j] <- ids[j - 1]
-            j <- j - 1
-        ids[j] <- key
-        i <- i + 1
-
-private accumulatePlanStats = fun
-    out: ptr $Ro MigrationReport
-    plan: ptr $Rp (FieldMigrationPlan $RM)
-    rows: U32
--> () with [/mem/ReadWrite Ro, /mem/Read Rp].
-    unless plan.identical.
-        out.status <- .migrated
-        out.rows_migrated <- out.rows_migrated + rows
-        out.added_fields <- out.added_fields + plan.added_fields
-        out.removed_fields <- out.removed_fields + plan.removed_fields
-        out.reordered_fields <- out.reordered_fields + plan.reordered_fields
-        out.widened_fields <- out.widened_fields + plan.widened_fields
-        out.reset_fields <- out.reset_fields + plan.reset_fields
 
 ;;; Deserialize a `"KITWORLD"` v1 snapshot into `world`, automatically migrating any component or
 ;;; singleton resource whose embedded snapshot `TypeSchema` differs from `world`'s registered schema.
@@ -841,7 +694,9 @@ public deserializeWorldMigrating = fun
     snap_comp_count = USize (readU32LeChecked bytes @pos)
     snap_to_comp = local (/mem/ArrayList RM ecs/ComponentId).empty
     defer snap_to_comp.deinit ()
+
     snap_comp_plans = local (/mem/ArrayList RM (FieldMigrationPlan RM)).empty
+
     defer do
         pi = local USize 0
         while pi < snap_comp_plans.len ().
@@ -850,16 +705,19 @@ public deserializeWorldMigrating = fun
         snap_comp_plans.deinit ()
 
     ci = local USize 0
+
     while ci < snap_comp_count.
         sc = local (ecs/TypeSchema RM).decodeBinary bytes @pos
         transferred = local false
         defer unless transferred. sc.deinit ()
+
         match st.registry.findComponentByName (sc.name ()).
             val existing_cid => do
                 dst_sc = st.registry.getComponentSchema existing_cid
                 plan = (FieldMigrationPlan RM).build @sc dst_sc policy
                 snap_to_comp.append existing_cid
                 snap_comp_plans.append plan
+
             null => do
                 sz = sc.size
                 al = sc.align
@@ -867,19 +725,24 @@ public deserializeWorldMigrating = fun
                 transferred <- true
                 snap_to_comp.append cid
                 snap_comp_plans.append ((FieldMigrationPlan RM).identity sz al)
+
         ci <- ci + 1
 
     ;; Section 2: Decode portable singleton resources and migrate mismatched payloads on the fly.
     snap_res_count = USize (readU32LeChecked bytes @pos)
     migrated_res_buf = local (/mem/ArrayList RM U8).empty
     defer migrated_res_buf.deinit ()
+
     ri = local USize 0
+
     while ri < snap_res_count.
         sc = local (ecs/TypeSchema RM).decodeBinary bytes @pos
         transferred = local false
         defer unless transferred. sc.deinit ()
+
         payload_len = USize (readU32LeChecked bytes @pos)
         payload = readBytesChecked bytes @pos payload_len
+
         match st.registry.findResourceByName (sc.name ()).
             val existing_rid => do
                 dst_sc = st.registry.getResourceSchema existing_rid
@@ -890,31 +753,39 @@ public deserializeWorldMigrating = fun
                 else
                     migrated_res_buf.clear ()
                     bi = local U32 0
+
                     while bi < plan.new_size.
                         migrated_res_buf.append 0
                         bi <- bi + 1
+
                     plan.migrateValue payload (migrated_res_buf.slice ())
                     st.resources.insertRaw st.slab st.world_id @st.registry existing_rid (migrated_res_buf.slice ())
                     accumulatePlanStats report_out @plan 1
+
             null => do
                 rid = st.registry.registerResourceWithSchema sc
                 transferred <- true
                 st.resources.insertRaw st.slab st.world_id @st.registry rid payload
+
         ri <- ri + 1
 
     ;; Section 3: Relation definitions.
     snap_rel_count = USize (readU32LeChecked bytes @pos)
     snap_to_rel = local (/mem/ArrayList RM ecs/Relation).empty
     defer snap_to_rel.deinit ()
+
     rli = local USize 0
+
     while rli < snap_rel_count.
         rname_len = USize (readU32LeChecked bytes @pos)
         rname = readBytesChecked bytes @pos rname_len
         rkind_raw = readU8Checked bytes @pos
+
         rkind : ecs/RelationKind = match rkind_raw.
             0 => .exclusive
             1 => .multi
             _ => /ctrl/fail 'CorruptSnapshot "invalid RelationKind in world snapshot"
+
         rel = st.registry.registerRelation rname rkind
         snap_to_rel.append rel
         rli <- rli + 1
@@ -923,24 +794,31 @@ public deserializeWorldMigrating = fun
     arch_count = USize (readU32LeChecked bytes @pos)
     col_snap_idxs = local (/mem/ArrayList RM USize).empty
     defer col_snap_idxs.deinit ()
+
     sorted_cids = local (/mem/ArrayList RM ecs/ComponentId).empty
     defer sorted_cids.deinit ()
+
     new_rows = local (/mem/ArrayList RM U32).empty
     defer new_rows.deinit ()
+
     row_tmp = local (/mem/ArrayList RM U8).empty
     defer row_tmp.deinit ()
 
     ai = local USize 0
+
     while ai < arch_count.
         row_count = readU32LeChecked bytes @pos
         col_count = USize (readU32LeChecked bytes @pos)
         col_snap_idxs.clear ()
         sorted_cids.clear ()
         c_i = local USize 0
+
         while c_i < col_count.
             snap_ci = USize (readU32LeChecked bytes @pos)
+
             when snap_ci >= snap_to_comp.len ().
                 /ctrl/fail 'CorruptSnapshot "archetype column references out-of-range component schema"
+
             cid = snap_to_comp.get snap_ci catch unreachable
             col_snap_idxs.append snap_ci
             sorted_cids.append cid
@@ -951,6 +829,7 @@ public deserializeWorldMigrating = fun
 
         new_rows.clear ()
         r_i = local U32 0
+
         while r_i < row_count.
             old_e = ecs/EntityId (readU64LeChecked bytes @pos)
             new_e = st.entities.reserve ()
@@ -962,6 +841,7 @@ public deserializeWorldMigrating = fun
             r_i <- r_i + 1
 
         c_j = local USize 0
+
         while c_j < col_count.
             col_bytes_len = USize (readU32LeChecked bytes @pos)
             col_bytes = readBytesChecked bytes @pos col_bytes_len
@@ -970,15 +850,18 @@ public deserializeWorldMigrating = fun
             plan_p = snap_comp_plans.getPtr snap_ci catch unreachable
             old_esize = USize plan_p.old_size
             expected_bytes = USize row_count * old_esize
+
             when col_bytes_len != expected_bytes.
                 /ctrl/fail 'CorruptSnapshot "archetype column byte size mismatch"
 
             dst_arch = st.archetypes.getPtr dst_arch_id
             dst_col_idx = dst_arch.findColumn cid orelse unreachable
             new_esize = USize plan_p.new_size
+
             when new_esize > 0.
                 if plan_p.identical.
                     rr = local USize 0
+
                     while rr < USize row_count.
                         row = new_rows.get rr catch unreachable
                         src_slice = col_bytes[rr * old_esize ..< (rr + 1) * old_esize]
@@ -987,36 +870,266 @@ public deserializeWorldMigrating = fun
                 else
                     row_tmp.clear ()
                     bi = local USize 0
+
                     while bi < new_esize.
                         row_tmp.append 0
                         bi <- bi + 1
+
                     rr = local USize 0
+
                     while rr < USize row_count.
                         row = new_rows.get rr catch unreachable
+
                         src_slice = if old_esize > 0.
                             col_bytes[rr * old_esize ..< (rr + 1) * old_esize]
                         else
                             /mem/emptySlice RB U8
+
                         plan_p.migrateValue src_slice (row_tmp.slice ())
                         dst_arch.writeColumnRaw st.slab dst_col_idx row (row_tmp.slice ())
                         rr <- rr + 1
+
                     accumulatePlanStats report_out plan_p row_count
                     report_out.archetypes_migrated <- report_out.archetypes_migrated + 1
+
             c_j <- c_j + 1
+
         ai <- ai + 1
 
     ;; Section 5: Relationship edges remapped to new `EntityId`s.
     edge_count = USize (readU32LeChecked bytes @pos)
     ei = local USize 0
+
     while ei < edge_count.
         old_src = ecs/EntityId (readU64LeChecked bytes @pos)
         snap_ri = USize (readU32LeChecked bytes @pos)
         old_dst = ecs/EntityId (readU64LeChecked bytes @pos)
+
         when snap_ri >= snap_to_rel.len ().
             /ctrl/fail 'CorruptSnapshot "relation edge references out-of-range relation definition"
+
         rel = snap_to_rel.get snap_ri catch unreachable
+
         when remap_out.get old_src is val new_src, remap_out.get old_dst is val new_dst.
             st.relations.link new_src rel new_dst
+
         ei <- ei + 1
 
     hdr
+
+private readUintLe = fun src: str $R, off: USize, sz: USize -> U64 with [/mem/Read R].
+    if sz == 1.
+        U64 src[off]
+    else if sz == 2.
+        U64 src[off] bor (U64 src[off + 1] bshl 8)
+    else if sz == 4.
+        U64 src[off]
+            bor (U64 src[off + 1] bshl 8)
+            bor (U64 src[off + 2] bshl 16)
+            bor (U64 src[off + 3] bshl 24)
+    else if sz == 8.
+        U64 src[off]
+            bor (U64 src[off + 1] bshl 8)
+            bor (U64 src[off + 2] bshl 16)
+            bor (U64 src[off + 3] bshl 24)
+            bor (U64 src[off + 4] bshl 32)
+            bor (U64 src[off + 5] bshl 40)
+            bor (U64 src[off + 6] bshl 48)
+            bor (U64 src[off + 7] bshl 56)
+    else
+        0
+
+private readSintLe = fun src: str $R, off: USize, sz: USize -> I64 with [/mem/Read R].
+    raw = readUintLe src off sz
+
+    if sz == 1.
+        I64 (/instr/castWrap I8 raw)
+    else if sz == 2.
+        I64 (/instr/castWrap I16 raw)
+    else if sz == 4.
+        I64 (/instr/castWrap I32 raw)
+    else if sz == 8.
+        /instr/castWrap I64 raw
+    else
+        0
+
+private writeUintLe = fun dst: str $R, off: USize, sz: USize, v: U64 -> ()
+    with [/mem/Write R].
+        when sz >= 1. dst[off] <- /instr/castWrap U8 v
+        when sz >= 2. dst[off + 1] <- /instr/castWrap U8 (v bshr 8)
+
+        when sz >= 4.
+            dst[off + 2] <- /instr/castWrap U8 (v bshr 16)
+            dst[off + 3] <- /instr/castWrap U8 (v bshr 24)
+
+        when sz >= 8.
+            dst[off + 4] <- /instr/castWrap U8 (v bshr 32)
+            dst[off + 5] <- /instr/castWrap U8 (v bshr 40)
+            dst[off + 6] <- /instr/castWrap U8 (v bshr 48)
+            dst[off + 7] <- /instr/castWrap U8 (v bshr 56)
+
+private f16BitsToF32 = fun h: U16 -> F32.
+    sign = (U32 h bshr 15) bshl 31
+    exp = (U32 h bshr 10) band 0x1F
+    mant = U32 h band 0x3FF
+
+    bits = if exp == 0.
+        if mant == 0.
+            sign
+        else
+            ;; Normalize subnormal binary16 significand into binary32.
+            m = local mant
+            e = local I32 -14
+
+            while m band 0x400 == 0.
+                m <- m bshl 1
+                e <- e - 1
+
+            m <- m band 0x3FF
+            e32 = /instr/castWrap U32 (e + 127)
+            sign bor (e32 bshl 23) bor (m bshl 13)
+    else if exp == 31.
+        sign bor (U32 0xFF bshl 23) bor (mant bshl 13)
+    else
+        e32 = exp + 112
+        sign bor (e32 bshl 23) bor (mant bshl 13)
+
+    /refl/bitCast F32 bits
+
+private readFloatAsF64 = fun src: str $R, off: USize, sz: USize -> F64 with [/mem/Read R].
+    if sz == 2.
+        h = /instr/castWrap U16 (readUintLe src off 2)
+        F64 (f16BitsToF32 h)
+    else if sz == 4.
+        bits = /instr/castWrap U32 (readUintLe src off 4)
+        F64 (/refl/bitCast F32 bits)
+    else if sz == 8.
+        bits = readUintLe src off 8
+        /refl/bitCast F64 bits
+    else
+        0.0
+
+private isByteScalarIntWidth = fun sz: U32, bw: U16 -> Bool.
+    (sz == 1 and bw == 8) or (sz == 2 and bw == 16) or (sz == 4 and bw == 32) or (sz == 8 and bw == 64)
+
+private isByteFloatWidth = fun sz: U32, bw: U16 -> Bool.
+    (sz == 2 and bw == 16) or (sz == 4 and bw == 32) or (sz == 8 and bw == 64)
+
+private classifyFieldOp = fun
+    old_f: ecs/FieldSchema
+    new_f: ecs/FieldSchema
+    policy: MigrationPolicy
+-> opt FieldMigrationOp.
+    when old_f.layout_hash == new_f.layout_hash and old_f.size == new_f.size.
+        return .copy_exact
+
+    when policy.allow_numeric_widening.
+        when
+            old_f.kind == .uint
+            new_f.kind == .uint
+            old_f.bit_width < new_f.bit_width
+            isByteScalarIntWidth old_f.size old_f.bit_width
+            isByteScalarIntWidth new_f.size new_f.bit_width
+        .
+            return .widen_uint_to_uint
+
+        when
+            old_f.kind == .sint
+            new_f.kind == .sint
+            old_f.bit_width < new_f.bit_width
+            isByteScalarIntWidth old_f.size old_f.bit_width
+            isByteScalarIntWidth new_f.size new_f.bit_width
+        .
+            return .widen_sint_to_sint
+
+        when
+            old_f.kind == .uint
+            new_f.kind == .sint
+            old_f.bit_width < new_f.bit_width
+            isByteScalarIntWidth old_f.size old_f.bit_width
+            isByteScalarIntWidth new_f.size new_f.bit_width
+        .
+            return .widen_uint_to_sint
+
+        when
+            old_f.kind == .float
+            new_f.kind == .float
+            old_f.bit_width < new_f.bit_width
+            isByteFloatWidth old_f.size old_f.bit_width
+            isByteFloatWidth new_f.size new_f.bit_width
+        .
+            return .widen_float_to_float
+
+    when policy.allow_int_to_float_widening.
+        when
+            (old_f.kind == .uint or old_f.kind == .sint)
+            new_f.kind == .float
+            isByteScalarIntWidth old_f.size old_f.bit_width
+            isByteFloatWidth new_f.size new_f.bit_width
+        .
+            when (new_f.bit_width == 32 and old_f.bit_width <= 16) or (new_f.bit_width == 64 and old_f.bit_width <= 32).
+                return .widen_int_to_float
+
+    null
+
+private readU8Checked = fun src: str $R, pos: ptr $Rp USize -> U8
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        when pos.* >= src.len.
+            /ctrl/fail 'CorruptSnapshot "unexpected end of world snapshot"
+
+        b = src[pos.*]
+        pos.* <- pos.* + 1
+        b
+
+private readU32LeChecked = fun src: str $R, pos: ptr $Rp USize -> U32
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        b0 = readU8Checked src pos
+        b1 = readU8Checked src pos
+        b2 = readU8Checked src pos
+        b3 = readU8Checked src pos
+        U32 b0 bor (U32 b1 bshl 8) bor (U32 b2 bshl 16) bor (U32 b3 bshl 24)
+
+private readU64LeChecked = fun src: str $R, pos: ptr $Rp USize -> U64
+    with [/mem/Read R, /mem/ReadWrite Rp, /ctrl/Err].
+        lo = readU32LeChecked src pos
+        hi = readU32LeChecked src pos
+        U64 lo bor (U64 hi bshl 32)
+
+private readBytesChecked = fun src: str $R, pos: ptr $Rp USize, len: USize -> str R
+    with [/mem/ReadWrite Rp, /ctrl/Err].
+        when len > src.len - pos.*.
+            /ctrl/fail 'CorruptSnapshot "snapshot payload extends past end of buffer"
+
+        start = pos.*
+        pos.* <- start + len
+        src[start ..< start + len]
+
+private sortCompIdsAsc = fun ids: ptr $R slice ecs/ComponentId -> () with [/mem/ReadWrite R].
+    i = local USize 1
+
+    while i < ids.len.
+        key = ids[i]
+        j = local i
+
+        while j > 0, ids[j - 1].raw () > key.raw ().
+            ids[j] <- ids[j - 1]
+            j <- j - 1
+
+        ids[j] <- key
+        i <- i + 1
+
+private accumulatePlanStats = fun
+    out: ptr $Ro MigrationReport
+    plan: ptr $Rp (FieldMigrationPlan $RM)
+    rows: U32
+-> () with [/mem/ReadWrite Ro, /mem/Read Rp].
+    unless plan.identical.
+        out.status <- .migrated
+        out.rows_migrated <- out.rows_migrated + rows
+        out.added_fields <- out.added_fields + plan.added_fields
+        out.removed_fields <- out.removed_fields + plan.removed_fields
+        out.reordered_fields <- out.reordered_fields + plan.reordered_fields
+        out.widened_fields <- out.widened_fields + plan.widened_fields
+        out.reset_fields <- out.reset_fields + plan.reset_fields
+
+ecs = ~/ecs

@@ -1,10 +1,6 @@
 ;;; Compiler-lowered boundary effect (`"grout.audio"`), ergonomic Tess wrappers, and
 ;;; freestanding / atomic `AudioEngine` handlers for portable desktop and browser hosts.
 
-at = ~/audio/types
-eng = ~/audio/engine
-asset = ~/asset
-
 ;;; Compiler-lowered boundary effect (`"grout.audio"`) exposing portable audio clip loading,
 ;;; 2D/3D voice playback, mixing buses, low-pass filtering, and 3D listener pose control.
 public GroutAudio = effect [/attr/abi "grout.audio"].
@@ -14,14 +10,17 @@ public GroutAudio = effect [/attr/abi "grout.audio"].
     loadQoaBytes : fun bytes: str $R -> at/ClipId with [/mem/Read R]
     ;;; Decode an Ogg Vorbis I byte slice and register it, returning a generational `ClipId`.
     loadOggBytes : fun bytes: str $R -> at/ClipId with [/mem/Read R]
+
     ;;; Register raw interleaved `F32` PCM samples (`1` or `2` channels), returning a `ClipId`.
     loadPcmF32 : fun samples: ptr $R slice F32, sample_rate: U32, channels: U32 -> at/ClipId with [
         /mem/Read R
     ]
+
     ;;; Unload a previously registered clip and stop any active voices reading it.
     unloadClip : fun clip: at/ClipId -> ()
     ;;; Start playing a 2D voice on `bus`, returning its generational `VoiceId`.
     play : fun clip: at/ClipId, bus: at/BusId, gain: F32, pitch: F32, pan: F32, looping: Bool -> at/VoiceId
+
     ;;; Start playing a 3D spatialized voice on `bus`, returning its generational `VoiceId`.
     play3D : fun
         clip: at/ClipId
@@ -35,6 +34,7 @@ public GroutAudio = effect [/attr/abi "grout.audio"].
         ref_dist: F32
         max_dist: F32
     -> at/VoiceId
+
     ;;; Fade out and stop a voice (`fade_out_sec <= 0.0` uses a 5 ms click-free ramp).
     stop : fun voice: at/VoiceId, fade_out_sec: F32 -> ()
     ;;; Pause or resume an active voice.
@@ -55,6 +55,7 @@ public GroutAudio = effect [/attr/abi "grout.audio"].
     setBusMuted : fun bus: at/BusId, muted: Bool -> ()
     ;;; Set the 1-pole low-pass cutoff frequency in Hz for `bus` (`0.0` disables filtering).
     setBusLowpass : fun bus: at/BusId, cutoff_hz: F32 -> ()
+
     ;;; Update the 3D audio listener pose (`pos`, `forward`, `up`).
     setListener3D : fun
         px: F32
@@ -67,6 +68,7 @@ public GroutAudio = effect [/attr/abi "grout.audio"].
         uy: F32
         uz: F32
     -> ()
+
     ;;; Fade out and stop every active voice.
     stopAll : fun fade_out_sec: F32 -> ()
     ;;; Return the active output sample rate in Hz.
@@ -92,15 +94,6 @@ public loadAssetClip = fun view: asset/AssetBytes $Rm -> at/ClipId with [
     match view.
         .embedded s => loadAutoViaEffect s
         .owned s => loadAutoViaEffect s
-
-private loadAutoViaEffect = fun bytes: str $R -> at/ClipId with [GroutAudio, /mem/Read R].
-    when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "RIFF".
-        return GroutAudio.loadWavBytes bytes
-    when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "qoaf".
-        return GroutAudio.loadQoaBytes bytes
-    when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "OggS".
-        return GroutAudio.loadOggBytes bytes
-    at/ClipId.invalid
 
 ;;; Start playing a clip with a structured `PlayParams` configuration via `GroutAudio`.
 public playWithParams = fun clip: at/ClipId, params: at/PlayParams = at/PlayParams{} -> at/VoiceId
@@ -152,6 +145,7 @@ public runWithAudioEngine = fun
         GroutAudio.loadPcmF32 samples sr ch => do
             engine.loadPcmF32 samples sr ch catch at/ClipId.invalid
         GroutAudio.unloadClip cid => do
+            ;; tess-lint: allow(empty_catch) -- GroutAudio.unloadClip ABI is infallible; unknown clip IDs are a no-op
             engine.unloadClip cid catch ()
         GroutAudio.play cid bus gain pitch pan looping => do
             engine.playWithParams cid at/PlayParams{
@@ -216,6 +210,7 @@ public runWithNativeAudioEngine = fun
         GroutAudio.loadPcmF32 samples sr ch => do
             engine.loadPcmF32Atomic samples sr ch catch at/ClipId.invalid
         GroutAudio.unloadClip cid => do
+            ;; tess-lint: allow(empty_catch) -- GroutAudio.unloadClip ABI is infallible; unknown clip IDs are a no-op
             engine.unloadClipAtomic cid catch ()
         GroutAudio.play cid bus gain pitch pan looping => do
             engine.playWithParamsAtomic cid at/PlayParams{
@@ -264,3 +259,19 @@ public runWithNativeAudioEngine = fun
         GroutAudio.stopAll fade_sec => do
             _ = (engine.ringPtr ()).pushAtomic (.stop_all fade_sec)
         GroutAudio.sampleRate () => engine.sampleRate ()
+
+private loadAutoViaEffect = fun bytes: str $R -> at/ClipId with [GroutAudio, /mem/Read R].
+    when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "RIFF".
+        return GroutAudio.loadWavBytes bytes
+
+    when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "qoaf".
+        return GroutAudio.loadQoaBytes bytes
+
+    when bytes.len >= 4, /mem/eql bytes[0 ..< 4] "OggS".
+        return GroutAudio.loadOggBytes bytes
+
+    at/ClipId.invalid
+
+at = ~/audio/types
+eng = ~/audio/engine
+asset = ~/asset

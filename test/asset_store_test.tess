@@ -7,9 +7,6 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-asset = ~/asset
-ecs = ~/ecs
-
 private RelicDef = struct {
     .name: /asset/RelStr = ""
     .id: U32 = 0
@@ -30,7 +27,6 @@ private WrongConfig = struct {
 
 private embedded_relic : ptr 'Constant RelicDef = /comptime/embedAsset "fixtures/relic.asset.tess"
 private embedded_note : str 'Constant = "embedded-readme"
-
 private test_heap = shared (array 262144 U8) undefined
 
 private withHeap = fun
@@ -73,6 +69,7 @@ private buildSingleItemPack = fun
 
     out.clear ()
     i = local USize 0
+
     while i < total_sz.
         out.append 0
         i <- i + 1
@@ -110,6 +107,9 @@ private buildSingleItemPack = fun
     item_bytes = /unsafe/eraseAction (/mem/asBytes @loc)
     /mem/move s[data_off ..< data_off + item_sz] item_bytes
 
+asset = ~/asset
+ecs = ~/ecs
+
 test asset_server_packs_priority_and_handles = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -138,20 +138,24 @@ test asset_server_packs_priority_and_handles = fun -> () with [
 
         ;; Layout mismatch on embedded typed blob must fail cleanly.
         bad_hash = local false
+
         do
             _ = srv.getTyped WrongConfig "res://items/relic.asset.tess"
             ()
         where
             /ctrl/Err => fun _e. bad_hash <- true
+
         /testing/expect bad_hash
 
         ;; Mount base `.tesspack` at priority 0 and mod override `.tesspack` at priority 10.
         base_pack = local (/mem/ArrayList 'Shared U8).empty
         defer base_pack.deinit ()
+
         buildSingleItemPack "items/sword.asset.tess" ItemConfig{ .id = 1, .power = 20, .weight = 3.0 } @base_pack
 
         mod_pack = local (/mem/ArrayList 'Shared U8).empty
         defer mod_pack.deinit ()
+
         buildSingleItemPack "items/sword.asset.tess" ItemConfig{ .id = 1, .power = 85, .weight = 2.0 } @mod_pack
 
         m_base = srv.mountPackBytes "base" (base_pack.slice ()) 0
@@ -173,6 +177,7 @@ test asset_server_hot_reload_invalidation_and_ecs_resource = fun -> () with [
     withHeap fun.
         mw = local (ecs/MetaWorld 'Shared).init ()
         defer (mw.deinit () catch ())
+
         wp = mw.worldPtr ()
 
         r_srv = wp.registerHostResource (asset/AssetServer 'Shared) "grout.AssetServer"
@@ -183,6 +188,7 @@ test asset_server_hot_reload_invalidation_and_ecs_resource = fun -> () with [
 
         pack_v1 = local (/mem/ArrayList 'Shared U8).empty
         defer pack_v1.deinit ()
+
         buildSingleItemPack "items/shield.asset.tess" ItemConfig{ .id = 7, .power = 40, .weight = 5.0 } @pack_v1
 
         m_id = srv.mountPackBytes "live_pack" (pack_v1.slice ()) 0
@@ -193,11 +199,13 @@ test asset_server_hot_reload_invalidation_and_ecs_resource = fun -> () with [
         ;; Corrupt reload must fail AND preserve v1 data intact.
         corrupt = local [U8 0xDE, 0xAD, 0xBE, 0xEF]
         corrupt_rejected = local false
+
         do
             _ = srv.reloadPackBytes m_id corrupt[0 ..< 4]
             ()
         where
             /ctrl/Err => fun _e. corrupt_rejected <- true
+
         /testing/expect corrupt_rejected
         /testing/expectEqual (U32 40) (srv.getTyped ItemConfig "res://items/shield.asset.tess").read().power
         /testing/expectEqual epoch_v1 (srv.reloadEpoch ())
@@ -206,6 +214,7 @@ test asset_server_hot_reload_invalidation_and_ecs_resource = fun -> () with [
         srv.clearEvents ()
         pack_v2 = local (/mem/ArrayList 'Shared U8).empty
         defer pack_v2.deinit ()
+
         buildSingleItemPack "items/shield.asset.tess" ItemConfig{ .id = 7, .power = 120, .weight = 4.0 } @pack_v2
 
         new_mount_gen = srv.reloadPackBytes m_id (pack_v2.slice ())
@@ -225,11 +234,13 @@ test asset_server_hot_reload_invalidation_and_ecs_resource = fun -> () with [
 
         ;; Synchronize `AssetRegistry` summary entity inside MetaWorld.
         reg_e = wp.spawn ()
+
         wp.add reg_e mw.handles.asset_registry ecs/AssetRegistry{
             .mount_count = srv.activeMountCount ()
             .asset_count = srv.totalEntryCount ()
             .reload_epoch = srv.reloadEpoch ()
         }
+
         wp.flush ()
         reg = wp.get reg_e mw.handles.asset_registry orelse unreachable
         /testing/expectEqual (U32 1) reg.mount_count

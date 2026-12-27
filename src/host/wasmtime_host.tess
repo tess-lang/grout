@@ -7,48 +7,9 @@
 ;;; `World 'C 'C`, and exposes an `ExtraEnvConfigFn` hook so Layer 3 engines (such as Mosaic)
 ;;; can attach custom capabilities (e.g. `"mosaic.render"`) without duplicating Wasm hosting.
 
-WT = /tess/driver/wasmtime_ffi
-WRT = /tess/driver/wasm_rt
-EvB = /tess/driver/env_builder
-
-Ecs = ~/ecs
-AppMod = ~/app
-Mod = ~/mod
-Reload = ~/reload
-Asset = ~/asset
-Win = ~/window
-Audio = ~/audio
-Img = ~/image
-Gltf = ~/gltf
-NetMod = ~/net
-
-EntityId = Ecs/EntityId
-WorldId = Ecs/WorldId
-ComponentId = Ecs/ComponentId
-ResourceId = Ecs/ResourceId
-EventId = Ecs/EventId
-RelationId = Ecs/RelationId
-Relation = Ecs/Relation
-RelationKind = Ecs/RelationKind
-EventResult = Ecs/EventResult
-QueryFilter = Ecs/QueryFilter
-QuerySpec = Ecs/QuerySpec
-World = Ecs/World 'C 'C
-EventContext = World.EventCtx
-ErasedHandlerFn = World.ErasedHandlerFn
-HostMetaWorld = Ecs/HostMetaWorld
-App = AppMod/App 'C 'C
-FrameTime = AppMod/FrameTime
-InputState = Win/InputState
-WirePropagation = Ecs/WirePropagation
-
-private k_i32 : U8 = 0
-private k_i64 : U8 = 1
-private k_f32 : U8 = 2
-private k_f64 : U8 = 3
-
 ;;; Default initial Wasm 64 KiB page count for the shared `("grout", "ecs")` linear memory.
 public default_ecs_initial_pages : U32 = 16
+
 ;;; Default maximum Wasm 64 KiB page count for the shared `("grout", "ecs")` linear memory.
 public default_ecs_max_pages : U32 = 1024
 
@@ -75,6 +36,7 @@ public baseModPolicy = fun -> /ext/PolicySpec 'C with [
 ].
     p = local (/ext/PolicySpec 'C).init ()
     unwind defer p.deinit ()
+
     p.allowCap "grout.ecs"
     p.allowCap "grout.ecs.slab"
     p.allowCap "grout.events"
@@ -98,6 +60,7 @@ public inputModPolicy = fun -> /ext/PolicySpec 'C with [
 ].
     p = local (/ext/PolicySpec 'C).init ()
     unwind defer p.deinit ()
+
     p.allowCap "grout.ecs"
     p.allowCap "grout.ecs.slab"
     p.allowCap "grout.events"
@@ -121,6 +84,7 @@ public fullHostPolicy = fun -> /ext/PolicySpec 'C with [
 ].
     p = local (/ext/PolicySpec 'C).init ()
     unwind defer p.deinit ()
+
     p.allowCap "grout.ecs"
     p.allowCap "grout.ecs.slab"
     p.allowCap "grout.events"
@@ -142,12 +106,15 @@ public summarizePolicy = fun spec: ptr $Rp (/ext/PolicySpec 'C) -> Ecs/Permissio
     with [/mem/Read Rp, /mem/Read 'C].
         allow_gpu = match spec.findCapRule "grout.gfx".
             val r => r.policy != .deny
+
             null => match spec.findCapRule "mosaic.render".
                 val r2 => r2.policy != .deny
                 null => false
+
         allow_ecs_w = match spec.findMemRule "grout" "ecs".
             val mr => mr.policy != .deny and mr.max_access == .read_write
             null => false
+
         Ecs/PermissionPolicy{
             .default_policy = .allow
             .allow_ecs_write = allow_ecs_w
@@ -193,10 +160,6 @@ public ModPolicyEntry = struct {
     ;;; Capability and memory policy enforced on instantiation and hot reload.
     .policy: /ext/PolicySpec 'C = (/ext/PolicySpec 'C).init ()
 }
-
-WasmHandlerBoxList = /mem/ArrayList 'C ptr 'C WasmHandlerBox
-GuestSlotList = /mem/ArrayList 'C GuestSlot
-PolicyEntryList = /mem/ArrayList 'C ModPolicyEntry
 
 ;;; Shared native host state referenced by Wasmtime callbacks, `ModWasmBackend`, and `GuestSwapBackend`.
 public WasmHostContext = newtype struct {
@@ -262,36 +225,47 @@ public WasmHostContext = newtype struct {
     ].
         self.clearStaged ()
         pi = local USize 0
+
         while pi < self.policies.len ().
             pe = self.policies.getPtr pi catch unreachable
             pe.mod_id.deinit ()
             pe.policy.deinit ()
             pi <- pi + 1
+
         self.policies.deinit ()
         gi = local USize 0
+
         while gi < self.guests.len ().
             gp = self.guests.getPtr gi catch unreachable
+
             when gp.active.
                 self.hook_bridge.unregisterGuest gp.guest_id
+
                 when gp.guest is val gptr.
                     gptr.deinit ()
                     /mem/destroy gptr
                     gp.guest <- null
+
                 when gp.env is val ep.
                     ep.deinit ()
                     /mem/destroy ep
                     gp.env <- null
+
                 gp.active <- false
+
             gp.mod_id.deinit ()
             gi <- gi + 1
+
         self.guests.deinit ()
         self.staged_mod_id.deinit ()
 
         hi = local USize 0
+
         while hi < self.wasm_handlers.len ().
             bp = self.wasm_handlers.get hi catch unreachable
             /mem/destroy bp
             hi <- hi + 1
+
         self.wasm_handlers.deinit ()
         self.cursors.deinit ()
 
@@ -308,25 +282,35 @@ public WasmHostContext = newtype struct {
     setModPolicy = fun self: ptr $R Self, mod_id: str $Rm, policy: /ext/PolicySpec 'C -> ()
         with [/mem/ReadWrite R, /mem/Read Rm, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
             i = local USize 0
+
             while i < self.policies.len ().
                 pe = self.policies.getPtr i catch unreachable
+
                 when /str/eql (pe.mod_id.slice ()) mod_id.
                     pe.policy.deinit ()
                     pe.policy <- policy
+
                     return
+
                 i <- i + 1
+
             id_copy = local (/mem/ArrayList 'C U8).fromSlice mod_id
             unwind defer id_copy.deinit ()
+
             self.policies.append ModPolicyEntry{ .mod_id = id_copy, .policy = policy }
 
     ;;; Look up an explicit `/ext/PolicySpec 'C` registered for `mod_id`, or `null`.
     findModPolicy = fun self: ptr $R Self, mod_id: str $Rm -> opt ptr 'C (/ext/PolicySpec 'C)
         with [/mem/Read R, /mem/Read Rm, /mem/Read 'C].
             i = local USize 0
+
             while i < self.policies.len ().
                 pe = self.policies.getPtr i catch unreachable
+
                 when /str/eql (pe.mod_id.slice ()) mod_id. return @pe.policy
+
                 i <- i + 1
+
             null
 
     ;;; Discard any staged hot-reload candidate instance.
@@ -341,10 +325,12 @@ public WasmHostContext = newtype struct {
                 sg.deinit ()
                 /mem/destroy sg
                 self.staged_guest <- null
+
             when self.staged_env is val ep.
                 ep.deinit ()
                 /mem/destroy ep
                 self.staged_env <- null
+
             self.staged_active <- false
             self.staged_mod_id.clear ()
 
@@ -352,25 +338,34 @@ public WasmHostContext = newtype struct {
     findGuestSlotPtr = fun self: ptr $R Self, guest_id: U32 -> opt ptr 'C GuestSlot
         with [/mem/Read R, /mem/Read 'C].
             i = local USize 0
+
             while i < self.guests.len ().
                 gp = self.guests.getPtr i catch unreachable
+
                 when gp.active, gp.guest_id == guest_id. return gp
+
                 i <- i + 1
+
             null
 
     ;;; Look up an active `GuestSlot` by `mod_id`.
     findGuestSlotByModId = fun self: ptr $R Self, mod_id: str $Rm -> opt ptr 'C GuestSlot
         with [/mem/Read R, /mem/Read Rm, /mem/Read 'C].
             i = local USize 0
+
             while i < self.guests.len ().
                 gp = self.guests.getPtr i catch unreachable
+
                 when gp.active, /str/eql (gp.mod_id.slice ()) mod_id. return gp
+
                 i <- i + 1
+
             null
 
     ;;; Borrow the innermost active ECS `EventContext`, or `null` outside event dispatch.
     activeEvCtx = fun self: ptr $R Self -> opt ptr 'C EventContext with [/mem/Read R].
         when self.ev_depth == 0. return null
+
         (@self.active_ev_ctxs)[/instr/castWrap USize (self.ev_depth - 1)]
 
     ;;; Push a re-entrant ECS `EventContext` onto the active stack.
@@ -390,1609 +385,35 @@ public WasmHostContext = newtype struct {
         with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
             slab = self.world.slabPtr ()
             free_b = slab.bytesFree ()
+
             when free_b >= min_free_bytes. return
+
             need = min_free_bytes - free_b
             cur_cap = slab.bytesCapacity ()
+
             delta_bytes = if need > cur_cap. need else cur_cap
+
             pages = (/instr/castWrap U64 delta_bytes + 65535) / 65536
             err_b = local (/mem/ArrayList 'C U8).empty
             defer err_b.deinit ()
+
             _ = self.rt.growMemory self.ecs_mem_id pages @err_b orelse /ctrl/fail 'OutOfMemory "failed to grow Wasmtime ECS memory"
             ms = self.rt.memoryData self.ecs_mem_id orelse /ctrl/fail 'WasmMemoryError "failed to read grown ECS memory"
             mp = ms.ptr orelse /ctrl/fail 'WasmMemoryError "grown ECS memory pointer is null"
             fresh_sl : str 'C = /unsafe/eraseAction mp[0 ..< ms.len]
             self.world.syncExternalBuffer fresh_sl
 
-;; Low-level Wasmtime callback marshaling helpers
-
-private ctxFromEnv = fun env: opt ptr 'C Opaque -> ptr 'C WasmHostContext.
-    /unsafe/eraseAction. /refl/bitCast (ptr 'C WasmHostContext) (env orelse unreachable)
-
-private argU32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> U32 with [/mem/Read 'C].
-    a = args orelse unreachable
-    WRT/asU32 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
-
-private argI32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> I32 with [/mem/Read 'C].
-    a = args orelse unreachable
-    WRT/asI32 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
-
-private argU64 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> U64 with [/mem/Read 'C].
-    a = args orelse unreachable
-    WRT/asU64 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
-
-private argF32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> F32 with [/mem/Read 'C].
-    a = args orelse unreachable
-    WRT/asF32 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
-
-private setResAt = fun results: opt ptr 'C buffer WT/TessVal, idx: USize, v: WRT/WasmVal -> () with [/mem/Write 'C].
-    when results is val r.
-        p : ptr 'C WT/TessVal = /unsafe/eraseAction @r[idx]
-        p.* <- WRT/toRawVal v
-
 ;;; Borrow a bounds-checked slice from the active Wasm caller's default Memory 0.
 public readCallerMem0 = fun caller: opt ptr 'C Opaque, ptr_off: U32, len: U32 -> str 'C
     with [/host/Interop, /ctrl/Err].
         when len == 0. return /mem/emptySlice 'C U8
+
         ms = WRT/callerMemory caller "memory" orelse /ctrl/fail 'WasmMemoryError "guest missing default 'memory' export"
         off_u = /instr/castWrap USize ptr_off
         len_u = /instr/castWrap USize len
         /ctrl/assert 'OutOfBounds (off_u <= ms.len and len_u <= ms.len - off_u). "guest Memory 0 slice out of bounds"
         mp = ms.ptr orelse /ctrl/fail 'WasmMemoryError "guest Memory 0 pointer is null"
         /unsafe/eraseAction mp[off_u ..< off_u + len_u]
-
-private runCb = fun
-    env: opt ptr 'C Opaque
-    caller: opt ptr 'C Opaque
-    err_buf: opt ptr 'C buffer U8
-    err_cap: USize
-    err_len: opt ptr 'C USize
-    body: fun ptr 'C WasmHostContext -> () with [
-        /mem/ReadWrite 'Shared
-        /mem/ReadWrite 'C
-        /mem/Alloc 'C
-        /host/Interop
-        /ctrl/Err
-    ]
--> Bool with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'C, /host/Interop].
-    hctx = ctxFromEnv env
-    hctx.rt.pushCaller caller
-    defer hctx.rt.popCaller ()
-    do
-        /c/c_allocator.run fun.
-            body hctx
-            true
-    where
-        /ctrl/Err => fun e: /ctrl/Error -> Bool. WRT/writeCallbackErr e.msg err_buf err_cap err_len
-
-;; Re-entrant Wasm32 ECS event trampoline staging (comp, ev) in guest Memory 0 scratch
-
-;; tess-lint: allow(unused_effect)
-private wasmEventTrampoline : ErasedHandlerFn = fun
-    ctx: ptr 'C EventContext
-    entity: EntityId
-    comp_raw: opt ptr 'C Opaque
-    event_raw: ptr 'C Opaque
-    user_data: U64
--> EventResult with [
-    /mem/ReadWrite 'Shared
-    /mem/ReadWrite 'C
-    /host/Interop
-    /ctrl/Err
-].
-    box_p : ptr 'C WasmHandlerBox = /unsafe/eraseAction. /refl/bitCast (ptr 'C WasmHandlerBox) (/instr/castWrap USize user_data)
-    hctx : ptr 'C WasmHostContext = /unsafe/eraseAction. /refl/bitCast (ptr 'C WasmHostContext) box_p.host_ctx
-    slot_p = hctx.findGuestSlotPtr box_p.guest_id orelse /ctrl/fail 'InvalidState "Wasm event handler references inactive guest"
-    gptr = slot_p.guest orelse /ctrl/fail 'InvalidState "Wasm event handler guest pointer is null"
-
-    hctx.pushEvCtx ctx
-    defer hctx.popEvCtx ()
-
-    prev_gid = hctx.current_guest_id
-    prev_oid = hctx.current_owner_id
-    hctx.current_guest_id <- box_p.guest_id
-    hctx.current_owner_id <- box_p.owner_id
-    defer do
-        hctx.current_guest_id <- prev_gid
-        hctx.current_owner_id <- prev_oid
-
-    saved_scratch = gptr.saveScratch ()
-    defer gptr.resetScratch saved_scratch
-
-    comp_addr = local U32 0
-    when comp_raw is val cp, box_p.comp_size > 0.
-        ca = gptr.allocScratch box_p.comp_size 8
-        comp_addr <- ca
-        src_sl : str 'C = /unsafe/eraseAction. do
-            sb : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) cp
-            sb[0 ..< /instr/castWrap USize box_p.comp_size]
-        gptr.writeMem0 ca src_sl
-
-    ev_addr = local U32 0
-    when box_p.ev_size > 0.
-        ea = gptr.allocScratch box_p.ev_size 8
-        ev_addr <- ea
-        src_ev : str 'C = /unsafe/eraseAction. do
-            sb : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) event_raw
-            sb[0 ..< /instr/castWrap USize box_p.ev_size]
-        gptr.writeMem0 ea src_ev
-
-    args_arr = local [
-        WRT/valU32 box_p.guest_slot
-        WRT/valU64 (entity.raw ())
-        WRT/valU32 comp_addr
-        WRT/valU32 ev_addr
-    ]
-    res_arr = local [WRT/valU32 0]
-    disp_name : str 'Constant = if gptr.hasExport "grout_dispatch_event".
-        "grout_dispatch_event"
-    else
-        "mosaic_dispatch_event"
-    /c/c_allocator.run fun.
-        gptr.call disp_name args_arr[0 ..< 4] res_arr[0 ..< 1]
-
-    when comp_raw is val cp, box_p.comp_size > 0.
-        dst_sl : str 'C = /unsafe/eraseAction. do
-            db : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) cp
-            db[0 ..< /instr/castWrap USize box_p.comp_size]
-        gptr.readMem0 comp_addr dst_sl
-
-    when box_p.ev_size > 0.
-        dst_ev : str 'C = /unsafe/eraseAction. do
-            db : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) event_raw
-            db[0 ..< /instr/castWrap USize box_p.ev_size]
-        gptr.readMem0 ev_addr dst_ev
-
-    Ecs/eventResultFromU32 (WRT/asU32 res_arr[0])
-
-;; "grout.ecs" host callbacks
-
-private cbEcsActiveWorld : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valU32 ((hctx.world.worldId ()).raw ()))
-
-private cbEcsRegisterComponent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-        cid = hctx.world.registerComponentRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
-        setResAt res 0 (WRT/valU32 (cid.raw ()))
-
-private cbEcsRegisterResource : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-        rid = hctx.world.registerResourceRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
-        setResAt res 0 (WRT/valU32 (rid.raw ()))
-
-private cbEcsRegisterEvent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-        eid = hctx.world.registerEventRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
-        setResAt res 0 (WRT/valU32 (eid.raw ()))
-
-private cbEcsRegisterRelation : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-        kind : RelationKind = if argU32 args 2 == 1. .multi else .exclusive
-        rel = hctx.world.registerRelation nm kind
-        setResAt res 0 (WRT/valU32 (rel.id.raw ()))
-        setResAt res 1 (WRT/valU32 (if rel.kind == .multi. 1 else 0))
-
-private cbEcsSpawn : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        e = match hctx.activeEvCtx ().
-            val ctx => ctx.spawn ()
-            null => hctx.world.spawn ()
-        setResAt res 0 (WRT/valU64 (e.raw ()))
-
-private cbEcsDespawn : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        e = EntityId (argU64 args 0)
-        match hctx.activeEvCtx ().
-            val ctx => ctx.despawn e
-            null => hctx.world.despawn e
-
-private cbEcsAddRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        e = EntityId (argU64 args 0)
-        cid = ComponentId (argU32 args 1)
-        data = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-        match hctx.activeEvCtx ().
-            val ctx => ctx.addRaw e cid data
-            null => hctx.world.addRaw e cid data
-
-private cbEcsRemoveRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        e = EntityId (argU64 args 0)
-        cid = ComponentId (argU32 args 1)
-        match hctx.activeEvCtx ().
-            val ctx => ctx.removeRaw e cid
-            null => hctx.world.removeRaw e cid
-
-private cbEcsReadRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        e = EntityId (argU64 args 0)
-        cid = ComponentId (argU32 args 1)
-        out_buf = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-        n = hctx.world.readCompRaw e cid out_buf
-        setResAt res 0 (WRT/valU32 n)
-
-private cbEcsWriteRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        e = EntityId (argU64 args 0)
-        cid = ComponentId (argU32 args 1)
-        data = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-        ok = hctx.world.writeCompRaw e cid data
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbEcsHasComp : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        e = EntityId (argU64 args 0)
-        cid = ComponentId (argU32 args 1)
-        ok = match hctx.activeEvCtx ().
-            val ctx => ctx.hasCompId e cid
-            null => hctx.world.hasCompId e cid
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbEcsGetCompOffset : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        e = EntityId (argU64 args 0)
-        cid = ComponentId (argU32 args 1)
-        off = match hctx.activeEvCtx ().
-            val ctx => ctx.getCompOffset e cid
-            null => hctx.world.getCompOffset e cid
-        setResAt res 0 (WRT/valU32 off)
-
-private cbEcsInsertResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        rid = ResourceId (argU32 args 0)
-        data = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-        hctx.ensureEcsHeadroom 4096
-        hctx.world.insertResourceRaw rid data
-
-private cbEcsReadResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        rid = ResourceId (argU32 args 0)
-        out_buf = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-        copied = match hctx.world.readResourceRaw rid.
-            val src => if src.len == 0.
-                U32 0
-            else do
-                /ctrl/assert 'BufferTooSmall (out_buf.len >= src.len). "readResourceRaw buffer too small"
-                /mem/move out_buf[0 ..< src.len] src
-                /instr/castWrap U32 src.len
-            null => U32 0
-        setResAt res 0 (WRT/valU32 copied)
-
-private cbEcsRemoveResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = hctx.world.removeResourceId (ResourceId (argU32 args 0))
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbEcsHasResource : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = hctx.world.hasResourceId (ResourceId (argU32 args 0))
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbEcsGetResourceOffset : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        off = hctx.world.getResourceOffset (ResourceId (argU32 args 0))
-        setResAt res 0 (WRT/valU32 off)
-
-private unpackRel = fun id_u32: U32, kind_u32: U32 -> Relation.
-    Relation{
-        .id = RelationId id_u32
-        .kind = if kind_u32 == 1. .multi else .exclusive
-    }
-
-private cbEcsLink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        src = EntityId (argU64 args 0)
-        rel = unpackRel (argU32 args 1) (argU32 args 2)
-        dst = EntityId (argU64 args 3)
-        match hctx.activeEvCtx ().
-            val ctx => ctx.link src rel dst
-            null => hctx.world.link src rel dst
-
-private cbEcsUnlink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        src = EntityId (argU64 args 0)
-        rel = unpackRel (argU32 args 1) (argU32 args 2)
-        dst = EntityId (argU64 args 3)
-        match hctx.activeEvCtx ().
-            val ctx => ctx.unlink src rel dst
-            null => hctx.world.unlink src rel dst
-
-private cbEcsUnlinkAll : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        src = EntityId (argU64 args 0)
-        rel = unpackRel (argU32 args 1) (argU32 args 2)
-        match hctx.activeEvCtx ().
-            val ctx => ctx.unlinkAll src rel
-            null => hctx.world.unlinkAll src rel
-
-private cbEcsTargetOf : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        src = EntityId (argU64 args 0)
-        rel = unpackRel (argU32 args 1) (argU32 args 2)
-        tgt = match hctx.activeEvCtx ().
-            val ctx => ctx.targetOf src rel
-            null => hctx.world.targetOf src rel
-        match tgt.
-            val e => do
-                setResAt res 0 (WRT/valU64 (e.raw ()))
-                setResAt res 1 (WRT/valU32 1)
-            null => do
-                setResAt res 0 (WRT/valU64 0)
-                setResAt res 1 (WRT/valU32 0)
-
-private cbEcsHasEdge : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        src = EntityId (argU64 args 0)
-        rel = unpackRel (argU32 args 1) (argU32 args 2)
-        dst = EntityId (argU64 args 3)
-        ok = match hctx.activeEvCtx ().
-            val ctx => ctx.hasEdge src rel dst
-            null => hctx.world.hasEdge src rel dst
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbEcsFlush : WT/TessHostCallback = fun env, caller, _a, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        hctx.ensureEcsHeadroom 65536
-        hctx.world.flush ()
-
-private cbEcsIsAlive : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        e = EntityId (argU64 args 0)
-        ok = match hctx.activeEvCtx ().
-            val ctx => ctx.isAlive e
-            null => hctx.world.isAlive e
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbEcsEntityCount : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valU32 (hctx.world.entityCount ()))
-
-private cbEcsQueryBegin : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ;; Wasm32 layout of `QuerySpec` (92 bytes):
-        ;; n_comps@0, c0@4, c1@8, c2@12, c3@16,
-        ;; with_ids.buffer@20..52, with_ids.count@52,
-        ;; without_ids.buffer@56..88, without_ids.count@88.
-        raw = readCallerMem0 caller (argU32 args 0) 92
-        flt = local QueryFilter.none
-        nw = /bits/readLeU32 raw 52
-        i = local USize 0
-        while i < /instr/castWrap USize nw, i < 8.
-            flt <- flt.withCompId (ComponentId (/bits/readLeU32 raw (20 + i * 4)))
-            i <- i + 1
-        nwo = /bits/readLeU32 raw 88
-        j = local USize 0
-        while j < /instr/castWrap USize nwo, j < 8.
-            flt <- flt.withoutCompId (ComponentId (/bits/readLeU32 raw (56 + j * 4)))
-            j <- j + 1
-        spec = QuerySpec{
-            .n_comps = /bits/readLeU32 raw 0
-            .c0 = ComponentId (/bits/readLeU32 raw 4)
-            .c1 = ComponentId (/bits/readLeU32 raw 8)
-            .c2 = ComponentId (/bits/readLeU32 raw 12)
-            .c3 = ComponentId (/bits/readLeU32 raw 16)
-            .filter = flt
-        }
-        qh = hctx.cursors.begin spec
-        setResAt res 0 (WRT/valU32 qh)
-
-private cbEcsQueryNext : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ;; `sret` return for `opt ChunkDesc` (28 bytes: 6x U32 ChunkDesc @0..24 + tag U8 @24).
-        sret_ptr = argU32 args 0
-        qh = argU32 args 1
-        out_sl = readCallerMem0 caller sret_ptr 28
-        match hctx.cursors.next hctx.world qh.
-            val ch => do
-                /bits/writeLeU32 out_sl 0 ch.entities_off
-                /bits/writeLeU32 out_sl 4 ch.col0_off
-                /bits/writeLeU32 out_sl 8 ch.col1_off
-                /bits/writeLeU32 out_sl 12 ch.col2_off
-                /bits/writeLeU32 out_sl 16 ch.col3_off
-                /bits/writeLeU32 out_sl 20 ch.count
-                out_sl[24] <- 1
-                out_sl[25] <- 0
-                out_sl[26] <- 0
-                out_sl[27] <- 0
-            null => /mem/fill out_sl 0
-
-private cbEcsQueryEnd : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        hctx.cursors.end (argU32 args 0)
-
-;; "grout.ecs.slab" host callback (returns 0 on Wasm32: base of imported `"grout"/"ecs"` linear memory)
-
-private cbSlabBaseAddr : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun _hctx.
-        setResAt res 0 (WRT/valU64 0)
-
-;; "grout.events" host callbacks
-
-private cbEventsOnEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        cid = ComponentId (argU32 args 0)
-        eid = EventId (argU32 args 1)
-        prio = argI32 args 2
-        slot = argU32 args 3
-        comp_sz = argU32 args 4
-        ev_sz = argU32 args 5
-
-        box_p = /mem/create 'C WasmHandlerBox
-        box_p.* <- WasmHandlerBox{
-            .host_ctx = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) hctx
-            .guest_id = hctx.current_guest_id
-            .owner_id = hctx.current_owner_id
-            .guest_slot = slot
-            .comp_size = comp_sz
-            .ev_size = ev_sz
-        }
-        hctx.wasm_handlers.append box_p
-        ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize box_p)
-        hctx.world.onEventRawOwned cid eid prio wasmEventTrampoline ud hctx.current_owner_id
-
-private cbEventsOnGlobalEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        eid = EventId (argU32 args 0)
-        prio = argI32 args 1
-        slot = argU32 args 2
-        ev_sz = argU32 args 3
-
-        box_p = /mem/create 'C WasmHandlerBox
-        box_p.* <- WasmHandlerBox{
-            .host_ctx = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) hctx
-            .guest_id = hctx.current_guest_id
-            .owner_id = hctx.current_owner_id
-            .guest_slot = slot
-            .comp_size = 0
-            .ev_size = ev_sz
-        }
-        hctx.wasm_handlers.append box_p
-        ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize box_p)
-        hctx.world.onGlobalEventRawOwned eid prio wasmEventTrampoline ud hctx.current_owner_id
-
-private cbEventsFireRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        eid = EventId (argU32 args 0)
-        tgt = EntityId (argU64 args 1)
-        pay_off = argU32 args 2
-        pay_len = argU32 args 3
-        prop_off = argU32 args 4
-        prop_len = argU32 args 5
-
-        prop_raw = readCallerMem0 caller prop_off prop_len
-        wp = local WirePropagation{}
-        /unsafe/eraseAction. /mem/copyFromBytes @wp prop_raw
-        prop = Ecs/unpackPropagation wp
-
-        ;; Copy payload out of guest Memory 0 before firing (re-entrant Wasm calls may grow Memory 0)
-        pay_copy = local (/mem/ArrayList 'C U8).empty
-        defer pay_copy.deinit ()
-        when pay_len > 0.
-            src_pay = readCallerMem0 caller pay_off pay_len
-            pay_copy.appendSlice src_pay
-
-        ev_res = match hctx.activeEvCtx ().
-            val ctx => ctx.fireRaw eid tgt (pay_copy.slice ()) prop
-            null => hctx.world.fireRaw eid tgt (pay_copy.slice ()) prop
-
-        ;; Write mutated payload back into guest Memory 0 (re-fetching slice in case memory grew)
-        when pay_len > 0.
-            dst_pay = readCallerMem0 caller pay_off pay_len
-            /mem/move dst_pay (pay_copy.slice ())
-
-        setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
-
-private cbEventsFireGlobalRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        eid = EventId (argU32 args 0)
-        pay_off = argU32 args 1
-        pay_len = argU32 args 2
-
-        pay_copy = local (/mem/ArrayList 'C U8).empty
-        defer pay_copy.deinit ()
-        when pay_len > 0.
-            src_pay = readCallerMem0 caller pay_off pay_len
-            pay_copy.appendSlice src_pay
-
-        ev_res = match hctx.activeEvCtx ().
-            val ctx => ctx.fireGlobalRaw eid (pay_copy.slice ())
-            null => hctx.world.fireGlobalRaw eid (pay_copy.slice ())
-
-        when pay_len > 0.
-            dst_pay = readCallerMem0 caller pay_off pay_len
-            /mem/move dst_pay (pay_copy.slice ())
-
-        setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
-
-private cbEventsSendRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        eid = EventId (argU32 args 0)
-        pay_off = argU32 args 1
-        pay_len = argU32 args 2
-        pay_sl = readCallerMem0 caller pay_off pay_len
-        hctx.world.sendRaw eid pay_sl
-
-private cbEventsReadCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        eid = EventId (argU32 args 0)
-        since_seq = argU64 args 1
-        cnt = hctx.world.readEventCount eid since_seq
-        setResAt res 0 (WRT/valU32 cnt)
-
-private cbEventsReadAt : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        eid = EventId (argU32 args 0)
-        since_seq = argU64 args 1
-        idx = argU32 args 2
-        out_off = argU32 args 3
-        out_len = argU32 args 4
-        out_sl = readCallerMem0 caller out_off out_len
-        next_seq = hctx.world.readEventAt eid since_seq idx out_sl
-        setResAt res 0 (WRT/valU64 next_seq)
-
-private cbEventsClearQueue : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        eid = EventId (argU32 args 0)
-        hctx.world.clearEventQueue eid
-
-;; "grout.time" host callbacks
-
-private cbTimeDelta : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valF32 hctx.time.dt)
-
-private cbTimeElapsed : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valF64 hctx.time.elapsed)
-
-private cbTimeFrame : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valU64 hctx.time.frame)
-
-private cbTimeNowNs : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valI64 (/instr/castWrap I64 hctx.time.now_ns))
-
-;; "grout.input" host callbacks
-
-private cbInputKeyDown : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = hctx.input.isKeyDown (/instr/castWrap U16 (argU32 args 0))
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbInputKeyPressed : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = hctx.input.isKeyPressed (/instr/castWrap U16 (argU32 args 0))
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbInputKeyRepeated : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = hctx.input.isKeyRepeated (/instr/castWrap U16 (argU32 args 0))
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbInputMouseX : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valF32 hctx.input.mouse_x)
-
-private cbInputMouseY : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valF32 hctx.input.mouse_y)
-
-private cbInputMouseDown : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = hctx.input.isMouseDown (/instr/castWrap U8 (argU32 args 0))
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbInputScrollX : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valF32 hctx.input.scroll_x)
-
-private cbInputScrollY : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valF32 hctx.input.scroll_y)
-
-private cbInputCharCount : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valU32 (hctx.input.charCount ()))
-
-private cbInputCharAt : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        setResAt res 0 (WRT/valU32 (hctx.input.charAt (argU32 args 0)))
-
-;; "grout.audio" host callbacks
-
-private cbAudioLoadWav : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        cid = match hctx.audio.
-            val ae => do
-                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                ae.loadWavBytesAtomic bytes catch Audio/ClipId.invalid
-            null => Audio/ClipId.invalid
-        setResAt res 0 (WRT/valU32 (cid.raw ()))
-
-private cbAudioLoadQoa : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        cid = match hctx.audio.
-            val ae => do
-                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                ae.loadQoaBytesAtomic bytes catch Audio/ClipId.invalid
-            null => Audio/ClipId.invalid
-        setResAt res 0 (WRT/valU32 (cid.raw ()))
-
-private cbAudioLoadOgg : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        cid = match hctx.audio.
-            val ae => do
-                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                ae.loadOggBytesAtomic bytes catch Audio/ClipId.invalid
-            null => Audio/ClipId.invalid
-        setResAt res 0 (WRT/valU32 (cid.raw ()))
-
-private cbAudioLoadPcmF32 : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        cid = match hctx.audio.
-            val ae => do
-                ptr_off = argU32 args 0
-                elem_len = argU32 args 1
-                sr = argU32 args 2
-                ch = argU32 args 3
-                bytes = readCallerMem0 caller ptr_off (elem_len * 4)
-                n = USize elem_len
-                tmp = local (/mem/ArrayList 'C F32).empty
-                defer tmp.deinit ()
-                tmp.ensureCapacity n
-                i = local USize 0
-                while i < n.
-                    raw = /bits/readLeU32 bytes (i * 4)
-                    tmp.append (/refl/bitCast F32 raw)
-                    i <- i + 1
-                ae.loadPcmF32Atomic (tmp.slice ()) sr ch catch Audio/ClipId.invalid
-            null => Audio/ClipId.invalid
-        setResAt res 0 (WRT/valU32 (cid.raw ()))
-
-private cbAudioUnloadClip : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            ae.unloadClipAtomic (Audio/ClipId (argU32 args 0)) catch ()
-
-private cbAudioPlay : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        vid = match hctx.audio.
-            val ae => ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) Audio/PlayParams{
-                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
-                .gain = argF32 args 2
-                .pitch = argF32 args 3
-                .pan = argF32 args 4
-                .looping = argU32 args 5 != 0
-            }
-            null => Audio/VoiceId.invalid
-        setResAt res 0 (WRT/valU32 (vid.raw ()))
-
-private cbAudioPlay3D : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        vid = match hctx.audio.
-            val ae => ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) Audio/PlayParams{
-                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
-                .gain = argF32 args 2
-                .pitch = argF32 args 3
-                .looping = argU32 args 4 != 0
-                .spatial = true
-                .pos = [argF32 args 5, argF32 args 6, argF32 args 7]
-                .ref_distance = argF32 args 8
-                .max_distance = argF32 args 9
-            }
-            null => Audio/VoiceId.invalid
-        setResAt res 0 (WRT/valU32 (vid.raw ()))
-
-private cbAudioStop : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.stop_voice {
-                .voice_id = Audio/VoiceId (argU32 args 0)
-                .fade_out_sec = argF32 args 1
-            })
-
-private cbAudioSetVoicePaused : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.set_voice_paused {
-                .voice_id = Audio/VoiceId (argU32 args 0)
-                .paused = argU32 args 1 != 0
-            })
-
-private cbAudioSetVoiceGain : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.set_voice_gain {
-                .voice_id = Audio/VoiceId (argU32 args 0)
-                .gain = argF32 args 1
-                .ramp_sec = argF32 args 2
-            })
-
-private cbAudioSetVoicePitch : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.set_voice_pitch {
-                .voice_id = Audio/VoiceId (argU32 args 0)
-                .pitch = argF32 args 1
-            })
-
-private cbAudioSetVoicePan : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.set_voice_pan {
-                .voice_id = Audio/VoiceId (argU32 args 0)
-                .pan = argF32 args 1
-            })
-
-private cbAudioSetVoicePos : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.set_voice_pos {
-                .voice_id = Audio/VoiceId (argU32 args 0)
-                .pos = [argF32 args 1, argF32 args 2, argF32 args 3]
-            })
-
-private cbAudioIsVoicePlaying : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.audio.
-            val ae => (ae.mixerPtr ()).isVoiceActive (Audio/VoiceId (argU32 args 0))
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbAudioSetBusGain : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.set_bus_gain {
-                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 0))
-                .gain = argF32 args 1
-                .ramp_sec = argF32 args 2
-            })
-
-private cbAudioSetBusMuted : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.set_bus_mute {
-                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 0))
-                .muted = argU32 args 1 != 0
-            })
-
-private cbAudioSetBusLowpass : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.set_bus_lowpass {
-                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 0))
-                .cutoff_hz = argF32 args 1
-            })
-
-private cbAudioSetListener3D : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.set_listener Audio/Listener3D{
-                .pos = [argF32 args 0, argF32 args 1, argF32 args 2]
-                .forward = [argF32 args 3, argF32 args 4, argF32 args 5]
-                .up = [argF32 args 6, argF32 args 7, argF32 args 8]
-            })
-
-private cbAudioStopAll : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.audio is val ae.
-            _ = (ae.ringPtr ()).pushAtomic (.stop_all (argF32 args 0))
-
-private cbAudioSampleRate : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        sr = match hctx.audio.
-            val ae => ae.sampleRate ()
-            null => U32 48000
-        setResAt res 0 (WRT/valU32 sr)
-
-;; "grout.image" host callbacks
-
-private cbImageDecodeAuto : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        id = match hctx.images.
-            val st => do
-                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                st.decodeAuto bytes catch Img/ImageId.invalid
-            null => Img/ImageId.invalid
-        setResAt res 0 (WRT/valU32 (id.raw ()))
-
-private cbImageDecodeAs : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        id = match hctx.images.
-            val st => do
-                fmt = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                bytes = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-                st.decodeAs fmt bytes catch Img/ImageId.invalid
-            null => Img/ImageId.invalid
-        setResAt res 0 (WRT/valU32 (id.raw ()))
-
-private cbImageGenMips : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.images.
-            val st => do
-                fc = argU32 args 1
-                flt: Img/MipFilter = if fc == 0. .box
-                    else if fc == 1. .triangle
-                    else if fc == 2. .lanczos3
-                    else if fc == 3. .kaiser
-                    else .nearest
-                st.generateMipmaps (Img/ImageId (argU32 args 0)) flt catch false
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbImageEncodeAs : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        blen = match hctx.images.
-            val st => do
-                fmt = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-                q = /instr/castWrap U8 (/math/clamp (argU32 args 3) 1 100)
-                st.encodeAs (Img/ImageId (argU32 args 0)) fmt Img/EncodeOptions{ .jpeg_quality = q } catch U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 blen)
-
-private cbImageReadEncoded : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        copied = match hctx.images.
-            val st => do
-                dst = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                src = st.lastEncodedBytes ()
-                n = /math/min src.len dst.len
-                when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
-                /instr/castWrap U32 n
-            null => U32 0
-        setResAt res 0 (WRT/valU32 copied)
-
-private cbImageWidth : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.info (Img/ImageId (argU32 args 0)).
-                val info => info.width
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageHeight : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.info (Img/ImageId (argU32 args 0)).
-                val info => info.height
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageFormat : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.info (Img/ImageId (argU32 args 0)).
-                val info => U32 (/refl/convert U8 info.format)
-                null => U32 3
-            null => U32 3
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageColorSpace : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.info (Img/ImageId (argU32 args 0)).
-                val info => U32 (/refl/convert U8 info.color_space)
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageAlphaMode : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.info (Img/ImageId (argU32 args 0)).
-                val info => U32 (/refl/convert U8 info.alpha_mode)
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageMipLevels : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.info (Img/ImageId (argU32 args 0)).
-                val info => info.mip_levels
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageMipWidth : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
-                val ml => ml.width
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageMipHeight : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
-                val ml => ml.height
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageMipByteLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
-                val ml => /instr/castWrap U32 ml.byte_len
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageMipRowStride : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.images.
-            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
-                val ml => ml.row_stride
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbImageReadMipBytes : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        copied = match hctx.images.
-            val st => do
-                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-                src = st.mipBytes (Img/ImageId (argU32 args 0)) (argU32 args 1)
-                n = /math/min src.len dst.len
-                when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
-                /instr/castWrap U32 n
-            null => U32 0
-        setResAt res 0 (WRT/valU32 copied)
-
-private cbImageUnload : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.images is val st.
-            _ = st.unload (Img/ImageId (argU32 args 0))
-
-;; "grout.gltf" host callbacks
-
-private cbGltfParseBytes : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        id = match hctx.gltfs.
-            val st => do
-                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                st.loadBytes bytes catch Gltf/GltfId.invalid
-            null => Gltf/GltfId.invalid
-        setResAt res 0 (WRT/valU32 (id.raw ()))
-
-private cbGltfUnload : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.gltfs is val st.
-            _ = st.unload (Gltf/GltfId (argU32 args 0))
-
-private cbGltfSceneCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => /instr/castWrap U32 (dp.scenes.len ())
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfDefaultScene : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => dp.activeSceneIndex () orelse U32 0
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfNodeCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => /instr/castWrap U32 (dp.nodes.len ())
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfMeshCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => /instr/castWrap U32 (dp.meshes.len ())
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfPrimitiveCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => do
-                    prims = dp.meshPrimitives (argU32 args 1) catch return ()
-                    /instr/castWrap U32 prims.len
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfMaterialCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => /instr/castWrap U32 (dp.materials.len ())
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfImageCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => /instr/castWrap U32 (dp.images.len ())
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfSkinCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => /instr/castWrap U32 (dp.skins.len ())
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfAnimationCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => /instr/castWrap U32 (dp.animations.len ())
-                null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfPrimitiveMaterial : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = local I32 -1
-        when hctx.gltfs is val st, st.getDocPtr (Gltf/GltfId (argU32 args 0)) is val dp.
-            do
-                prims = dp.meshPrimitives (argU32 args 1)
-                pi = USize (argU32 args 2)
-                when pi < prims.len, prims[pi].material is val mi.
-                    v <- /instr/castWrap I32 mi
-            where
-                /ctrl/Err => fun _: /ctrl/Error -> (). ()
-        setResAt res 0 (WRT/valI32 v)
-
-private cbGltfPrimitiveVertexCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => do
-                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
-                match md_opt.
-                    val md => /instr/castWrap U32 (md.vertices.len ())
-                    null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfPrimitiveIndexCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => do
-                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
-                match md_opt.
-                    val md => /instr/castWrap U32 (md.indices.len ())
-                    null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfReadPrimitiveVertices : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        copied = match hctx.gltfs.
-            val st => do
-                dst = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
-                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
-                match md_opt.
-                    val md => do
-                        verts = md.vertices.slice ()
-                        vsz = /refl/sizeOf Gltf/GltfPackedVertex
-                        max_v = /math/min verts.len (dst.len / vsz)
-                        i = local USize 0
-                        while i < max_v.
-                            pv = local Gltf/packVertex verts[i]
-                            raw = /unsafe/eraseAction (/mem/asBytes @pv)
-                            /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
-                            i <- i + 1
-                        /instr/castWrap U32 (max_v * vsz)
-                    null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 copied)
-
-private cbGltfReadPrimitiveIndices : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        copied = match hctx.gltfs.
-            val st => do
-                dst = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
-                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
-                match md_opt.
-                    val md => do
-                        inds = md.indices.slice ()
-                        max_i = /math/min inds.len (dst.len / 4)
-                        i = local USize 0
-                        while i < max_i.
-                            /bits/writeLeU32 dst (i * 4) inds[i]
-                            i <- i + 1
-                        /instr/castWrap U32 (max_i * 4)
-                    null => U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 copied)
-
-private cbGltfReadSceneBounds : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.gltfs.
-            val st => do
-                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-                if dst.len >= 24.
-                    bb = st.sceneBounds (Gltf/GltfId (argU32 args 0)) catch Gltf/GltfAabb.empty
-                    if bb.isValid ().
-                        arr = local [bb.min[0], bb.min[1], bb.min[2], bb.max[0], bb.max[1], bb.max[2]]
-                        raw = /unsafe/eraseAction (/mem/asBytes @arr)
-                        /mem/move dst[0 ..< 24] raw
-                        true
-                    else false
-                else false
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbGltfReadMaterial : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.gltfs.
-            val st => do
-                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-                sz = /refl/sizeOf Gltf/GltfMaterialPacked
-                if dst.len >= sz.
-                    match st.readMaterialPacked (Gltf/GltfId (argU32 args 0)) (argU32 args 1).
-                        val mp_v => do
-                            mp = local mp_v
-                            raw = /unsafe/eraseAction (/mem/asBytes @mp)
-                            /mem/move dst[0 ..< sz] raw
-                            true
-                        null => false
-                else false
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbGltfImageByteLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.gltfs.
-            val st => /instr/castWrap U32 (st.imageBytes (Gltf/GltfId (argU32 args 0)) (argU32 args 1)).len
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbGltfReadImageBytes : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        copied = match hctx.gltfs.
-            val st => do
-                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-                src = st.imageBytes (Gltf/GltfId (argU32 args 0)) (argU32 args 1)
-                n = /math/min src.len dst.len
-                when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
-                /instr/castWrap U32 n
-            null => U32 0
-        setResAt res 0 (WRT/valU32 copied)
-
-private cbGltfAnimationDuration : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        dur = match hctx.gltfs.
-            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
-                val dp => Gltf/animationDuration 'C dp (argU32 args 1) catch F32 0.0
-                null => F32 0.0
-            null => F32 0.0
-        setResAt res 0 (WRT/valF32 dur)
-
-private cbGltfEvaluatePose : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.gltfs.
-            val st => st.evaluatePose (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argI32 args 2) (argF32 args 3) (argU32 args 4 != 0) catch false
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbGltfNodeMesh : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = local I32 -1
-        when hctx.gltfs is val st, st.getDocPtr (Gltf/GltfId (argU32 args 0)) is val dp.
-            ni = USize (argU32 args 1)
-            when ni < dp.nodes.len ().
-                nd = dp.nodes.get ni catch unreachable
-                when nd.mesh is val mi. v <- /instr/castWrap I32 mi
-        setResAt res 0 (WRT/valI32 v)
-
-private cbGltfNodeSkin : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = local I32 -1
-        when hctx.gltfs is val st, st.getDocPtr (Gltf/GltfId (argU32 args 0)) is val dp.
-            ni = USize (argU32 args 1)
-            when ni < dp.nodes.len ().
-                nd = dp.nodes.get ni catch unreachable
-                when nd.skin is val si. v <- /instr/castWrap I32 si
-        setResAt res 0 (WRT/valI32 v)
-
-private cbGltfReadNodeWorldMatrix : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = local false
-        when hctx.gltfs is val st, st.getPosePtr (Gltf/GltfId (argU32 args 0)) is val pp.
-            dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-            wm = pp.world_matrices.slice ()
-            ni = USize (argU32 args 1)
-            when dst.len >= 64, ni < wm.len.
-                m = wm[ni]
-                arr = local [
-                    m.cols[0][0], m.cols[0][1], m.cols[0][2], m.cols[0][3]
-                    m.cols[1][0], m.cols[1][1], m.cols[1][2], m.cols[1][3]
-                    m.cols[2][0], m.cols[2][1], m.cols[2][2], m.cols[2][3]
-                    m.cols[3][0], m.cols[3][1], m.cols[3][2], m.cols[3][3]
-                ]
-                raw = /unsafe/eraseAction (/mem/asBytes @arr)
-                /mem/move dst[0 ..< 64] raw
-                ok <- true
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbGltfReadSkinnedVertices : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        copied = match hctx.gltfs.
-            val st => do
-                dst = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
-                packed = local (/mem/ArrayList 'C Gltf/GltfPackedVertex).empty
-                defer packed.deinit ()
-                ok = st.evaluateNodePrimitivePacked (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) @packed catch false
-                if ok.
-                    sl = packed.slice ()
-                    vsz = /refl/sizeOf Gltf/GltfPackedVertex
-                    max_v = /math/min sl.len (dst.len / vsz)
-                    i = local USize 0
-                    while i < max_v.
-                        pv = local sl[i]
-                        raw = /unsafe/eraseAction (/mem/asBytes @pv)
-                        /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
-                        i <- i + 1
-                    /instr/castWrap U32 (max_v * vsz)
-                else U32 0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 copied)
-
-;; "grout.net" host callbacks
-
-private cbNetHttpRequest : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        rid = match hctx.net.
-            val ne => do
-                method = argU32 args 0
-                url = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-                hdrs = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
-                body = readCallerMem0 caller (argU32 args 5) (argU32 args 6)
-                do
-                    /net/hostNet 'C fun.
-                        /net/hostDns fun.
-                            /crypto/hostRandom fun.
-                                ne.httpRequest method url hdrs body catch NetMod/HttpReqId.invalid
-                where
-                    /fs/hostFsRead 'C
-                    /time/host_wall_clock
-            null => NetMod/HttpReqId.invalid
-        setResAt res 0 (WRT/valU32 (rid.raw ()))
-
-private cbNetHttpPoll : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        st = match hctx.net.
-            val ne => ne.httpPoll (NetMod/HttpReqId (argU32 args 0))
-            null => (NetMod/HttpPollStatus .denied).toI32 ()
-        setResAt res 0 (WRT/valI32 st)
-
-private cbNetHttpStatus : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        st = match hctx.net.
-            val ne => ne.httpStatus (NetMod/HttpReqId (argU32 args 0))
-            null => U32 0
-        setResAt res 0 (WRT/valU32 st)
-
-private cbNetHttpBodyLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        n = match hctx.net.
-            val ne => ne.httpBodyLen (NetMod/HttpReqId (argU32 args 0))
-            null => U32 0
-        setResAt res 0 (WRT/valU32 n)
-
-private cbNetHttpReadBody : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        copied = match hctx.net.
-            val ne => do
-                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-                ne.httpReadBody (NetMod/HttpReqId (argU32 args 0)) (argU32 args 1) dst
-            null => U32 0
-        setResAt res 0 (WRT/valU32 copied)
-
-private cbNetHttpClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.net is val ne.
-            ne.httpClose (NetMod/HttpReqId (argU32 args 0))
-
-private cbNetWsConnect : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        wid = match hctx.net.
-            val ne => do
-                url = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                do
-                    /net/hostNet 'C fun.
-                        /net/hostDns fun.
-                            /crypto/hostRandom fun.
-                                ne.wsConnect url catch NetMod/WsId.invalid
-                where
-                    /fs/hostFsRead 'C
-                    /time/host_wall_clock
-            null => NetMod/WsId.invalid
-        setResAt res 0 (WRT/valU32 (wid.raw ()))
-
-private cbNetWsState : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        st = match hctx.net.
-            val ne => ne.wsState (NetMod/WsId (argU32 args 0))
-            null => (NetMod/WsState .closed).toU32 ()
-        setResAt res 0 (WRT/valU32 st)
-
-private cbNetWsSendText : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.net.
-            val ne => do
-                text = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-                /net/hostNet 'C fun.
-                    /crypto/hostRandom fun.
-                        ne.wsSendText (NetMod/WsId (argU32 args 0)) text
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbNetWsSendBinary : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.net.
-            val ne => do
-                data = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-                /net/hostNet 'C fun.
-                    /crypto/hostRandom fun.
-                        ne.wsSendBinary (NetMod/WsId (argU32 args 0)) data
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbNetWsPeekLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        n = match hctx.net.
-            val ne => ne.wsPeekLen (NetMod/WsId (argU32 args 0))
-            null => I32 (-1)
-        setResAt res 0 (WRT/valI32 n)
-
-private cbNetWsPeekIsText : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.net.
-            val ne => ne.wsPeekIsText (NetMod/WsId (argU32 args 0))
-            null => false
-        setResAt res 0 (WRT/valU32 (if v. 1 else 0))
-
-private cbNetWsPop : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        n = match hctx.net.
-            val ne => do
-                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-                ne.wsPop (NetMod/WsId (argU32 args 0)) dst
-            null => U32 0
-        setResAt res 0 (WRT/valU32 n)
-
-private cbNetWsClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.net is val ne.
-            reason = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
-            /net/hostNet 'C fun.
-                /crypto/hostRandom fun.
-                    ne.wsClose (NetMod/WsId (argU32 args 0)) (argU32 args 1) reason
-
-private cbNetUdpConnect : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        pid = match hctx.net.
-            val ne => do
-                host = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                port = argU32 args 2
-                /net/hostNet 'C fun.
-                    /net/hostDns fun.
-                        ne.udpConnect host port 0 catch NetMod/PeerId.invalid
-            null => NetMod/PeerId.invalid
-        setResAt res 0 (WRT/valU32 (pid.raw ()))
-
-private cbNetUdpState : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        st = match hctx.net.
-            val ne => ne.udpState (NetMod/PeerId (argU32 args 0))
-            null => (NetMod/PeerState .disconnected).toU32 ()
-        setResAt res 0 (WRT/valU32 st)
-
-private cbNetUdpSend : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.net.
-            val ne => do
-                data = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
-                /net/hostNet 'C fun.
-                    ne.udpSend (NetMod/PeerId (argU32 args 0)) (argU32 args 1) (argU32 args 2) data 0
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbNetUdpPeekLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        n = match hctx.net.
-            val ne => ne.udpPeekLen (NetMod/PeerId (argU32 args 0))
-            null => I32 (-1)
-        setResAt res 0 (WRT/valI32 n)
-
-private cbNetUdpPeekChannel : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        c = match hctx.net.
-            val ne => ne.udpPeekChannel (NetMod/PeerId (argU32 args 0))
-            null => U32 0
-        setResAt res 0 (WRT/valU32 c)
-
-private cbNetUdpPop : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        n = match hctx.net.
-            val ne => do
-                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-                ne.udpPop (NetMod/PeerId (argU32 args 0)) dst
-            null => U32 0
-        setResAt res 0 (WRT/valU32 n)
-
-private cbNetUdpRttMs : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.net.
-            val ne => ne.udpRttMs (NetMod/PeerId (argU32 args 0))
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbNetUdpLossPermille : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.net.
-            val ne => ne.udpLossPermille (NetMod/PeerId (argU32 args 0))
-            null => U32 0
-        setResAt res 0 (WRT/valU32 v)
-
-private cbNetUdpClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.net is val ne.
-            /net/hostNet 'C fun.
-                ne.udpClose (NetMod/PeerId (argU32 args 0)) 0
-
-private cbNetUdpListen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        sid = match hctx.net.
-            val ne => do
-                host = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
-                port = argU32 args 2
-                /net/hostNet 'C fun.
-                    ne.udpListen host port catch NetMod/ServerId.invalid
-            null => NetMod/ServerId.invalid
-        setResAt res 0 (WRT/valU32 (sid.raw ()))
-
-private cbNetUdpServerLocalPort : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        p = match hctx.net.
-            val ne => do
-                /net/hostNet 'C fun.
-                    ne.udpServerLocalPort (NetMod/ServerId (argU32 args 0))
-            null => U32 0
-        setResAt res 0 (WRT/valU32 p)
-
-private cbNetUdpServerPeerCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        c = match hctx.net.
-            val ne => ne.udpServerPeerCount (NetMod/ServerId (argU32 args 0))
-            null => U32 0
-        setResAt res 0 (WRT/valU32 c)
-
-private cbNetUdpServerPollEvent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        v = match hctx.net.
-            val ne => ne.udpServerPollEvent (NetMod/ServerId (argU32 args 0))
-            null => U64 0
-        setResAt res 0 (WRT/valU64 v)
-
-private cbNetUdpServerSend : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.net.
-            val ne => do
-                data = readCallerMem0 caller (argU32 args 4) (argU32 args 5)
-                /net/hostNet 'C fun.
-                    ne.udpServerSend
-                        (NetMod/ServerId (argU32 args 0))
-                        (NetMod/PeerId (argU32 args 1))
-                        (argU32 args 2)
-                        (argU32 args 3)
-                        data
-                        0
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbNetUdpServerBroadcast : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        n = match hctx.net.
-            val ne => do
-                data = readCallerMem0 caller (argU32 args 4) (argU32 args 5)
-                /net/hostNet 'C fun.
-                    ne.udpServerBroadcast
-                        (NetMod/ServerId (argU32 args 0))
-                        (NetMod/PeerId (argU32 args 1))
-                        (argU32 args 2)
-                        (argU32 args 3)
-                        data
-                        0
-            null => U32 0
-        setResAt res 0 (WRT/valU32 n)
-
-private cbNetUdpServerPeekLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        n = match hctx.net.
-            val ne => ne.udpServerPeekLen (NetMod/ServerId (argU32 args 0))
-            null => I32 (-1)
-        setResAt res 0 (WRT/valI32 n)
-
-private cbNetUdpServerPeekPeer : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        pid = match hctx.net.
-            val ne => ne.udpServerPeekPeer (NetMod/ServerId (argU32 args 0))
-            null => NetMod/PeerId.invalid
-        setResAt res 0 (WRT/valU32 (pid.raw ()))
-
-private cbNetUdpServerPeekChannel : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        c = match hctx.net.
-            val ne => ne.udpServerPeekChannel (NetMod/ServerId (argU32 args 0))
-            null => U32 0
-        setResAt res 0 (WRT/valU32 c)
-
-private cbNetUdpServerPop : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        n = match hctx.net.
-            val ne => do
-                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
-                ne.udpServerPop (NetMod/ServerId (argU32 args 0)) dst
-            null => U32 0
-        setResAt res 0 (WRT/valU32 n)
-
-private cbNetUdpServerDisconnect : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        ok = match hctx.net.
-            val ne => do
-                /net/hostNet 'C fun.
-                    ne.udpServerDisconnect (NetMod/ServerId (argU32 args 0)) (NetMod/PeerId (argU32 args 1)) 0
-            null => false
-        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
-
-private cbNetUdpServerClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
-    runCb env caller eb ec el fun hctx.
-        when hctx.net is val ne.
-            /net/hostNet 'C fun.
-                ne.udpServerClose (NetMod/ServerId (argU32 args 0))
-
-private resolvePolicySpec = fun
-    hctx: ptr 'C WasmHostContext
-    mod_id: str $Rm
-    meta_pol: Ecs/PermissionPolicy
-    fallback_buf: ptr $Rf (/ext/PolicySpec 'C)
--> ptr 'C (/ext/PolicySpec 'C) with [
-    /mem/Read Rm
-    /mem/ReadWrite Rf
-    /mem/ReadWrite 'C
-    /mem/Alloc 'C
-    /ctrl/Err
-].
-    when hctx.findModPolicy mod_id is val existing. return existing
-    fallback_buf.deinit ()
-    fallback_buf.* <- if meta_pol.allow_gpu. fullHostPolicy () else baseModPolicy ()
-    /unsafe/eraseAction. /refl/bitCast (ptr 'C (/ext/PolicySpec 'C)) fallback_buf
 
 ;;; Configure a Layer 1 `EnvBuilder 'C` for standard Layer 2 capabilities plus any `extra_env_fn` hook.
 public configureGroutEnv = fun
@@ -2011,25 +432,31 @@ public configureGroutEnv = fun
 
     ;; Apply explicit deny/mock rules from `policy` first
     ci = local USize 0
+
     while ci < policy.cap_rules.len ().
         cr = policy.cap_rules.getPtr ci catch unreachable
         cname = cr.abi_name.slice ()
+
         match cr.policy.
             .deny => env.deny cname (cr.reason.slice ())
             .mock => env.mock cname
             _ => ()
+
         ci <- ci + 1
 
     ;; Apply memory policy for `("grout", "ecs")`
     match policy.findMemRule "grout" "ecs".
         val mr => match mr.policy.
             .deny => env.denyMemory "grout" "ecs" (mr.reason.slice ())
+
             .attenuate => do
                 env.provideMemory "grout" "ecs" hctx.ecs_mem_id mr.max_access null
                 env.attenuateMemory "grout" "ecs" mr.max_access
+
             _ => do
                 mx : opt U32 = if mr.has_max_pages. mr.max_pages else null
                 env.provideMemory "grout" "ecs" hctx.ecs_mem_id mr.max_access mx
+
         null => env.denyMemory "grout" "ecs" "ECS shared memory not granted"
 
     ;; "grout.ecs"
@@ -2276,55 +703,18 @@ public configureGroutEnv = fun
     ;; Apply Tier-1 DAG cross-guest capability routes via `EnvBuilder.wireCapabilityFromGuest`
     when wire_plan is val wp, consumer_mf is val cmf.
         ri = local USize 0
+
         while ri < wp.len ().
             rt_e = wp.routes.getPtr ri catch unreachable
+
             when rt_e.provider_guest_id != 0.
                 when
                     hctx.findGuestSlotPtr rt_e.provider_guest_id is val prov_slot
                     prov_slot.guest is val pg
                 .
                     _ = env.wireCapabilityFromGuest (rt_e.abi_name.slice ()) pg cmf
+
             ri <- ri + 1
-
-private instantiateRawViaEnv = fun
-    hctx: ptr 'C WasmHostContext
-    _mod_id: str $Rm
-    wasm_bytes: str $Rw
-    sidecar_abi: opt str $Rj
-    policy: ptr 'C (/ext/PolicySpec 'C)
-    wire_plan: opt ptr 'C (Mod/AbiWirePlan 'C)
-    consumer_mf: opt ptr 'C (/ext/AbiManifest 'C)
-    owner_id: U32
-    guest_id: U32
-    env_out: ptr $Re opt ptr 'C (EvB/EnvBuilder 'C)
--> EvB/WasmGuest 'C with [
-    /mem/Read Rw
-    /mem/Read Rj
-    /mem/ReadWrite Re
-    /mem/ReadWrite 'C
-    /mem/Alloc 'C
-    /host/Interop
-    /ctrl/Err
-].
-    env_p = /mem/create 'C (EvB/EnvBuilder 'C)
-    env_p.* <- (EvB/EnvBuilder 'C).init hctx.rt
-    unwind defer do
-        env_p.deinit ()
-        /mem/destroy env_p
-
-    configureGroutEnv env_p hctx policy wire_plan consumer_mf
-
-    prev_gid = hctx.current_guest_id
-    prev_oid = hctx.current_owner_id
-    hctx.current_guest_id <- guest_id
-    hctx.current_owner_id <- owner_id
-    defer do
-        hctx.current_guest_id <- prev_gid
-        hctx.current_owner_id <- prev_oid
-
-    guest = env_p.instantiate wasm_bytes sidecar_abi owner_id
-    env_out.* <- env_p
-    guest
 
 ;;; Discharge Layer 2 `/grout/mod/ModWasmBackend 'C` against `hctx` using Layer 1 `EnvBuilder`.
 public runModWasmBackend = fun
@@ -2400,14 +790,17 @@ public runModWasmBackend = fun
             when hctx.findGuestSlotPtr guest_id is val slot_p.
                 hctx.world.removeHandlersByOwner slot_p.owner_id
                 hctx.hook_bridge.unregisterGuest slot_p.guest_id
+
                 when slot_p.guest is val gptr.
                     gptr.deinit ()
                     /mem/destroy gptr
                     slot_p.guest <- null
+
                 when slot_p.env is val ep.
                     ep.deinit ()
                     /mem/destroy ep
                     slot_p.env <- null
+
                 slot_p.active <- false
 
 ;;; Discharge Layer 2 `/grout/reload/GuestSwapBackend 'C` against `hctx` for atomic Wasm hot reload.
@@ -2431,6 +824,7 @@ public runGuestSwapBackend = fun
             when hctx.findGuestSlotByModId mod_id is val prev_slot, prev_slot.guest is val pg.
                 rrep = local /ext/validateReload 'C (@pg.manifest) abi_mf
                 defer rrep.deinit ()
+
                 rrep.requireOk ()
 
             no_sidecar : opt str 'Constant = null
@@ -2457,16 +851,19 @@ public runGuestSwapBackend = fun
                 when gptr.hasExport "export_state".
                     saved = gptr.saveScratch ()
                     defer gptr.resetScratch saved
+
                     cap : U32 = 4096
                     buf_off = gptr.allocScratch cap 16
                     args_arr = local [WRT/valU32 buf_off, WRT/valU32 cap]
                     res_arr = local [WRT/valU32 0]
                     gptr.call "export_state" args_arr[0 ..< 2] res_arr[0 ..< 1]
                     n = WRT/asU32 res_arr[0]
+
                     when n > 0, n <= cap.
                         tmp = local [U8 0] ** 4096
                         gptr.readMem0 buf_off tmp[0 ..< /instr/castWrap USize n]
                         out_buf.appendSlice tmp[0 ..< /instr/castWrap USize n]
+
                         return true
             false
 
@@ -2477,9 +874,11 @@ public runGuestSwapBackend = fun
                     prev_oid = hctx.current_owner_id
                     hctx.current_guest_id <- slot_p.guest_id
                     hctx.current_owner_id <- slot_p.owner_id
+
                     defer do
                         hctx.current_guest_id <- prev_gid
                         hctx.current_owner_id <- prev_oid
+
                     gptr.callVoid export_name
 
         (Reload/GuestSwapBackend 'C).commitSwap _mod_id old_guest_id staged_id => do
@@ -2488,13 +887,16 @@ public runGuestSwapBackend = fun
             when hctx.findGuestSlotPtr old_guest_id is val old_slot.
                 hctx.world.removeHandlersByOwner old_slot.owner_id
                 hctx.hook_bridge.unregisterGuest old_slot.guest_id
+
                 when old_slot.guest is val og.
                     og.deinit ()
                     /mem/destroy og
+
                 when old_slot.env is val old_ep.
                     old_ep.deinit ()
                     /mem/destroy old_ep
                     old_slot.env <- null
+
                 old_slot.guest_id <- staged_id
                 old_slot.guest <- sg
                 old_slot.env <- hctx.staged_env
@@ -2503,6 +905,7 @@ public runGuestSwapBackend = fun
                 hctx.staged_guest <- null
                 hctx.staged_env <- null
                 hctx.hook_bridge.registerGuest staged_id sg
+
                 return
 
             id_copy = (/mem/ArrayList 'C U8).fromSlice (hctx.staged_mod_id.slice ())
@@ -2528,6 +931,7 @@ public runGuestSwapBackend = fun
                 when gptr.hasExport "import_state".
                     saved = gptr.saveScratch ()
                     defer gptr.resetScratch saved
+
                     n = /instr/castWrap U32 state_bytes.len
                     buf_off = gptr.allocScratch n 16
                     gptr.writeMem0 buf_off state_bytes
@@ -2676,9 +1080,11 @@ public WasmHost = newtype struct {
 
         err_b = local (/mem/ArrayList 'C U8).empty
         defer err_b.deinit ()
+
         rt = WRT/WasmRuntime.init @err_b orelse /ctrl/fail 'WasmRuntimeError "failed to initialize Wasmtime runtime"
 
         app = App.init 60
+
         st.* <- WasmHostState{
             .rt = rt
             .ecs_mem_id = 0
@@ -2705,6 +1111,7 @@ public WasmHost = newtype struct {
         st.hook_bridge <- hb
 
         hctx = /mem/create 'C WasmHostContext
+
         hctx.* <- WasmHostContext{
             .rt = @st.rt
             .hook_bridge = hb
@@ -2713,6 +1120,7 @@ public WasmHost = newtype struct {
             .time = @st.time
             .input = @st.input
         }
+
         st.host_ctx <- hctx
 
         nr = /mem/create 'C NativeHostRunner
@@ -2727,10 +1135,12 @@ public WasmHost = newtype struct {
     initReloader = fun self: ptr $R Self, cfg: Reload/GuestReloaderConfig -> ptr 'C (Reload/GuestReloader 'C)
         with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /time/Clock, /ctrl/Err].
             st = self.statePtr ()
+
             when st.reloader is val old_r.
                 old_r.deinit ()
                 /mem/destroy old_r
                 st.reloader <- null
+
             r = /mem/create 'C (Reload/GuestReloader 'C)
             r.* <- (Reload/GuestReloader 'C).init cfg
             st.reloader <- r
@@ -2740,10 +1150,12 @@ public WasmHost = newtype struct {
     initAssetReloader = fun self: ptr $R Self, cfg: Reload/AssetReloaderConfig -> ptr 'C (Reload/AssetReloader 'C)
         with [/mem/Read R, /mem/ReadWrite 'C, /mem/Alloc 'C, /time/Clock, /ctrl/Err].
             st = self.statePtr ()
+
             when st.asset_reloader is val old_ar.
                 old_ar.deinit ()
                 /mem/destroy old_ar
                 st.asset_reloader <- null
+
             ar = /mem/create 'C (Reload/AssetReloader 'C)
             ar.* <- (Reload/AssetReloader 'C).init cfg
             st.asset_reloader <- ar
@@ -2757,22 +1169,29 @@ public WasmHost = newtype struct {
                     ar.deinit ()
                     /mem/destroy ar
                     st.asset_reloader <- null
+
                 when st.reloader is val r.
                     r.deinit ()
                     /mem/destroy r
                     st.reloader <- null
+
                 when st.native_runner is val nr.
                     /mem/destroy nr
                     st.native_runner <- null
+
                 when st.host_ctx is val hctx.
                     hctx.deinit ()
                     /mem/destroy hctx
                     st.host_ctx <- null
+
                 when st.hook_bridge is val hb.
                     hb.deinit ()
                     /mem/destroy hb
                     st.hook_bridge <- null
+
+                ;; tess-lint: allow(empty_catch) -- infallible WasmtimeHost teardown
                 (@st.world).deinit () catch ()
+                ;; tess-lint: allow(empty_catch) -- infallible WasmtimeHost teardown
                 (@st.app).deinit () catch ()
                 (@st.rt).deinit ()
                 /mem/destroy st
@@ -2916,9 +1335,11 @@ public WasmHost = newtype struct {
         meta_pol = summarizePolicy @pol_loc
         mf = local (Mod/ModManifest 'C).parseFromWasm wasm_bytes orelse /ctrl/fail 'MissingModManifest "Wasm mod missing embedded tess.mod custom section"
         defer mf.deinit ()
+
         (self.hostContext ()).setModPolicy (mf.idSlice ()) pol_loc
         wb = local (/mem/ArrayList 'C U8).fromSlice wasm_bytes
         unwind defer wb.deinit ()
+
         (self.app ()).addWasmMod (Mod/WasmModDesc 'C){
             .manifest = null
             .wasm_bytes = wb
@@ -2938,6 +1359,7 @@ public WasmHost = newtype struct {
         (self.hostContext ()).setModPolicy (mf_loc.idSlice ()) pol_loc
         wb = local (/mem/ArrayList 'C U8).fromSlice wasm_bytes
         unwind defer wb.deinit ()
+
         (self.app ()).addWasmMod (Mod/WasmModDesc 'C){
             .manifest = mf_loc
             .wasm_bytes = wb
@@ -2962,6 +1384,7 @@ public WasmHost = newtype struct {
         ].
             hctx = self.hostContext ()
             hb = self.hookBridge ()
+
             runModWasmBackend hctx fun.
                 hb.withGuestDispatch fun.
                     (self.app ()).startupWithBackend ()
@@ -2978,6 +1401,7 @@ public WasmHost = newtype struct {
             /ctrl/Err
         ].
             hctx = self.hostContext ()
+
             runModWasmBackend hctx fun.
                 (self.app ()).unloadModWithBackend mod_id cascade
 
@@ -2986,6 +1410,7 @@ public WasmHost = newtype struct {
         with [/mem/Read R, /mem/Read Rm, /mem/Read 'C, /ctrl/Err].
             when (self.hostContext ()).findGuestSlotByModId mod_id is val sp.
                 return sp.guest
+
             null
 
     ;;; Call a void export on loaded Wasm mod `mod_id`.
@@ -3006,9 +1431,11 @@ public WasmHost = newtype struct {
             prev_oid = hctx.current_owner_id
             hctx.current_guest_id <- sp.guest_id
             hctx.current_owner_id <- sp.owner_id
+
             defer do
                 hctx.current_guest_id <- prev_gid
                 hctx.current_owner_id <- prev_oid
+
             gptr.callVoid export_name
 
     ;;; Call `on_tick(dt: F32)` (or `tick(dt: F32)`) on loaded Wasm mod `mod_id`.
@@ -3028,11 +1455,14 @@ public WasmHost = newtype struct {
             prev_oid = hctx.current_owner_id
             hctx.current_guest_id <- sp.guest_id
             hctx.current_owner_id <- sp.owner_id
+
             defer do
                 hctx.current_guest_id <- prev_gid
                 hctx.current_owner_id <- prev_oid
+
             args_arr = local [WRT/valF32 dt]
             empty_r = local [WRT/valU32 0]
+
             if gptr.hasExport "on_tick".
                 gptr.call "on_tick" args_arr[0 ..< 1] empty_r[0 ..< 0]
             else when gptr.hasExport "tick".
@@ -3056,9 +1486,11 @@ public WasmHost = newtype struct {
             prev_oid = hctx.current_owner_id
             hctx.current_guest_id <- sp.guest_id
             hctx.current_owner_id <- sp.owner_id
+
             defer do
                 hctx.current_guest_id <- prev_gid
                 hctx.current_owner_id <- prev_oid
+
             gptr.callI32 export_name
 
     ;;; Call `on_tick(dt)` on every loaded Wasm mod in topological order.
@@ -3073,10 +1505,13 @@ public WasmHost = newtype struct {
             orch = self.orchestrator ()
             order = orch.topoOrderSlice ()
             i = local USize 0
+
             while i < order.len.
                 mid = orch.modIdAt order[i]
+
                 when (self.hostContext ()).findGuestSlotByModId mid != null.
                     self.callModTick mid dt
+
                 i <- i + 1
 
     ;;; Execute `/grout/app` schedules (`fixed_update`, `frame_update`, `render`) with live `HookHostBridge`.
@@ -3089,6 +1524,7 @@ public WasmHost = newtype struct {
             /ctrl/Err
         ].
             hb = self.hookBridge ()
+
             hb.withGuestDispatch fun.
                 (self.app ()).stepFrameWithDispatch dt
 
@@ -3114,6 +1550,7 @@ public WasmHost = newtype struct {
         orch = self.orchestrator ()
         rel = self.reloader ()
         hrefs = (self.app ()).hostRefs ()
+
         runModWasmBackend hctx fun.
             runGuestSwapBackend hctx orch fun.
                 rel.poll hrefs orch events_out
@@ -3139,6 +1576,7 @@ public WasmHost = newtype struct {
         orch = self.orchestrator ()
         rel = self.reloader ()
         hrefs = (self.app ()).hostRefs ()
+
         runModWasmBackend hctx fun.
             runGuestSwapBackend hctx orch fun.
                 rel.reloadModNow hrefs orch mod_id
@@ -3159,3 +1597,1874 @@ public WasmHost = newtype struct {
     ].
         ar = self.assetReloader ()
         ar.poll (self.assets ()) events_out
+
+EntityId = Ecs/EntityId
+WorldId = Ecs/WorldId
+ComponentId = Ecs/ComponentId
+ResourceId = Ecs/ResourceId
+EventId = Ecs/EventId
+RelationId = Ecs/RelationId
+Relation = Ecs/Relation
+RelationKind = Ecs/RelationKind
+EventResult = Ecs/EventResult
+QueryFilter = Ecs/QueryFilter
+QuerySpec = Ecs/QuerySpec
+World = Ecs/World 'C 'C
+EventContext = World.EventCtx
+ErasedHandlerFn = World.ErasedHandlerFn
+HostMetaWorld = Ecs/HostMetaWorld
+App = AppMod/App 'C 'C
+FrameTime = AppMod/FrameTime
+InputState = Win/InputState
+WirePropagation = Ecs/WirePropagation
+private k_i32 : U8 = 0
+private k_i64 : U8 = 1
+private k_f32 : U8 = 2
+private k_f64 : U8 = 3
+WasmHandlerBoxList = /mem/ArrayList 'C ptr 'C WasmHandlerBox
+GuestSlotList = /mem/ArrayList 'C GuestSlot
+PolicyEntryList = /mem/ArrayList 'C ModPolicyEntry
+
+;; Low-level Wasmtime callback marshaling helpers
+
+private ctxFromEnv = fun env: opt ptr 'C Opaque -> ptr 'C WasmHostContext.
+    /unsafe/eraseAction. /refl/bitCast (ptr 'C WasmHostContext) (env orelse unreachable)
+
+private argU32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> U32 with [/mem/Read 'C].
+    a = args orelse unreachable
+    WRT/asU32 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
+
+private argI32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> I32 with [/mem/Read 'C].
+    a = args orelse unreachable
+    WRT/asI32 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
+
+private argU64 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> U64 with [/mem/Read 'C].
+    a = args orelse unreachable
+    WRT/asU64 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
+
+private argF32 = fun args: opt ptr 'C buffer WT/TessVal, idx: USize -> F32 with [/mem/Read 'C].
+    a = args orelse unreachable
+    WRT/asF32 (WRT/fromRawVal (/unsafe/eraseAction a[idx]))
+
+private setResAt = fun results: opt ptr 'C buffer WT/TessVal, idx: USize, v: WRT/WasmVal -> () with [/mem/Write 'C].
+    when results is val r.
+        p : ptr 'C WT/TessVal = /unsafe/eraseAction @r[idx]
+        p.* <- WRT/toRawVal v
+
+private runCb = fun
+    env: opt ptr 'C Opaque
+    caller: opt ptr 'C Opaque
+    err_buf: opt ptr 'C buffer U8
+    err_cap: USize
+    err_len: opt ptr 'C USize
+    body: fun ptr 'C WasmHostContext -> () with [
+        /mem/ReadWrite 'Shared
+        /mem/ReadWrite 'C
+        /mem/Alloc 'C
+        /host/Interop
+        /ctrl/Err
+    ]
+-> Bool with [/mem/ReadWrite 'Shared, /mem/ReadWrite 'C, /host/Interop].
+    hctx = ctxFromEnv env
+    hctx.rt.pushCaller caller
+    defer hctx.rt.popCaller ()
+
+    do
+        /c/c_allocator.run fun.
+            body hctx
+            true
+    where
+        /ctrl/Err => fun e: /ctrl/Error -> Bool. WRT/writeCallbackErr e.msg err_buf err_cap err_len
+
+;; Re-entrant Wasm32 ECS event trampoline staging (comp, ev) in guest Memory 0 scratch
+
+;; tess-lint: allow(unused_effect)
+private wasmEventTrampoline : ErasedHandlerFn = fun
+    ctx: ptr 'C EventContext
+    entity: EntityId
+    comp_raw: opt ptr 'C Opaque
+    event_raw: ptr 'C Opaque
+    user_data: U64
+-> EventResult with [
+    /mem/ReadWrite 'Shared
+    /mem/ReadWrite 'C
+    /host/Interop
+    /ctrl/Err
+].
+    box_p : ptr 'C WasmHandlerBox = /unsafe/eraseAction. /refl/bitCast (ptr 'C WasmHandlerBox) (/instr/castWrap USize user_data)
+    hctx : ptr 'C WasmHostContext = /unsafe/eraseAction. /refl/bitCast (ptr 'C WasmHostContext) box_p.host_ctx
+    slot_p = hctx.findGuestSlotPtr box_p.guest_id orelse /ctrl/fail 'InvalidState "Wasm event handler references inactive guest"
+    gptr = slot_p.guest orelse /ctrl/fail 'InvalidState "Wasm event handler guest pointer is null"
+
+    hctx.pushEvCtx ctx
+    defer hctx.popEvCtx ()
+
+    prev_gid = hctx.current_guest_id
+    prev_oid = hctx.current_owner_id
+    hctx.current_guest_id <- box_p.guest_id
+    hctx.current_owner_id <- box_p.owner_id
+
+    defer do
+        hctx.current_guest_id <- prev_gid
+        hctx.current_owner_id <- prev_oid
+
+    saved_scratch = gptr.saveScratch ()
+    defer gptr.resetScratch saved_scratch
+
+    comp_addr = local U32 0
+
+    when comp_raw is val cp, box_p.comp_size > 0.
+        ca = gptr.allocScratch box_p.comp_size 8
+        comp_addr <- ca
+
+        src_sl : str 'C = /unsafe/eraseAction. do
+            sb : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) cp
+            sb[0 ..< /instr/castWrap USize box_p.comp_size]
+
+        gptr.writeMem0 ca src_sl
+
+    ev_addr = local U32 0
+
+    when box_p.ev_size > 0.
+        ea = gptr.allocScratch box_p.ev_size 8
+        ev_addr <- ea
+
+        src_ev : str 'C = /unsafe/eraseAction. do
+            sb : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) event_raw
+            sb[0 ..< /instr/castWrap USize box_p.ev_size]
+
+        gptr.writeMem0 ea src_ev
+
+    args_arr = local [
+        WRT/valU32 box_p.guest_slot
+        WRT/valU64 (entity.raw ())
+        WRT/valU32 comp_addr
+        WRT/valU32 ev_addr
+    ]
+
+    res_arr = local [WRT/valU32 0]
+
+    disp_name : str 'Constant = if gptr.hasExport "grout_dispatch_event".
+        "grout_dispatch_event"
+    else
+        "mosaic_dispatch_event"
+
+    /c/c_allocator.run fun.
+        gptr.call disp_name args_arr[0 ..< 4] res_arr[0 ..< 1]
+
+    when comp_raw is val cp, box_p.comp_size > 0.
+        dst_sl : str 'C = /unsafe/eraseAction. do
+            db : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) cp
+            db[0 ..< /instr/castWrap USize box_p.comp_size]
+
+        gptr.readMem0 comp_addr dst_sl
+
+    when box_p.ev_size > 0.
+        dst_ev : str 'C = /unsafe/eraseAction. do
+            db : ptr 'C buffer U8 = /refl/bitCast (ptr 'C buffer U8) event_raw
+            db[0 ..< /instr/castWrap USize box_p.ev_size]
+
+        gptr.readMem0 ev_addr dst_ev
+
+    Ecs/eventResultFromU32 (WRT/asU32 res_arr[0])
+
+;; "grout.ecs" host callbacks
+
+private cbEcsActiveWorld : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valU32 ((hctx.world.worldId ()).raw ()))
+
+private cbEcsRegisterComponent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+        cid = hctx.world.registerComponentRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbEcsRegisterResource : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+        rid = hctx.world.registerResourceRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
+        setResAt res 0 (WRT/valU32 (rid.raw ()))
+
+private cbEcsRegisterEvent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+        eid = hctx.world.registerEventRaw nm (argU64 args 2) (argU32 args 3) (argU32 args 4)
+        setResAt res 0 (WRT/valU32 (eid.raw ()))
+
+private cbEcsRegisterRelation : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        nm = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+
+        kind : RelationKind = if argU32 args 2 == 1. .multi else .exclusive
+
+        rel = hctx.world.registerRelation nm kind
+        setResAt res 0 (WRT/valU32 (rel.id.raw ()))
+        setResAt res 1 (WRT/valU32 (if rel.kind == .multi. 1 else 0))
+
+private cbEcsSpawn : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        e = match hctx.activeEvCtx ().
+            val ctx => ctx.spawn ()
+            null => hctx.world.spawn ()
+
+        setResAt res 0 (WRT/valU64 (e.raw ()))
+
+private cbEcsDespawn : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        e = EntityId (argU64 args 0)
+
+        match hctx.activeEvCtx ().
+            val ctx => ctx.despawn e
+            null => hctx.world.despawn e
+
+private cbEcsAddRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+        data = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+
+        match hctx.activeEvCtx ().
+            val ctx => ctx.addRaw e cid data
+            null => hctx.world.addRaw e cid data
+
+private cbEcsRemoveRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+
+        match hctx.activeEvCtx ().
+            val ctx => ctx.removeRaw e cid
+            null => hctx.world.removeRaw e cid
+
+private cbEcsReadRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+        out_buf = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+        n = hctx.world.readCompRaw e cid out_buf
+        setResAt res 0 (WRT/valU32 n)
+
+private cbEcsWriteRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+        data = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+        ok = hctx.world.writeCompRaw e cid data
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsHasComp : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+
+        ok = match hctx.activeEvCtx ().
+            val ctx => ctx.hasCompId e cid
+            null => hctx.world.hasCompId e cid
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsGetCompOffset : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        e = EntityId (argU64 args 0)
+        cid = ComponentId (argU32 args 1)
+
+        off = match hctx.activeEvCtx ().
+            val ctx => ctx.getCompOffset e cid
+            null => hctx.world.getCompOffset e cid
+
+        setResAt res 0 (WRT/valU32 off)
+
+private cbEcsInsertResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        rid = ResourceId (argU32 args 0)
+        data = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+        hctx.ensureEcsHeadroom 4096
+        hctx.world.insertResourceRaw rid data
+
+private cbEcsReadResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        rid = ResourceId (argU32 args 0)
+        out_buf = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+
+        copied = match hctx.world.readResourceRaw rid.
+            val src => if src.len == 0.
+                U32 0
+            else do
+                /ctrl/assert 'BufferTooSmall (out_buf.len >= src.len). "readResourceRaw buffer too small"
+                /mem/move out_buf[0 ..< src.len] src
+                /instr/castWrap U32 src.len
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbEcsRemoveResourceRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = hctx.world.removeResourceId (ResourceId (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsHasResource : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = hctx.world.hasResourceId (ResourceId (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsGetResourceOffset : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        off = hctx.world.getResourceOffset (ResourceId (argU32 args 0))
+        setResAt res 0 (WRT/valU32 off)
+
+private unpackRel = fun id_u32: U32, kind_u32: U32 -> Relation.
+    Relation{
+        .id = RelationId id_u32
+        .kind = if kind_u32 == 1. .multi else .exclusive
+    }
+
+private cbEcsLink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+        dst = EntityId (argU64 args 3)
+
+        match hctx.activeEvCtx ().
+            val ctx => ctx.link src rel dst
+            null => hctx.world.link src rel dst
+
+private cbEcsUnlink : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+        dst = EntityId (argU64 args 3)
+
+        match hctx.activeEvCtx ().
+            val ctx => ctx.unlink src rel dst
+            null => hctx.world.unlink src rel dst
+
+private cbEcsUnlinkAll : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+
+        match hctx.activeEvCtx ().
+            val ctx => ctx.unlinkAll src rel
+            null => hctx.world.unlinkAll src rel
+
+private cbEcsTargetOf : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+
+        tgt = match hctx.activeEvCtx ().
+            val ctx => ctx.targetOf src rel
+            null => hctx.world.targetOf src rel
+
+        match tgt.
+            val e => do
+                setResAt res 0 (WRT/valU64 (e.raw ()))
+                setResAt res 1 (WRT/valU32 1)
+
+            null => do
+                setResAt res 0 (WRT/valU64 0)
+                setResAt res 1 (WRT/valU32 0)
+
+private cbEcsHasEdge : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        src = EntityId (argU64 args 0)
+        rel = unpackRel (argU32 args 1) (argU32 args 2)
+        dst = EntityId (argU64 args 3)
+
+        ok = match hctx.activeEvCtx ().
+            val ctx => ctx.hasEdge src rel dst
+            null => hctx.world.hasEdge src rel dst
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsFlush : WT/TessHostCallback = fun env, caller, _a, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        hctx.ensureEcsHeadroom 65536
+        hctx.world.flush ()
+
+private cbEcsIsAlive : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        e = EntityId (argU64 args 0)
+
+        ok = match hctx.activeEvCtx ().
+            val ctx => ctx.isAlive e
+            null => hctx.world.isAlive e
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbEcsEntityCount : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valU32 (hctx.world.entityCount ()))
+
+private cbEcsQueryBegin : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ;; Wasm32 layout of `QuerySpec` (92 bytes):
+        ;; n_comps@0, c0@4, c1@8, c2@12, c3@16,
+        ;; with_ids.buffer@20..52, with_ids.count@52,
+        ;; without_ids.buffer@56..88, without_ids.count@88.
+        raw = readCallerMem0 caller (argU32 args 0) 92
+        flt = local QueryFilter.none
+        nw = /bits/readLeU32 raw 52
+        i = local USize 0
+
+        while i < /instr/castWrap USize nw, i < 8.
+            flt <- flt.withCompId (ComponentId (/bits/readLeU32 raw (20 + i * 4)))
+            i <- i + 1
+
+        nwo = /bits/readLeU32 raw 88
+        j = local USize 0
+
+        while j < /instr/castWrap USize nwo, j < 8.
+            flt <- flt.withoutCompId (ComponentId (/bits/readLeU32 raw (56 + j * 4)))
+            j <- j + 1
+
+        spec = QuerySpec{
+            .n_comps = /bits/readLeU32 raw 0
+            .c0 = ComponentId (/bits/readLeU32 raw 4)
+            .c1 = ComponentId (/bits/readLeU32 raw 8)
+            .c2 = ComponentId (/bits/readLeU32 raw 12)
+            .c3 = ComponentId (/bits/readLeU32 raw 16)
+            .filter = flt
+        }
+
+        qh = hctx.cursors.begin spec
+        setResAt res 0 (WRT/valU32 qh)
+
+private cbEcsQueryNext : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ;; `sret` return for `opt ChunkDesc` (28 bytes: 6x U32 ChunkDesc @0..24 + tag U8 @24).
+        sret_ptr = argU32 args 0
+        qh = argU32 args 1
+        out_sl = readCallerMem0 caller sret_ptr 28
+
+        match hctx.cursors.next hctx.world qh.
+            val ch => do
+                /bits/writeLeU32 out_sl 0 ch.entities_off
+                /bits/writeLeU32 out_sl 4 ch.col0_off
+                /bits/writeLeU32 out_sl 8 ch.col1_off
+                /bits/writeLeU32 out_sl 12 ch.col2_off
+                /bits/writeLeU32 out_sl 16 ch.col3_off
+                /bits/writeLeU32 out_sl 20 ch.count
+                out_sl[24] <- 1
+                out_sl[25] <- 0
+                out_sl[26] <- 0
+                out_sl[27] <- 0
+
+            null => /mem/fill out_sl 0
+
+private cbEcsQueryEnd : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        hctx.cursors.end (argU32 args 0)
+
+;; "grout.ecs.slab" host callback (returns 0 on Wasm32: base of imported `"grout"/"ecs"` linear memory)
+
+private cbSlabBaseAddr : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun _hctx.
+        setResAt res 0 (WRT/valU64 0)
+
+;; "grout.events" host callbacks
+
+private cbEventsOnEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        cid = ComponentId (argU32 args 0)
+        eid = EventId (argU32 args 1)
+        prio = argI32 args 2
+        slot = argU32 args 3
+        comp_sz = argU32 args 4
+        ev_sz = argU32 args 5
+
+        box_p = /mem/create 'C WasmHandlerBox
+
+        box_p.* <- WasmHandlerBox{
+            .host_ctx = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) hctx
+            .guest_id = hctx.current_guest_id
+            .owner_id = hctx.current_owner_id
+            .guest_slot = slot
+            .comp_size = comp_sz
+            .ev_size = ev_sz
+        }
+
+        hctx.wasm_handlers.append box_p
+        ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize box_p)
+        hctx.world.onEventRawOwned cid eid prio wasmEventTrampoline ud hctx.current_owner_id
+
+private cbEventsOnGlobalEvent : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        eid = EventId (argU32 args 0)
+        prio = argI32 args 1
+        slot = argU32 args 2
+        ev_sz = argU32 args 3
+
+        box_p = /mem/create 'C WasmHandlerBox
+
+        box_p.* <- WasmHandlerBox{
+            .host_ctx = /unsafe/eraseAction. /refl/bitCast (ptr 'C Opaque) hctx
+            .guest_id = hctx.current_guest_id
+            .owner_id = hctx.current_owner_id
+            .guest_slot = slot
+            .comp_size = 0
+            .ev_size = ev_sz
+        }
+
+        hctx.wasm_handlers.append box_p
+        ud = /instr/castWrap U64 (/unsafe/eraseAction. /refl/bitCast USize box_p)
+        hctx.world.onGlobalEventRawOwned eid prio wasmEventTrampoline ud hctx.current_owner_id
+
+private cbEventsFireRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        eid = EventId (argU32 args 0)
+        tgt = EntityId (argU64 args 1)
+        pay_off = argU32 args 2
+        pay_len = argU32 args 3
+        prop_off = argU32 args 4
+        prop_len = argU32 args 5
+
+        prop_raw = readCallerMem0 caller prop_off prop_len
+        wp = local WirePropagation{}
+        /unsafe/eraseAction. /mem/copyFromBytes @wp prop_raw
+        prop = Ecs/unpackPropagation wp
+
+        ;; Copy payload out of guest Memory 0 before firing (re-entrant Wasm calls may grow Memory 0)
+        pay_copy = local (/mem/ArrayList 'C U8).empty
+        defer pay_copy.deinit ()
+
+        when pay_len > 0.
+            src_pay = readCallerMem0 caller pay_off pay_len
+            pay_copy.appendSlice src_pay
+
+        ev_res = match hctx.activeEvCtx ().
+            val ctx => ctx.fireRaw eid tgt (pay_copy.slice ()) prop
+            null => hctx.world.fireRaw eid tgt (pay_copy.slice ()) prop
+
+        ;; Write mutated payload back into guest Memory 0 (re-fetching slice in case memory grew)
+        when pay_len > 0.
+            dst_pay = readCallerMem0 caller pay_off pay_len
+            /mem/move dst_pay (pay_copy.slice ())
+
+        setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
+
+private cbEventsFireGlobalRaw : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        eid = EventId (argU32 args 0)
+        pay_off = argU32 args 1
+        pay_len = argU32 args 2
+
+        pay_copy = local (/mem/ArrayList 'C U8).empty
+        defer pay_copy.deinit ()
+
+        when pay_len > 0.
+            src_pay = readCallerMem0 caller pay_off pay_len
+            pay_copy.appendSlice src_pay
+
+        ev_res = match hctx.activeEvCtx ().
+            val ctx => ctx.fireGlobalRaw eid (pay_copy.slice ())
+            null => hctx.world.fireGlobalRaw eid (pay_copy.slice ())
+
+        when pay_len > 0.
+            dst_pay = readCallerMem0 caller pay_off pay_len
+            /mem/move dst_pay (pay_copy.slice ())
+
+        setResAt res 0 (WRT/valU32 (Ecs/eventResultToU32 ev_res))
+
+private cbEventsSendRaw : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        eid = EventId (argU32 args 0)
+        pay_off = argU32 args 1
+        pay_len = argU32 args 2
+        pay_sl = readCallerMem0 caller pay_off pay_len
+        hctx.world.sendRaw eid pay_sl
+
+private cbEventsReadCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        eid = EventId (argU32 args 0)
+        since_seq = argU64 args 1
+        cnt = hctx.world.readEventCount eid since_seq
+        setResAt res 0 (WRT/valU32 cnt)
+
+private cbEventsReadAt : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        eid = EventId (argU32 args 0)
+        since_seq = argU64 args 1
+        idx = argU32 args 2
+        out_off = argU32 args 3
+        out_len = argU32 args 4
+        out_sl = readCallerMem0 caller out_off out_len
+        next_seq = hctx.world.readEventAt eid since_seq idx out_sl
+        setResAt res 0 (WRT/valU64 next_seq)
+
+private cbEventsClearQueue : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        eid = EventId (argU32 args 0)
+        hctx.world.clearEventQueue eid
+
+;; "grout.time" host callbacks
+
+private cbTimeDelta : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.time.dt)
+
+private cbTimeElapsed : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valF64 hctx.time.elapsed)
+
+private cbTimeFrame : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valU64 hctx.time.frame)
+
+private cbTimeNowNs : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valI64 (/instr/castWrap I64 hctx.time.now_ns))
+
+;; "grout.input" host callbacks
+
+private cbInputKeyDown : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = hctx.input.isKeyDown (/instr/castWrap U16 (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbInputKeyPressed : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = hctx.input.isKeyPressed (/instr/castWrap U16 (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbInputKeyRepeated : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = hctx.input.isKeyRepeated (/instr/castWrap U16 (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbInputMouseX : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.input.mouse_x)
+
+private cbInputMouseY : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.input.mouse_y)
+
+private cbInputMouseDown : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = hctx.input.isMouseDown (/instr/castWrap U8 (argU32 args 0))
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbInputScrollX : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.input.scroll_x)
+
+private cbInputScrollY : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valF32 hctx.input.scroll_y)
+
+private cbInputCharCount : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valU32 (hctx.input.charCount ()))
+
+private cbInputCharAt : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        setResAt res 0 (WRT/valU32 (hctx.input.charAt (argU32 args 0)))
+
+;; "grout.audio" host callbacks
+
+private cbAudioLoadWav : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        cid = match hctx.audio.
+            val ae => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                ae.loadWavBytesAtomic bytes catch Audio/ClipId.invalid
+
+            null => Audio/ClipId.invalid
+
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbAudioLoadQoa : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        cid = match hctx.audio.
+            val ae => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                ae.loadQoaBytesAtomic bytes catch Audio/ClipId.invalid
+
+            null => Audio/ClipId.invalid
+
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbAudioLoadOgg : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        cid = match hctx.audio.
+            val ae => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                ae.loadOggBytesAtomic bytes catch Audio/ClipId.invalid
+
+            null => Audio/ClipId.invalid
+
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbAudioLoadPcmF32 : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        cid = match hctx.audio.
+            val ae => do
+                ptr_off = argU32 args 0
+                elem_len = argU32 args 1
+                sr = argU32 args 2
+                ch = argU32 args 3
+                bytes = readCallerMem0 caller ptr_off (elem_len * 4)
+                n = USize elem_len
+                tmp = local (/mem/ArrayList 'C F32).empty
+                defer tmp.deinit ()
+                tmp.ensureCapacity n
+                i = local USize 0
+                while i < n.
+                    raw = /bits/readLeU32 bytes (i * 4)
+                    tmp.append (/refl/bitCast F32 raw)
+                    i <- i + 1
+                ae.loadPcmF32Atomic (tmp.slice ()) sr ch catch Audio/ClipId.invalid
+
+            null => Audio/ClipId.invalid
+
+        setResAt res 0 (WRT/valU32 (cid.raw ()))
+
+private cbAudioUnloadClip : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            ;; tess-lint: allow(empty_catch) -- Wasm audio unload hostcall is infallible
+            ae.unloadClipAtomic (Audio/ClipId (argU32 args 0)) catch ()
+
+private cbAudioPlay : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        vid = match hctx.audio.
+            val ae => ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) Audio/PlayParams{
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
+                .gain = argF32 args 2
+                .pitch = argF32 args 3
+                .pan = argF32 args 4
+                .looping = argU32 args 5 != 0
+            }
+
+            null => Audio/VoiceId.invalid
+
+        setResAt res 0 (WRT/valU32 (vid.raw ()))
+
+private cbAudioPlay3D : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        vid = match hctx.audio.
+            val ae => ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) Audio/PlayParams{
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
+                .gain = argF32 args 2
+                .pitch = argF32 args 3
+                .looping = argU32 args 4 != 0
+                .spatial = true
+                .pos = [argF32 args 5, argF32 args 6, argF32 args 7]
+                .ref_distance = argF32 args 8
+                .max_distance = argF32 args 9
+            }
+
+            null => Audio/VoiceId.invalid
+
+        setResAt res 0 (WRT/valU32 (vid.raw ()))
+
+private cbAudioStop : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.stop_voice {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .fade_out_sec = argF32 args 1
+            })
+
+private cbAudioSetVoicePaused : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_paused {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .paused = argU32 args 1 != 0
+            })
+
+private cbAudioSetVoiceGain : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_gain {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .gain = argF32 args 1
+                .ramp_sec = argF32 args 2
+            })
+
+private cbAudioSetVoicePitch : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_pitch {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .pitch = argF32 args 1
+            })
+
+private cbAudioSetVoicePan : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_pan {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .pan = argF32 args 1
+            })
+
+private cbAudioSetVoicePos : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_voice_pos {
+                .voice_id = Audio/VoiceId (argU32 args 0)
+                .pos = [argF32 args 1, argF32 args 2, argF32 args 3]
+            })
+
+private cbAudioIsVoicePlaying : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.audio.
+            val ae => (ae.mixerPtr ()).isVoiceActive (Audio/VoiceId (argU32 args 0))
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbAudioSetBusGain : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_bus_gain {
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 0))
+                .gain = argF32 args 1
+                .ramp_sec = argF32 args 2
+            })
+
+private cbAudioSetBusMuted : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_bus_mute {
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 0))
+                .muted = argU32 args 1 != 0
+            })
+
+private cbAudioSetBusLowpass : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_bus_lowpass {
+                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 0))
+                .cutoff_hz = argF32 args 1
+            })
+
+private cbAudioSetListener3D : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.set_listener Audio/Listener3D{
+                .pos = [argF32 args 0, argF32 args 1, argF32 args 2]
+                .forward = [argF32 args 3, argF32 args 4, argF32 args 5]
+                .up = [argF32 args 6, argF32 args 7, argF32 args 8]
+            })
+
+private cbAudioStopAll : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.audio is val ae.
+            _ = (ae.ringPtr ()).pushAtomic (.stop_all (argF32 args 0))
+
+private cbAudioSampleRate : WT/TessHostCallback = fun env, caller, _a, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        sr = match hctx.audio.
+            val ae => ae.sampleRate ()
+            null => U32 48000
+
+        setResAt res 0 (WRT/valU32 sr)
+
+;; "grout.image" host callbacks
+
+private cbImageDecodeAuto : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        id = match hctx.images.
+            val st => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                st.decodeAuto bytes catch Img/ImageId.invalid
+
+            null => Img/ImageId.invalid
+
+        setResAt res 0 (WRT/valU32 (id.raw ()))
+
+private cbImageDecodeAs : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        id = match hctx.images.
+            val st => do
+                fmt = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                bytes = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                st.decodeAs fmt bytes catch Img/ImageId.invalid
+
+            null => Img/ImageId.invalid
+
+        setResAt res 0 (WRT/valU32 (id.raw ()))
+
+private cbImageGenMips : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.images.
+            val st => do
+                fc = argU32 args 1
+                flt: Img/MipFilter = if fc == 0. .box
+                    else if fc == 1. .triangle
+                    else if fc == 2. .lanczos3
+                    else if fc == 3. .kaiser
+                    else .nearest
+                st.generateMipmaps (Img/ImageId (argU32 args 0)) flt catch false
+
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbImageEncodeAs : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        blen = match hctx.images.
+            val st => do
+                fmt = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                q = /instr/castWrap U8 (/math/clamp (argU32 args 3) 1 100)
+                st.encodeAs (Img/ImageId (argU32 args 0)) fmt Img/EncodeOptions{ .jpeg_quality = q } catch U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 blen)
+
+private cbImageReadEncoded : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.images.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                src = st.lastEncodedBytes ()
+                n = /math/min src.len dst.len
+                when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
+                /instr/castWrap U32 n
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbImageWidth : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => info.width
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageHeight : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => info.height
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageFormat : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => U32 (/refl/convert U8 info.format)
+                null => U32 3
+
+            null => U32 3
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageColorSpace : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => U32 (/refl/convert U8 info.color_space)
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageAlphaMode : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => U32 (/refl/convert U8 info.alpha_mode)
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipLevels : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.info (Img/ImageId (argU32 args 0)).
+                val info => info.mip_levels
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipWidth : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
+                val ml => ml.width
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipHeight : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
+                val ml => ml.height
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipByteLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
+                val ml => /instr/castWrap U32 ml.byte_len
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageMipRowStride : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.images.
+            val st => match st.mipInfo (Img/ImageId (argU32 args 0)) (argU32 args 1).
+                val ml => ml.row_stride
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbImageReadMipBytes : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.images.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                src = st.mipBytes (Img/ImageId (argU32 args 0)) (argU32 args 1)
+                n = /math/min src.len dst.len
+                when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
+                /instr/castWrap U32 n
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbImageUnload : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.images is val st.
+            _ = st.unload (Img/ImageId (argU32 args 0))
+
+;; "grout.gltf" host callbacks
+
+private cbGltfParseBytes : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        id = match hctx.gltfs.
+            val st => do
+                bytes = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                st.loadBytes bytes catch Gltf/GltfId.invalid
+
+            null => Gltf/GltfId.invalid
+
+        setResAt res 0 (WRT/valU32 (id.raw ()))
+
+private cbGltfUnload : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.gltfs is val st.
+            _ = st.unload (Gltf/GltfId (argU32 args 0))
+
+private cbGltfSceneCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.scenes.len ())
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfDefaultScene : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => dp.activeSceneIndex () orelse U32 0
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfNodeCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.nodes.len ())
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfMeshCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.meshes.len ())
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfPrimitiveCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => do
+                    prims = dp.meshPrimitives (argU32 args 1) catch return ()
+                    /instr/castWrap U32 prims.len
+
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfMaterialCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.materials.len ())
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfImageCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.images.len ())
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfSkinCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.skins.len ())
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfAnimationCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => /instr/castWrap U32 (dp.animations.len ())
+                null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfPrimitiveMaterial : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = local I32 -1
+
+        when hctx.gltfs is val st, st.getDocPtr (Gltf/GltfId (argU32 args 0)) is val dp.
+            do
+                prims = dp.meshPrimitives (argU32 args 1)
+                pi = USize (argU32 args 2)
+                when pi < prims.len, prims[pi].material is val mi.
+                    v <- /instr/castWrap I32 mi
+            where
+                /ctrl/Err => fun _: /ctrl/Error -> (). ()
+
+        setResAt res 0 (WRT/valI32 v)
+
+private cbGltfPrimitiveVertexCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => do
+                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
+                match md_opt.
+                    val md => /instr/castWrap U32 (md.vertices.len ())
+                    null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfPrimitiveIndexCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => do
+                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
+                match md_opt.
+                    val md => /instr/castWrap U32 (md.indices.len ())
+                    null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfReadPrimitiveVertices : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
+                match md_opt.
+                    val md => do
+                        verts = md.vertices.slice ()
+                        vsz = /refl/sizeOf Gltf/GltfPackedVertex
+                        max_v = /math/min verts.len (dst.len / vsz)
+                        i = local USize 0
+                        while i < max_v.
+                            pv = local Gltf/packVertex verts[i]
+                            raw = /unsafe/eraseAction (/mem/asBytes @pv)
+                            /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
+                            i <- i + 1
+                        /instr/castWrap U32 (max_v * vsz)
+
+                    null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbGltfReadPrimitiveIndices : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                md_opt = st.getPrimitiveDataPtr (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) catch null
+                match md_opt.
+                    val md => do
+                        inds = md.indices.slice ()
+                        max_i = /math/min inds.len (dst.len / 4)
+                        i = local USize 0
+                        while i < max_i.
+                            /bits/writeLeU32 dst (i * 4) inds[i]
+                            i <- i + 1
+                        /instr/castWrap U32 (max_i * 4)
+
+                    null => U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbGltfReadSceneBounds : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                if dst.len >= 24.
+                    bb = st.sceneBounds (Gltf/GltfId (argU32 args 0)) catch Gltf/GltfAabb.empty
+
+                    if bb.isValid ().
+                        arr = local [bb.min[0], bb.min[1], bb.min[2], bb.max[0], bb.max[1], bb.max[2]]
+                        raw = /unsafe/eraseAction (/mem/asBytes @arr)
+                        /mem/move dst[0 ..< 24] raw
+                        true
+                    else false
+                else false
+
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbGltfReadMaterial : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                sz = /refl/sizeOf Gltf/GltfMaterialPacked
+                if dst.len >= sz.
+                    match st.readMaterialPacked (Gltf/GltfId (argU32 args 0)) (argU32 args 1).
+                        val mp_v => do
+                            mp = local mp_v
+                            raw = /unsafe/eraseAction (/mem/asBytes @mp)
+                            /mem/move dst[0 ..< sz] raw
+                            true
+
+                        null => false
+                else false
+
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbGltfImageByteLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.gltfs.
+            val st => /instr/castWrap U32 (st.imageBytes (Gltf/GltfId (argU32 args 0)) (argU32 args 1)).len
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbGltfReadImageBytes : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                src = st.imageBytes (Gltf/GltfId (argU32 args 0)) (argU32 args 1)
+                n = /math/min src.len dst.len
+                when n > 0. /mem/move dst[0 ..< n] src[0 ..< n]
+                /instr/castWrap U32 n
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbGltfAnimationDuration : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        dur = match hctx.gltfs.
+            val st => match st.getDocPtr (Gltf/GltfId (argU32 args 0)).
+                val dp => Gltf/animationDuration 'C dp (argU32 args 1) catch F32 0.0
+                null => F32 0.0
+
+            null => F32 0.0
+
+        setResAt res 0 (WRT/valF32 dur)
+
+private cbGltfEvaluatePose : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.gltfs.
+            val st => st.evaluatePose (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argI32 args 2) (argF32 args 3) (argU32 args 4 != 0) catch false
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbGltfNodeMesh : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = local I32 -1
+
+        when hctx.gltfs is val st, st.getDocPtr (Gltf/GltfId (argU32 args 0)) is val dp.
+            ni = USize (argU32 args 1)
+
+            when ni < dp.nodes.len ().
+                nd = dp.nodes.get ni catch unreachable
+
+                when nd.mesh is val mi. v <- /instr/castWrap I32 mi
+
+        setResAt res 0 (WRT/valI32 v)
+
+private cbGltfNodeSkin : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = local I32 -1
+
+        when hctx.gltfs is val st, st.getDocPtr (Gltf/GltfId (argU32 args 0)) is val dp.
+            ni = USize (argU32 args 1)
+
+            when ni < dp.nodes.len ().
+                nd = dp.nodes.get ni catch unreachable
+
+                when nd.skin is val si. v <- /instr/castWrap I32 si
+
+        setResAt res 0 (WRT/valI32 v)
+
+private cbGltfReadNodeWorldMatrix : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = local false
+
+        when hctx.gltfs is val st, st.getPosePtr (Gltf/GltfId (argU32 args 0)) is val pp.
+            dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+            wm = pp.world_matrices.slice ()
+            ni = USize (argU32 args 1)
+
+            when dst.len >= 64, ni < wm.len.
+                m = wm[ni]
+
+                arr = local [
+                    m.cols[0][0], m.cols[0][1], m.cols[0][2], m.cols[0][3]
+                    m.cols[1][0], m.cols[1][1], m.cols[1][2], m.cols[1][3]
+                    m.cols[2][0], m.cols[2][1], m.cols[2][2], m.cols[2][3]
+                    m.cols[3][0], m.cols[3][1], m.cols[3][2], m.cols[3][3]
+                ]
+
+                raw = /unsafe/eraseAction (/mem/asBytes @arr)
+                /mem/move dst[0 ..< 64] raw
+                ok <- true
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbGltfReadSkinnedVertices : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.gltfs.
+            val st => do
+                dst = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                packed = local (/mem/ArrayList 'C Gltf/GltfPackedVertex).empty
+                defer packed.deinit ()
+                ok = st.evaluateNodePrimitivePacked (Gltf/GltfId (argU32 args 0)) (argU32 args 1) (argU32 args 2) @packed catch false
+                if ok.
+                    sl = packed.slice ()
+                    vsz = /refl/sizeOf Gltf/GltfPackedVertex
+                    max_v = /math/min sl.len (dst.len / vsz)
+                    i = local USize 0
+
+                    while i < max_v.
+                        pv = local sl[i]
+                        raw = /unsafe/eraseAction (/mem/asBytes @pv)
+                        /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
+                        i <- i + 1
+
+                    /instr/castWrap U32 (max_v * vsz)
+                else U32 0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 copied)
+
+;; "grout.net" host callbacks
+
+private cbNetHttpRequest : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        rid = match hctx.net.
+            val ne => do
+                method = argU32 args 0
+                url = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                hdrs = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                body = readCallerMem0 caller (argU32 args 5) (argU32 args 6)
+                do
+                    /net/hostNet 'C fun.
+                        /net/hostDns fun.
+                            /crypto/hostRandom fun.
+                                ne.httpRequest method url hdrs body catch NetMod/HttpReqId.invalid
+                where
+                    /fs/hostFsRead 'C
+                    /time/host_wall_clock
+
+            null => NetMod/HttpReqId.invalid
+
+        setResAt res 0 (WRT/valU32 (rid.raw ()))
+
+private cbNetHttpPoll : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        st = match hctx.net.
+            val ne => ne.httpPoll (NetMod/HttpReqId (argU32 args 0))
+            null => (NetMod/HttpPollStatus .denied).toI32 ()
+
+        setResAt res 0 (WRT/valI32 st)
+
+private cbNetHttpStatus : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        st = match hctx.net.
+            val ne => ne.httpStatus (NetMod/HttpReqId (argU32 args 0))
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 st)
+
+private cbNetHttpBodyLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => ne.httpBodyLen (NetMod/HttpReqId (argU32 args 0))
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetHttpReadBody : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        copied = match hctx.net.
+            val ne => do
+                dst = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+                ne.httpReadBody (NetMod/HttpReqId (argU32 args 0)) (argU32 args 1) dst
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 copied)
+
+private cbNetHttpClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.net is val ne.
+            ne.httpClose (NetMod/HttpReqId (argU32 args 0))
+
+private cbNetWsConnect : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        wid = match hctx.net.
+            val ne => do
+                url = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                do
+                    /net/hostNet 'C fun.
+                        /net/hostDns fun.
+                            /crypto/hostRandom fun.
+                                ne.wsConnect url catch NetMod/WsId.invalid
+                where
+                    /fs/hostFsRead 'C
+                    /time/host_wall_clock
+
+            null => NetMod/WsId.invalid
+
+        setResAt res 0 (WRT/valU32 (wid.raw ()))
+
+private cbNetWsState : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        st = match hctx.net.
+            val ne => ne.wsState (NetMod/WsId (argU32 args 0))
+            null => (NetMod/WsState .closed).toU32 ()
+
+        setResAt res 0 (WRT/valU32 st)
+
+private cbNetWsSendText : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                text = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                /net/hostNet 'C fun.
+                    /crypto/hostRandom fun.
+                        ne.wsSendText (NetMod/WsId (argU32 args 0)) text
+
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetWsSendBinary : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                data = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                /net/hostNet 'C fun.
+                    /crypto/hostRandom fun.
+                        ne.wsSendBinary (NetMod/WsId (argU32 args 0)) data
+
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetWsPeekLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => ne.wsPeekLen (NetMod/WsId (argU32 args 0))
+            null => I32 (-1)
+
+        setResAt res 0 (WRT/valI32 n)
+
+private cbNetWsPeekIsText : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.net.
+            val ne => ne.wsPeekIsText (NetMod/WsId (argU32 args 0))
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if v. 1 else 0))
+
+private cbNetWsPop : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => do
+                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                ne.wsPop (NetMod/WsId (argU32 args 0)) dst
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetWsClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.net is val ne.
+            reason = readCallerMem0 caller (argU32 args 2) (argU32 args 3)
+
+            /net/hostNet 'C fun.
+                /crypto/hostRandom fun.
+                    ne.wsClose (NetMod/WsId (argU32 args 0)) (argU32 args 1) reason
+
+private cbNetUdpConnect : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        pid = match hctx.net.
+            val ne => do
+                host = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                port = argU32 args 2
+                /net/hostNet 'C fun.
+                    /net/hostDns fun.
+                        ne.udpConnect host port 0 catch NetMod/PeerId.invalid
+
+            null => NetMod/PeerId.invalid
+
+        setResAt res 0 (WRT/valU32 (pid.raw ()))
+
+private cbNetUdpState : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        st = match hctx.net.
+            val ne => ne.udpState (NetMod/PeerId (argU32 args 0))
+            null => (NetMod/PeerState .disconnected).toU32 ()
+
+        setResAt res 0 (WRT/valU32 st)
+
+private cbNetUdpSend : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                data = readCallerMem0 caller (argU32 args 3) (argU32 args 4)
+                /net/hostNet 'C fun.
+                    ne.udpSend (NetMod/PeerId (argU32 args 0)) (argU32 args 1) (argU32 args 2) data 0
+
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetUdpPeekLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => ne.udpPeekLen (NetMod/PeerId (argU32 args 0))
+            null => I32 (-1)
+
+        setResAt res 0 (WRT/valI32 n)
+
+private cbNetUdpPeekChannel : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        c = match hctx.net.
+            val ne => ne.udpPeekChannel (NetMod/PeerId (argU32 args 0))
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 c)
+
+private cbNetUdpPop : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => do
+                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                ne.udpPop (NetMod/PeerId (argU32 args 0)) dst
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetUdpRttMs : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.net.
+            val ne => ne.udpRttMs (NetMod/PeerId (argU32 args 0))
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbNetUdpLossPermille : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.net.
+            val ne => ne.udpLossPermille (NetMod/PeerId (argU32 args 0))
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 v)
+
+private cbNetUdpClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.net is val ne.
+            /net/hostNet 'C fun.
+                ne.udpClose (NetMod/PeerId (argU32 args 0)) 0
+
+private cbNetUdpListen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        sid = match hctx.net.
+            val ne => do
+                host = readCallerMem0 caller (argU32 args 0) (argU32 args 1)
+                port = argU32 args 2
+                /net/hostNet 'C fun.
+                    ne.udpListen host port catch NetMod/ServerId.invalid
+
+            null => NetMod/ServerId.invalid
+
+        setResAt res 0 (WRT/valU32 (sid.raw ()))
+
+private cbNetUdpServerLocalPort : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        p = match hctx.net.
+            val ne => do
+                /net/hostNet 'C fun.
+                    ne.udpServerLocalPort (NetMod/ServerId (argU32 args 0))
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 p)
+
+private cbNetUdpServerPeerCount : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        c = match hctx.net.
+            val ne => ne.udpServerPeerCount (NetMod/ServerId (argU32 args 0))
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 c)
+
+private cbNetUdpServerPollEvent : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        v = match hctx.net.
+            val ne => ne.udpServerPollEvent (NetMod/ServerId (argU32 args 0))
+            null => U64 0
+
+        setResAt res 0 (WRT/valU64 v)
+
+private cbNetUdpServerSend : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                data = readCallerMem0 caller (argU32 args 4) (argU32 args 5)
+                /net/hostNet 'C fun.
+                    ne.udpServerSend
+                        (NetMod/ServerId (argU32 args 0))
+                        (NetMod/PeerId (argU32 args 1))
+                        (argU32 args 2)
+                        (argU32 args 3)
+                        data
+                        0
+
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetUdpServerBroadcast : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => do
+                data = readCallerMem0 caller (argU32 args 4) (argU32 args 5)
+                /net/hostNet 'C fun.
+                    ne.udpServerBroadcast
+                        (NetMod/ServerId (argU32 args 0))
+                        (NetMod/PeerId (argU32 args 1))
+                        (argU32 args 2)
+                        (argU32 args 3)
+                        data
+                        0
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetUdpServerPeekLen : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => ne.udpServerPeekLen (NetMod/ServerId (argU32 args 0))
+            null => I32 (-1)
+
+        setResAt res 0 (WRT/valI32 n)
+
+private cbNetUdpServerPeekPeer : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        pid = match hctx.net.
+            val ne => ne.udpServerPeekPeer (NetMod/ServerId (argU32 args 0))
+            null => NetMod/PeerId.invalid
+
+        setResAt res 0 (WRT/valU32 (pid.raw ()))
+
+private cbNetUdpServerPeekChannel : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        c = match hctx.net.
+            val ne => ne.udpServerPeekChannel (NetMod/ServerId (argU32 args 0))
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 c)
+
+private cbNetUdpServerPop : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        n = match hctx.net.
+            val ne => do
+                dst = readCallerMem0 caller (argU32 args 1) (argU32 args 2)
+                ne.udpServerPop (NetMod/ServerId (argU32 args 0)) dst
+
+            null => U32 0
+
+        setResAt res 0 (WRT/valU32 n)
+
+private cbNetUdpServerDisconnect : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        ok = match hctx.net.
+            val ne => do
+                /net/hostNet 'C fun.
+                    ne.udpServerDisconnect (NetMod/ServerId (argU32 args 0)) (NetMod/PeerId (argU32 args 1)) 0
+
+            null => false
+
+        setResAt res 0 (WRT/valU32 (if ok. 1 else 0))
+
+private cbNetUdpServerClose : WT/TessHostCallback = fun env, caller, args, _na, _r, _nr, eb, ec, el.
+    runCb env caller eb ec el fun hctx.
+        when hctx.net is val ne.
+            /net/hostNet 'C fun.
+                ne.udpServerClose (NetMod/ServerId (argU32 args 0))
+
+private resolvePolicySpec = fun
+    hctx: ptr 'C WasmHostContext
+    mod_id: str $Rm
+    meta_pol: Ecs/PermissionPolicy
+    fallback_buf: ptr $Rf (/ext/PolicySpec 'C)
+-> ptr 'C (/ext/PolicySpec 'C) with [
+    /mem/Read Rm
+    /mem/ReadWrite Rf
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /ctrl/Err
+].
+    when hctx.findModPolicy mod_id is val existing. return existing
+
+    fallback_buf.deinit ()
+
+    fallback_buf.* <- if meta_pol.allow_gpu. fullHostPolicy () else baseModPolicy ()
+
+    /unsafe/eraseAction. /refl/bitCast (ptr 'C (/ext/PolicySpec 'C)) fallback_buf
+
+private instantiateRawViaEnv = fun
+    hctx: ptr 'C WasmHostContext
+    _mod_id: str $Rm
+    wasm_bytes: str $Rw
+    sidecar_abi: opt str $Rj
+    policy: ptr 'C (/ext/PolicySpec 'C)
+    wire_plan: opt ptr 'C (Mod/AbiWirePlan 'C)
+    consumer_mf: opt ptr 'C (/ext/AbiManifest 'C)
+    owner_id: U32
+    guest_id: U32
+    env_out: ptr $Re opt ptr 'C (EvB/EnvBuilder 'C)
+-> EvB/WasmGuest 'C with [
+    /mem/Read Rw
+    /mem/Read Rj
+    /mem/ReadWrite Re
+    /mem/ReadWrite 'C
+    /mem/Alloc 'C
+    /host/Interop
+    /ctrl/Err
+].
+    env_p = /mem/create 'C (EvB/EnvBuilder 'C)
+    env_p.* <- (EvB/EnvBuilder 'C).init hctx.rt
+
+    unwind defer do
+        env_p.deinit ()
+        /mem/destroy env_p
+
+    configureGroutEnv env_p hctx policy wire_plan consumer_mf
+
+    prev_gid = hctx.current_guest_id
+    prev_oid = hctx.current_owner_id
+    hctx.current_guest_id <- guest_id
+    hctx.current_owner_id <- owner_id
+
+    defer do
+        hctx.current_guest_id <- prev_gid
+        hctx.current_owner_id <- prev_oid
+
+    guest = env_p.instantiate wasm_bytes sidecar_abi owner_id
+    env_out.* <- env_p
+    guest
+
+WT = /tess/driver/wasmtime_ffi
+WRT = /tess/driver/wasm_rt
+EvB = /tess/driver/env_builder
+Ecs = ~/ecs
+AppMod = ~/app
+Mod = ~/mod
+Reload = ~/reload
+Asset = ~/asset
+Win = ~/window
+Audio = ~/audio
+Img = ~/image
+Gltf = ~/gltf
+NetMod = ~/net

@@ -1,11 +1,6 @@
 ;;; Compiler-lowered boundary effect (`"grout.net"`), ergonomic wrappers, and
 ;;; `NetEngine` discharge handler for desktop and browser Wasm32 mods (`/grout/net/contract`).
 
-ty = ~/net/types
-eng = ~/net/engine
-net = /net
-crypto = /crypto
-
 ;;; Compiler-lowered boundary effect (`"grout.net"`) exposing capability-sandboxed asynchronous HTTP/HTTPS,
 ;;; WebSocket, and reliable/unreliable UDP game channels across native Wasmtime and browser WebGPU hosts.
 public GroutNet = effect [/attr/abi "grout.net"].
@@ -15,6 +10,7 @@ public GroutNet = effect [/attr/abi "grout.net"].
         /mem/Read Rh
         /mem/Read Rb
     ]
+
     ;;; Poll request completion (`0=pending, 1=done, -1=failed, -2=denied`).
     httpPoll : fun req: ty/HttpReqId -> I32
     ;;; Return HTTP status code of a completed request (or `0`).
@@ -185,3 +181,8 @@ public runWithNetEngine = fun
         GroutNet.udpServerPop sid dst => engine.udpServerPop sid dst
         GroutNet.udpServerDisconnect sid peer => engine.udpServerDisconnect sid peer
         GroutNet.udpServerClose sid => engine.udpServerClose sid
+
+ty = ~/net/types
+eng = ~/net/engine
+net = /net
+crypto = /crypto

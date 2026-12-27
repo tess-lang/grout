@@ -10,8 +10,6 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-aud = ~/audio
-
 private test_heap = shared (array 2097152 U8) undefined
 private fixture_tone_ogg : str 'Constant = /comptime/embedFile "fixtures/tone_stereo.ogg"
 
@@ -36,25 +34,34 @@ private synthSine = fun
 -> /mem/ArrayList R F32 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R F32).empty
     unwind defer out.deinit ()
+
     out.ensureCapacity frames
     sr_f = /refl/convert F32 sample_rate
     i = local USize 0
+
     while i < frames.
         t = /refl/convert F32 i / sr_f
         out.append (/math/sin (/refl/convert F32 /math/tau * freq_hz * t) * amp)
         i <- i + 1
+
     out
 
 private rmsChannel = fun buf: ptr $R slice F32, ch_offset: USize -> F32 with [/mem/Read R].
     frames = buf.len / 2
+
     when frames == 0. return 0.0
+
     acc = local F64 0.0
     i = local USize 0
+
     while i < frames.
         s = /refl/convert F64 buf[i * 2 + ch_offset]
         acc <- acc + s * s
         i <- i + 1
+
     /refl/convert F32 (/math/sqrt (acc / /refl/convert F64 frames))
+
+aud = ~/audio
 
 test wav_encode_decode_roundtrip_and_rejection = fun -> () with [
     /mem/ReadWrite 'Shared
@@ -63,11 +70,13 @@ test wav_encode_decode_roundtrip_and_rejection = fun -> () with [
     withHeap fun.
         src = local synthSine 'Shared 440.0 1024 48000 0.75
         defer src.deinit ()
+
         encoded = local aud/encodeWavPcm16 'Shared (src.slice ()) 48000 1
         defer encoded.deinit ()
 
         dec = local aud/decodeWav 'Shared (encoded.slice ())
         defer dec.deinit ()
+
         /testing/expectEqual (U32 48000) dec.sample_rate
         /testing/expectEqual (U32 1) dec.channels
         /testing/expectEqual (U32 1024) dec.frame_count
@@ -76,19 +85,25 @@ test wav_encode_decode_roundtrip_and_rejection = fun -> () with [
         dec_sl = dec.asSlice ()
         max_err = local F32 0.0
         i = local USize 0
+
         while i < 1024.
             err = /math/abs (src_sl[i] - dec_sl[i])
+
             when err > max_err. max_err <- err
+
             i <- i + 1
+
         /testing/expect. max_err < 0.001
 
         ;; Reject truncated or non-RIFF buffers cleanly.
         bad_ok = local false
+
         _ = do
             _ = aud/decodeWav 'Shared "NOT_A_WAV"
         where
             /ctrl/Err => fun _: /ctrl/Error -> (). do
                 bad_ok <- true
+
         /testing/expect bad_ok
 
 test qoa_encode_decode_and_streaming_seek = fun -> () with [
@@ -100,8 +115,10 @@ test qoa_encode_decode_and_streaming_seek = fun -> () with [
         frames : USize = 6000
         src = local (/mem/ArrayList 'Shared F32).empty
         defer src.deinit ()
+
         src.ensureCapacity (frames * 2)
         i = local USize 0
+
         while i < frames.
             t = /refl/convert F32 i / 48000.0
             src.append (/math/sin (/refl/convert F32 /math/tau * 330.0 * t) * 0.6)
@@ -110,6 +127,7 @@ test qoa_encode_decode_and_streaming_seek = fun -> () with [
 
         qbytes = local aud/encodeQoa 'Shared (src.slice ()) 48000 2
         defer qbytes.deinit ()
+
         ;; QOA should compress ~5x compared to 16-bit PCM (6000 * 2 * 2 = 24000 bytes).
         /testing/expect. qbytes.len () < 7000
 
@@ -120,6 +138,7 @@ test qoa_encode_decode_and_streaming_seek = fun -> () with [
 
         dec = local aud/decodeQoa 'Shared (qbytes.slice ())
         defer dec.deinit ()
+
         /testing/expectEqual (U32 6000) dec.frame_count
         /testing/expectEqual (U32 2) dec.channels
 
@@ -128,12 +147,14 @@ test qoa_encode_decode_and_streaming_seek = fun -> () with [
         err_sq = local F64 0.0
         sig_sq = local F64 0.0
         k = local USize 0
+
         while k < frames * 2.
             d = /refl/convert F64 (src_sl[k] - dec_sl[k])
             s = /refl/convert F64 src_sl[k]
             err_sq <- err_sq + d * d
             sig_sq <- sig_sq + s * s
             k <- k + 1
+
         ;; QOA RMS error on smooth sines should be tiny (< 1% of signal RMS).
         /testing/expect. /math/sqrt (err_sq / sig_sq) < 0.02
 
@@ -150,6 +171,7 @@ test ogg_decode_stereo_vorbis_and_rejects_malformed = fun -> () with [
     withHeap fun.
         dec = local aud/decodeOgg 'Shared fixture_tone_ogg
         defer dec.deinit ()
+
         /testing/expectEqual (U32 48000) dec.sample_rate
         /testing/expectEqual (U32 2) dec.channels
         /testing/expectEqual (U32 2048) dec.frame_count
@@ -163,11 +185,13 @@ test ogg_decode_stereo_vorbis_and_rejects_malformed = fun -> () with [
         /testing/expect. rms_l > rms_r * 1.6
 
         rejected = local false
+
         _ = do
             _ = aud/decodeOgg 'Shared "not an ogg stream"
         where
             /ctrl/Err => fun _: /ctrl/Error -> (). do
                 rejected <- true
+
         /testing/expect rejected
 
 test cmd_ring_wraparound_and_drop_accounting = fun -> () with [
@@ -177,26 +201,33 @@ test cmd_ring_wraparound_and_drop_accounting = fun -> () with [
     withHeap fun.
         rbox = /mem/alloc 'Shared aud/AudioCmdRing 1
         defer /mem/free rbox
+
         r = @rbox[0]
         r.initAt ()
         ;; Fill full capacity (128), confirm 129th drops cleanly.
         i = local U32 0
+
         while i < 128.
             /testing/expect. r.push (.stop_all 0.01)
             i <- i + 1
+
         /testing/expect. not r.push (.stop_all 0.01)
         /testing/expectEqual (U64 1) r.dropped_count
 
         ;; Drain half, push half more across wrap-around boundary.
         j = local U32 0
+
         while j < 64.
             /testing/expect. r.pop () is val _
             j <- j + 1
+
         /testing/expectEqual (U32 64) (r.len ())
         k = local U32 0
+
         while k < 64.
             /testing/expect. r.push (.stop_all 0.02)
             k <- k + 1
+
         /testing/expectEqual (U32 128) (r.len ())
 
 test mixer_buses_lowpass_spatial_limiter_and_retirement = fun -> () with [
@@ -210,6 +241,7 @@ test mixer_buses_lowpass_spatial_limiter_and_retirement = fun -> () with [
         ;; Load a 440 Hz WAV clip and a high-frequency 8000 Hz PCM clip.
         low_tone = local synthSine 'Shared 440.0 4096 48000 0.8
         defer low_tone.deinit ()
+
         wav_bytes = local aud/encodeWavPcm16 'Shared (low_tone.slice ()) 48000 1
         defer wav_bytes.deinit ()
 
@@ -222,15 +254,18 @@ test mixer_buses_lowpass_spatial_limiter_and_retirement = fun -> () with [
         cid_low = local aud/ClipId.invalid
         cid_hi = local aud/ClipId.invalid
         vid = local aud/VoiceId.invalid
+
         aud/runWithAudioEngine @engine fun.
             ;; Also verify AssetBytes auto-detection path.
             cid_low <- aud/loadAssetClip (.owned (wav_bytes.slice ()))
             cid_hi <- aud/GroutAudio.loadPcmF32 (hi_tone.slice ()) 48000 1
+
             aud/setListener aud/Listener3D{
                 .pos = [0.0, 0.0, 0.0]
                 .forward = [0.0, 0.0, -1.0]
                 .up = [0.0, 1.0, 0.0]
             }
+
             vid <- aud/GroutAudio.play3D cid_low aud/BusId.sfx 1.0 1.0 true 4.0 0.0 0.0 1.0 32.0
 
         /testing/expect. cid_low.isValid ()
@@ -246,21 +281,25 @@ test mixer_buses_lowpass_spatial_limiter_and_retirement = fun -> () with [
         ;; Verify bus mute silences the SFX bus cleanly after its 5 ms de-click ramp.
         aud/runWithAudioEngine @engine fun.
             aud/GroutAudio.setBusMuted aud/BusId.sfx true
+
         engine.renderFrames out_buf[..] 512
         /testing/expect. rmsChannel out_buf[512 ..< 1024] 1 < 1.0e-5
 
         ;; Verify bus low-pass attenuates an 8 kHz sine significantly on the Music bus.
         aud/runWithAudioEngine @engine fun.
             aud/GroutAudio.stopAll 0.001
+
         engine.renderFrames out_buf[..] 512
 
         aud/runWithAudioEngine @engine fun.
             _ = aud/GroutAudio.play cid_hi aud/BusId.music 0.8 1.0 0.0 true
+
         engine.renderFrames out_buf[..] 1024
         rms_unfiltered = rmsChannel out_buf[1024 ..< 2048] 0
 
         aud/runWithAudioEngine @engine fun.
             aud/GroutAudio.setBusLowpass aud/BusId.music 400.0
+
         engine.renderFrames out_buf[..] 1024
         rms_filtered = rmsChannel out_buf[1024 ..< 2048] 0
         /testing/expect. rms_unfiltered > 0.3
@@ -271,9 +310,11 @@ test mixer_buses_lowpass_spatial_limiter_and_retirement = fun -> () with [
             aud/GroutAudio.setBusLowpass aud/BusId.music 0.0
             aud/GroutAudio.setBusMuted aud/BusId.sfx false
             k = local U32 0
+
             while k < 70.
                 _ = aud/GroutAudio.play cid_low aud/BusId.sfx 1.5 1.0 0.0 true
                 k <- k + 1
+
         engine.renderFrames out_buf[..] 512
         st = engine.stats ()
         /testing/expectEqual (U32 64) st.active_voices
@@ -283,6 +324,7 @@ test mixer_buses_lowpass_spatial_limiter_and_retirement = fun -> () with [
         aud/runWithAudioEngine @engine fun.
             aud/GroutAudio.unloadClip cid_low
             aud/GroutAudio.unloadClip cid_hi
+
         ;; Before rendering, retired buffers must NOT yet be reclaimed.
         /testing/expectEqual (USize 0) (engine.collectRetired ())
         engine.renderFrames out_buf[..] 128

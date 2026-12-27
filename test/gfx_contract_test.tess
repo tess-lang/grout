@@ -3,11 +3,6 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-ecs = ~/ecs
-gfx = ~/gfx
-win = ~/window
-reload = ~/reload
-
 private test_heap = shared (array 524288 U8) undefined
 
 private withHeap = fun
@@ -42,6 +37,7 @@ private inline_compute_shader = shader.
     ].
         u: ComputeUniforms = u_buf
         idx = gid[0]
+
         when idx < u.count.
             out_buf[idx] <- /math/vec4 u.scale 0.5 0.25 1.0
 
@@ -63,6 +59,7 @@ private inline_quad_shader = shader.
     ].
         px: F32 = if vid == 1. 3.0 else -1.0
         py: F32 = if vid == 2. 3.0 else -1.0
+
         pos <- /math/vec4 px py 0.0 1.0
 
     public frag = fun -> () with [
@@ -95,10 +92,12 @@ private samplePluginLoad = fun -> () with gfx/PluginEffects.
     p_ent <- e
 
     sh = gfx/registerShaderBlob inline_quad_shader
+
     ubo = gfx/GroutGfx.createBuffer gfx/BufferDesc{
         .size_bytes = /instr/castWrap U32 (/refl/sizeOf QuadUniforms)
         .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
     }
+
     entries = local [
         gfx/BindEntry{
             .binding = 0
@@ -106,6 +105,7 @@ private samplePluginLoad = fun -> () with gfx/PluginEffects.
             .resource_id = ubo.raw ()
         }
     ]
+
     bg = gfx/GroutGfx.createBindGroup 0 entries[0 ..< 1]
     pipe = gfx/GroutGfx.createRenderPipeline gfx/RenderPipelineDesc{ .shader = sh }
     p_shader_id <- sh.raw ()
@@ -115,13 +115,16 @@ private samplePluginLoad = fun -> () with gfx/PluginEffects.
 
 private samplePluginFrame = fun dt: F32 -> U32 with gfx/PluginEffects.
     c = (ecs/Component SampleBody).fromId (ecs/ComponentId p_comp_id)
+
     when ecs/sdkRead p_ent c is val cur.
         _ = ecs/sdkWrite p_ent c SampleBody{ .x = cur.x + cur.vx * dt, .vx = cur.vx }
+
     gfx/writeUniform (gfx/BufferHandle p_ubo_id) 0 QuadUniforms{ .time = dt, .tint = [0.2, 0.7, 1.0] }
     ecs/GroutEcs.entityCount ()
 
 private samplePluginRender = fun _t: F32 -> () with gfx/PluginEffects.
     pass = gfx/RenderPassDesc{ .clear_r = 0.05, .clear_g = 0.06, .clear_b = 0.10, .clear_a = 1.0 }
+
     gfx/withRenderPass pass fun.
         gfx/GroutGfx.setPipeline (gfx/PipelineHandle p_pipe_id)
         gfx/GroutGfx.setBindGroup 0 (gfx/BindGroupHandle p_bg_id)
@@ -132,6 +135,11 @@ private samplePluginUnload = fun -> () with gfx/PluginEffects.
     gfx/GroutGfx.destroyBindGroup (gfx/BindGroupHandle p_bg_id)
     gfx/GroutGfx.destroyBuffer (gfx/BufferHandle p_ubo_id)
     gfx/GroutGfx.destroyShader (gfx/ShaderHandle p_shader_id)
+
+ecs = ~/ecs
+gfx = ~/gfx
+win = ~/window
+reload = ~/reload
 
 test gfx_contract_shader_registration_passes_and_hot_swap = fun -> () with [
     /mem/ReadWrite 'Shared
@@ -152,6 +160,7 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun -> () with [
                 .size_bytes = 16
                 .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
             }
+
             /testing/expect. ubo.isValid ()
             gfx/writeUniform ubo 0 ComputeUniforms{ .scale = 2.5, .count = 32 }
 
@@ -164,6 +173,7 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun -> () with [
                     .size = 16
                 }
             ]
+
             bg = gfx/GroutGfx.createBindGroup 0 entries[0 ..< 1]
             cpipe = gfx/GroutGfx.createComputePipeline gfx/ComputePipelineDesc{ .shader = sh }
             /testing/expect. bg.isValid ()
@@ -187,18 +197,23 @@ test gfx_contract_shader_registration_passes_and_hot_swap = fun -> () with [
         spv_bytes: str 'Constant = /unsafe/eraseAction do
             b: ptr 'Constant buffer U8 = /refl/bitCast comp_blob.spirv.ptr
             b[0 ..< comp_blob.spirv.len * 4]
+
         new_hash = comp_blob.spv_hash bxor 0x1234_5678
         mod_id = local (/mem/ArrayList 'Shared U8).empty
         defer mod_id.deinit ()
+
         mod_id.appendSlice "test.mod"
         sh_name = local (/mem/ArrayList 'Shared U8).empty
         defer sh_name.deinit ()
+
         sh_name.appendSlice "inline_compute_shader"
         sh_man = local (/mem/ArrayList 'Shared U8).empty
         defer sh_man.deinit ()
+
         sh_man.appendSlice comp_blob.manifest_json
         sh_spv = local (/mem/ArrayList 'Shared U8).empty
         defer sh_spv.deinit ()
+
         sh_spv.appendSlice spv_bytes
 
         gfx/runRecorderShaderSwapper 'Shared @rec fun.
@@ -233,6 +248,7 @@ test trusted_native_plugin_facade_executes_lifecycle_with_where_handlers = fun -
         }
 
         ctx = gfx/makeHostContext @world @rec @wstate
+
         cbs = gfx/TrustedPluginCallbacks{
             .id = "sample.trusted"
             .on_load = @samplePluginLoad

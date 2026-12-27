@@ -1,23 +1,5 @@
 ;;; Host-enforced capability & SSRF policy (`NetPolicy`) for sandboxed `"grout.net"` Wasm32 mods (`/grout/net/policy`).
 
-net = /net
-http = /http
-
-private asciiLower = fun b: U8 -> U8.
-    if b >= 'A' and b <= 'Z'. b + 32 else b
-
-private eqFold = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
-    when a.len != b.len. return false
-    i = local USize 0
-    while i < a.len.
-        when asciiLower a[i] != asciiLower b[i]. return false
-        i <- i + 1
-    true
-
-private endsWithFold = fun s: str $Rs, suf: str $Rp -> Bool with [/mem/Read Rs, /mem/Read Rp].
-    when suf.len > s.len. return false
-    eqFold s[s.len - suf.len ..< s.len] suf
-
 ;;; Match a hostname `host` against an allowlist pattern (`"*"`, `"*.example.com"`, or exact `"api.example.com"`).
 public hostMatchesPattern = fun host: str $Rh, pattern: str $Rp -> Bool with [
     /mem/Read Rh
@@ -25,9 +7,12 @@ public hostMatchesPattern = fun host: str $Rh, pattern: str $Rp -> Bool with [
 ].
     when pattern.len == 0 or host.len == 0. return false
     when pattern.len == 1 and pattern[0] == '*'. return true
+
     if pattern.len >= 2 and pattern[0] == '*' and pattern[1] == '.'.
         suffix = pattern[1 ..< pattern.len]
+
         when host.len <= suffix.len. return false
+
         endsWithFold host suffix
     else
         eqFold host pattern
@@ -97,6 +82,7 @@ public NetPolicy = fun R: Region -> Type.
                 .allow_private_ips = true
             }
             unwind defer p.deinit ()
+
             p.allowHost "127.0.0.1"
             p.allowHost "::1"
             p.allowHost "localhost"
@@ -110,9 +96,11 @@ public NetPolicy = fun R: Region -> Type.
         ].
             sl = self.allowed_hosts.slice ()
             i = local USize 0
+
             while i < sl.len.
                 sl[i].deinit ()
                 i <- i + 1
+
             self.allowed_hosts.deinit ()
             self.allowed_ports.deinit ()
             self.allowed_listen_ports.deinit ()
@@ -127,6 +115,7 @@ public NetPolicy = fun R: Region -> Type.
         ].
             s = local (/mem/ArrayList R U8).empty
             unwind defer s.deinit ()
+
             s.appendSlice pattern
             self.allowed_hosts.append s
 
@@ -156,9 +145,12 @@ public NetPolicy = fun R: Region -> Type.
         ].
             sl = self.allowed_hosts.slice ()
             i = local USize 0
+
             while i < sl.len.
                 when hostMatchesPattern host (sl[i].slice ()). return true
+
                 i <- i + 1
+
             false
 
         ;;; Return `true` when `port` is permitted by `.allowed_ports` (or is a default port when list is empty).
@@ -167,17 +159,23 @@ public NetPolicy = fun R: Region -> Type.
             /mem/Read R
         ].
             ps = self.allowed_ports.slice ()
+
             when ps.len == 0.
                 return port == default_port or (self.allow_private_ips and port > 0)
+
             i = local USize 0
+
             while i < ps.len.
                 when ps[i] == port. return true
+
                 i <- i + 1
+
             false
 
         ;;; Validate a post-DNS resolved IP address against SSRF rules (blocks loopback/private/link-local/metadata by default).
         checkResolvedIp = fun self: ptr $Rs Self, ip: net/IpAddr -> Bool with [/mem/Read Rs].
             when self.allow_private_ips. return true
+
             ip.isGlobalUnicast ()
 
         ;;; Validate an HTTP/HTTPS URL against scheme, host allowlist, port, and literal-IP SSRF rules.
@@ -187,15 +185,21 @@ public NetPolicy = fun R: Region -> Type.
             /mem/Read R
         ].
             parsed = local (http/parseUri url) catch return false
+
             scheme_ok = if eqFold parsed.scheme "https". self.allow_https
                 else if eqFold parsed.scheme "http". self.allow_http
                 else false
+
             unless scheme_ok. return false
             unless self.isHostAllowed parsed.host. return false
+
             def_p : U16 = if parsed.isTls (). 443 else 80
+
             unless self.isPortAllowed (parsed.effectivePort ()) def_p. return false
+
             when net/IpAddr.parse parsed.host is val ip.
                 unless self.checkResolvedIp ip. return false
+
             true
 
         ;;; Validate a WebSocket `ws://`/`wss://` URL against scheme, host allowlist, port, and literal-IP SSRF rules.
@@ -205,15 +209,21 @@ public NetPolicy = fun R: Region -> Type.
             /mem/Read R
         ].
             parsed = local (http/parseUri url) catch return false
+
             scheme_ok = if eqFold parsed.scheme "wss". self.allow_wss
                 else if eqFold parsed.scheme "ws". self.allow_ws
                 else false
+
             unless scheme_ok. return false
             unless self.isHostAllowed parsed.host. return false
+
             def_p : U16 = if parsed.isTls (). 443 else 80
+
             unless self.isPortAllowed (parsed.effectivePort ()) def_p. return false
+
             when net/IpAddr.parse parsed.host is val ip.
                 unless self.checkResolvedIp ip. return false
+
             true
 
         ;;; Validate a UDP endpoint `(host, port)` against `.allow_udp`, host allowlist, port, and literal-IP SSRF rules.
@@ -226,8 +236,10 @@ public NetPolicy = fun R: Region -> Type.
             when port == 0. return false
             unless self.isHostAllowed host. return false
             unless self.isPortAllowed port port. return false
+
             when net/IpAddr.parse host is val ip.
                 unless self.checkResolvedIp ip. return false
+
             true
 
         ;;; Validate a UDP server bind `(bind_host, port)` against `.allow_udp_listen`, bind address, and `.allowed_listen_ports`.
@@ -238,15 +250,46 @@ public NetPolicy = fun R: Region -> Type.
         ].
             unless self.allow_udp_listen. return false
             when bind_host.len == 0. return false
+
             ip = net/IpAddr.parse bind_host orelse return false
+
             ;; Restrict non-loopback binds unless host allowlist explicitly permits them.
             unless ip.isLoopback ().
                 unless self.isHostAllowed bind_host. return false
+
             lps = self.allowed_listen_ports.slice ()
+
             when lps.len == 0.
                 return self.allow_private_ips
+
             i = local USize 0
+
             while i < lps.len.
                 when lps[i] == port. return true
+
                 i <- i + 1
+
             false
+
+private asciiLower = fun b: U8 -> U8.
+    if b >= 'A' and b <= 'Z'. b + 32 else b
+
+private eqFold = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
+    when a.len != b.len. return false
+
+    i = local USize 0
+
+    while i < a.len.
+        when asciiLower a[i] != asciiLower b[i]. return false
+
+        i <- i + 1
+
+    true
+
+private endsWithFold = fun s: str $Rs, suf: str $Rp -> Bool with [/mem/Read Rs, /mem/Read Rp].
+    when suf.len > s.len. return false
+
+    eqFold s[s.len - suf.len ..< s.len] suf
+
+net = /net
+http = /http

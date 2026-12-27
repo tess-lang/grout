@@ -3,8 +3,6 @@
 ;;; Verifies Meta-World components and relational queries, native `runWithWorld` discharge of
 ;;; `GroutEcs`, and compiles a `public` Wasm32 boundary export declaring `with [GroutEcs]`.
 
-ecs = ~/ecs
-
 private Transform = struct {
     .x: F32 = 0.0
     .y: F32 = 0.0
@@ -48,16 +46,22 @@ private guestTick = fun delta_x: F32 -> U32 with [ecs/GroutEcs, /ctrl/Err].
     prev_pts = match ecs/sdkReadResource r_sc.
         val s => s.points
         null => U32 0
+
     ecs/sdkInsertResource r_sc ScoreResource{ .points = prev_pts + 5 }
 
     ;; Count matching chunks through the cursor query API.
     qh = ecs/GroutEcs.queryBegin ecs/QuerySpec{ .n_comps = 1, .c0 = c_tr.id }
     defer ecs/GroutEcs.queryEnd qh
+
     total_rows = local U32 0
+
     loop do
         chunk = ecs/GroutEcs.queryNext qh orelse break
         total_rows <- total_rows + chunk.count
+
     total_rows
+
+ecs = ~/ecs
 
 test meta_world_components_and_relational_queries = fun -> () with [
     /mem/ReadWrite 'Shared
@@ -170,11 +174,13 @@ test meta_world_components_and_relational_queries = fun -> () with [
         ;; Spawn capability entity and AssetRegistry summary entity.
         cap_e = wp.spawn ()
         areg_e = wp.spawn ()
+
         wp.add areg_e mw.handles.asset_registry ecs/AssetRegistry{
             .mount_count = 1
             .asset_count = 12
             .reload_epoch = 1
         }
+
         wp.flush ()
         mw.addCapabilityProvider ext_core cap_e
 
@@ -218,10 +224,14 @@ test grout_ecs_sdk_native_handler_roundtrip = fun -> () with [
 
         ;; Verify Transform mutation made via `sdkWrite`.
         found_shifted = local false
+
         w.query1 c_tr fun _ents, trs.
             i = local USize 0
+
             while i < trs.len.
                 when trs[i].x == 5.5 and trs[i].y == 2.0.
                     found_shifted <- true
+
                 i <- i + 1
+
         /testing/expect found_shifted

@@ -1,19 +1,6 @@
 ;;; Pure-Tess RFC 4648 Base64 codec, `data:` URI parser, and relative URI path normalization
 ;;; for `/grout/gltf`.
 
-private b64_alphabet : str 'Constant = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
-private decodeB64Char = fun c: U8 -> opt U8.
-    if c >= 'A' and c <= 'Z'. c - 'A'
-    else if c >= 'a' and c <= 'z'. c - 'a' + 26
-    else if c >= '0' and c <= '9'. c - '0' + 52
-    else if c == '+'. U8 62
-    else if c == '/'. U8 63
-    else null
-
-private isB64Ws = fun c: U8 -> Bool.
-    c == ' ' or c == '\t' or c == '\n' or c == '\r'
-
 ;;; Decode RFC 4648 Base64 text (ignoring ASCII whitespace) into `out`, unwinding `/ctrl/Err` on invalid input.
 public decodeBase64Into = fun
     R: Region
@@ -27,10 +14,13 @@ public decodeBase64Into = fun
     saw_pad = local false
 
     i = local USize 0
+
     while i < src.len.
         c = src[i]
         i <- i + 1
+
         when isB64Ws c. continue
+
         if c == '='.
             /ctrl/assert 'InvalidBase64 (qlen >= 2 or saw_pad). "unexpected Base64 padding"
             saw_pad <- true
@@ -46,12 +36,15 @@ public decodeBase64Into = fun
         when qlen == 4.
             b0 = (quad[0] bshl 2) bor (quad[1] bshr 4)
             out.append b0
+
             when pad_count < 2.
                 b1 = ((quad[1] band 0x0F) bshl 4) bor (quad[2] bshr 2)
                 out.append b1
+
             when pad_count == 0.
                 b2 = ((quad[2] band 0x03) bshl 6) bor quad[3]
                 out.append b2
+
             qlen <- 0
             pad_count <- 0
 
@@ -59,6 +52,7 @@ public decodeBase64Into = fun
         /ctrl/assert 'InvalidBase64 (not saw_pad and qlen >= 2). "truncated Base64 quartet"
         b0 = (quad[0] bshl 2) bor (quad[1] bshr 4)
         out.append b0
+
         when qlen == 3.
             b1 = ((quad[1] band 0x0F) bshl 4) bor (quad[2] bshr 2)
             out.append b1
@@ -68,6 +62,7 @@ public decodeBase64 = fun R: Region, src: str $Rs -> /mem/ArrayList R U8
     with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         out = local (/mem/ArrayList R U8).empty
         unwind defer out.deinit ()
+
         decodeBase64Into R src @out
         out
 
@@ -80,6 +75,7 @@ public encodeBase64Into = fun
     enc_len = ((bytes.len + 2) / 3) * 4
     out.ensureCapacity (out.len () + enc_len)
     i = local USize 0
+
     while i + 3 <= bytes.len.
         b0 = U32 bytes[i]
         b1 = U32 bytes[i + 1]
@@ -92,6 +88,7 @@ public encodeBase64Into = fun
         i <- i + 3
 
     rem = bytes.len - i
+
     if rem == 1.
         b0 = U32 bytes[i]
         out.append b64_alphabet[USize ((b0 bshr 2) band 0x3F)]
@@ -111,6 +108,7 @@ public encodeBase64 = fun R: Region, bytes: str $Rs -> /mem/ArrayList R U8
     with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         out = local (/mem/ArrayList R U8).empty
         unwind defer out.deinit ()
+
         encodeBase64Into R bytes @out
         out
 
@@ -134,11 +132,15 @@ public parseDataUriHeader = fun uri: str $R -> DataUriHeader R with [/mem/Read R
     /ctrl/assert 'InvalidDataUri (isDataUri uri). "URI does not start with 'data:'"
     comma = local USize 5
     found = local false
+
     while comma < uri.len.
         when uri[comma] == ','.
             found <- true
+
             break
+
         comma <- comma + 1
+
     /ctrl/assert 'InvalidDataUri found. "missing ',' separator in data: URI"
 
     meta = uri[5 ..< comma]
@@ -152,10 +154,13 @@ public parseDataUriHeader = fun uri: str $R -> DataUriHeader R with [/mem/Read R
 
     ;; Strip any trailing media parameters (`;charset=...`) from the MIME type slice.
     semi = local USize 0
+
     while semi < mime_end.
         when meta[semi] == ';'.
             mime_end <- semi
+
             break
+
         semi <- semi + 1
 
     (DataUriHeader R){
@@ -171,18 +176,22 @@ public percentDecodeInto = fun
     out: ptr $Ro (/mem/ArrayList R U8)
 -> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     i = local USize 0
+
     while i < src.len.
         if src[i] == '%' and i + 2 < src.len.
             hi = /str/parseHexDigit src[i + 1]
             lo = /str/parseHexDigit src[i + 2]
+
             match hi.
                 val h => match lo.
                     val l => do
                         out.append ((h bshl 4) bor l)
                         i <- i + 3
+
                     null => do
                         out.append src[i]
                         i <- i + 1
+
                 null => do
                     out.append src[i]
                     i <- i + 1
@@ -203,10 +212,12 @@ public decodeDataUriInto = fun
     /ctrl/Err
 ].
     hdr = parseDataUriHeader uri
+
     if hdr.is_base64.
         decodeBase64Into R hdr.payload out
     else
         percentDecodeInto R hdr.payload out
+
     hdr
 
 ;;; Join a base directory path (e.g. `"models/hero"` or `"res://models"`) with a relative glTF URI.
@@ -217,10 +228,26 @@ public resolveRelativeUri = fun
 -> /mem/ArrayList R U8 with [/mem/Read Rb, /mem/Read Ru, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R U8).empty
     unwind defer out.deinit ()
+
     when base_dir.len > 0.
         out.appendSlice base_dir
         last = base_dir[base_dir.len - 1]
+
         when last != '/' and last != '\\'.
             out.append '/'
+
     percentDecodeInto R rel_uri @out
     out
+
+private b64_alphabet : str 'Constant = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+private decodeB64Char = fun c: U8 -> opt U8.
+    if c >= 'A' and c <= 'Z'. c - 'A'
+    else if c >= 'a' and c <= 'z'. c - 'a' + 26
+    else if c >= '0' and c <= '9'. c - '0' + 52
+    else if c == '+'. U8 62
+    else if c == '/'. U8 63
+    else null
+
+private isB64Ws = fun c: U8 -> Bool.
+    c == ' ' or c == '\t' or c == '\n' or c == '\r'

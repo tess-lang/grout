@@ -7,56 +7,16 @@
 ;;; - Starter widgets: buttons, checkbox, slider, `scrollView` (hardware scissor clipping), BiDi `textInput`,
 ;;;   and floating `dropdown` overlays.
 
-ecs = ~/ecs
-gfx = ~/gfx
-win = ~/window
-gui = ~/ui
-sc = /slate/core
-st = /slate/text
-sw = /slate/widgets
-
-;; 4 MiB internal freestanding heap shared identically on `native` and `wasm32`.
-private g_heap_mem = shared (array 4194304 U8) undefined
-private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
-private g_heap_ready = shared false
-
-private g_ui_ctx = shared (sc/UiContext 'Shared) undefined
-private g_renderer = shared (gui/GroutUiRenderer 'Shared) undefined
-private g_bridge = shared gui/GroutUiInputBridge undefined
-private g_input = shared sc/FrameInput undefined
-private g_initialized = shared false
-private g_ui_font = shared st/FontId.default
-private g_font_staging = shared (opt str 'Shared) null
-
-;; Interactive demo state.
-private g_dark_theme = shared true
-private g_rtl = shared false
-private g_clicks = shared U32 0
-private g_checked = shared true
-private g_slider_val = shared F32 0.65
-private g_dd_sel = shared USize 0
-private g_dd_opts : array _ str 'Constant = ["Alpha", "Beta", "Gamma"]
-private g_text = shared (/mem/ArrayList 'Shared U8) undefined
-private g_last_stats = shared gui/UiRenderStats undefined
-
-private withModHeap = fun
-    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
--> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
-    unless g_heap_ready.
-        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
-        ok = g_heap_alloc.initSlice g_heap_mem[..]
-        /ctrl/assert 'OutOfMemory ok. "failed to initialize ui_demo_mod heap"
-        g_heap_ready <- true
-    g_heap_alloc.run body
-
 ;;; Allocate a temporary staging buffer in guest memory so the WebGPU host can copy `.ttf` bytes in.
 public ui_alloc_font_buf = fun len: U32 -> U32 with [/mem/ReadWrite 'Shared].
     when not g_initialized or len == 0. return 0
+
     do
         withModHeap fun.
             when g_font_staging is val prev.
                 /mem/free prev
                 g_font_staging <- null
+
             buf = /mem/allocZeroed 'Shared U8 (USize len)
             g_font_staging <- buf
             /instr/castWrap U32 (/unsafe/eraseAction (/refl/bitCast USize buf.ptr))
@@ -66,12 +26,15 @@ public ui_alloc_font_buf = fun len: U32 -> U32 with [/mem/ReadWrite 'Shared].
 ;;; Parse the `.ttf`/`.otf` bytes previously copied into `ui_alloc_font_buf` and activate the font.
 public ui_load_ttf_font = fun len: U32 -> U32 with [/mem/ReadWrite 'Shared].
     when not g_initialized or len == 0. return 0
+
     do
         withModHeap fun.
             buf = g_font_staging orelse return 0
+
             defer do
                 /mem/free buf
                 g_font_staging <- null
+
             n = /math/min (USize len) buf.len
             fid = g_renderer.loadTtfBytes buf[0 ..< n]
             g_ui_font <- fid
@@ -98,135 +61,6 @@ public ui_click_count = fun -> U32 with [/mem/Read 'Shared].
 ;;; Return the current UTF-8 byte length of the editable `textInput` buffer.
 public ui_text_len = fun -> U32 with [/mem/Read 'Shared].
     /instr/castWrap U32 (g_text.len ())
-
-private buildShowcaseUi = fun -> () with [
-    sc/Ui
-    /mem/ReadWrite 'Shared
-    /mem/Alloc 'Shared
-    /ctrl/Err
-].
-    sheet = if g_dark_theme. sc/StyleSheetId.default else sc/StyleSheetId.light
-    dir : sc/Direction = if g_rtl. .rtl else .ltr
-    card_shadow : opt sc/ShadowDesc = if g_checked.
-        {
-            .color = sc/rgba 0.0 0.0 0.0 0.55
-            .offset = [0.0, 8.0]
-            .blur = 18.0
-        }
-    else
-        null
-    inc_buf = local [U8 0] ** 32
-    inc_label = /io/bufFmt inc_buf[..] "Increment ({})" g_clicks
-
-    using sc/withStyleSheet sheet
-    using sc/withDirection dir
-    using sc/withTextStyle { .font_id = g_ui_font }
-    sc/col {
-        .class = sc/class_panel
-        .sizing = sc/grow2 ()
-        .style = { .padding = sc/pad 16.0, .gap = 12.0 }
-    } fun.
-        ;; Header toolbar with theme, direction, and counter controls.
-        sc/row {
-            .class = sc/class_card
-            .sizing = sc/growW ()
-            .align_items = .center
-            .justify = .space_between
-            .style = {
-                .padding = sc/padXY 14.0 10.0
-                .gap = 10.0
-                .shadow = card_shadow
-            }
-        } fun.
-            sw/label "Slate Portable UI Demo" { .class = sc/class_heading }
-            sc/row { .style = { .gap = 8.0 } } fun.
-                btn_theme = sw/button (if g_dark_theme. "Theme: Dark" else "Theme: Light") { .id = "btn_theme" }
-                when btn_theme.clicked.
-                    g_dark_theme <- not g_dark_theme
-                btn_dir = sw/button (if g_rtl. "Dir: RTL" else "Dir: LTR") { .id = "btn_dir" }
-                when btn_dir.clicked.
-                    g_rtl <- not g_rtl
-                btn_inc = sw/button inc_label { .id = "btn_inc", .class = sc/class_button_primary }
-                when btn_inc.clicked.
-                    g_clicks <- g_clicks + 1
-
-        ;; Main two-column split: controls card + scrollable list card.
-        sc/row {
-            .sizing = sc/grow2 ()
-            .style = { .gap = 12.0 }
-        } fun.
-            ;; Left controls panel.
-            sc/col {
-                .class = sc/class_card
-                .sizing = sc/sizing (sc/growWeight 1.2) (sc/grow ())
-                .style = {
-                    .padding = sc/pad 14.0
-                    .gap = 10.0
-                    .shadow = card_shadow
-                }
-            } fun.
-                sc/flow { .sizing = sc/growW () } fun.
-                    sc/span "Portable "
-                    sc/inlineBox {
-                        .class = sc/class_badge_ok
-                        .style = { .padding = sc/padXY 6.0 2.0 }
-                    } fun.
-                        sc/text "SDF"
-                    sc/span " UI running over GroutGfx (WebGPU / WebGL2)."
-
-                chk = local g_checked
-                sw/checkbox "Card drop shadows" @chk { .id = "chk_shadows" }
-                g_checked <- chk
-
-                slv = local g_slider_val
-                sw/slider @slv {
-                    .id = "sl_intensity"
-                    .min_val = 0.0
-                    .max_val = 1.0
-                    .sizing = sc/sizing (sc/grow ()) (sc/fixed 24.0)
-                }
-                g_slider_val <- slv
-                sw/progressBar g_slider_val {
-                    .sizing = sc/sizing (sc/grow ()) (sc/fixed 10.0)
-                }
-
-                sw/textInput @g_text {
-                    .id = "ti_demo"
-                    .placeholder = "Type text..."
-                    .sizing = sc/growW ()
-                }
-
-                dd_sel = local g_dd_sel
-                sw/dropdown g_dd_opts[..] @dd_sel { .id = "dd_mode" }
-                g_dd_sel <- dd_sel
-
-            ;; Right scrollable list panel exercising hardware scissor clipping.
-            sc/col {
-                .class = sc/class_card
-                .sizing = sc/grow2 ()
-                .style = {
-                    .padding = sc/pad 12.0
-                    .gap = 8.0
-                    .shadow = card_shadow
-                }
-            } fun.
-                sw/label "Scrollable Scissor List"
-                sw/scrollView {
-                    .id = "sv_items"
-                    .sizing = sc/sizing (sc/grow ()) (sc/fixed 160.0)
-                    .style = { .gap = 6.0 }
-                } fun.
-                    i = local U32 0
-                    while i < 12.
-                        do
-                            using sc/idScope (U64 i)
-                            sc/row {
-                                .class = sc/class_panel
-                                .sizing = sc/growW ()
-                                .style = { .padding = sc/padXY 10.0 6.0 }
-                            } fun.
-                                sw/label "Scrollable Row Item"
-                        i <- i + 1
 
 ;;; Initialize the Slate UI context, portable `.spirv32` SDF renderer, and demo state.
 ;; tess-lint: allow(unused_effect)
@@ -270,21 +104,27 @@ public on_frame = fun dt: F32 -> U32 with [
     /ctrl/Err
 ].
     unless g_initialized. return 0
+
     g_bridge.pollFrameInput dt @g_input
+
     using withModHeap
+
     _ = do
         buildShowcaseUi ()
     where
         g_renderer.runTextShaper
         g_ui_ctx.runFrame @g_input
+
     out_p = local g_ui_ctx.frameOutput ()
     g_bridge.applyFrameOutput @out_p
+
     stats = g_renderer.uploadAndPrepare
         g_input.viewport_w
         g_input.viewport_h
         g_input.scale_factor
         (g_ui_ctx.commands ())
         (g_ui_ctx.shapedGlyphs ())
+
     g_last_stats <- stats
     stats.quad_count
 
@@ -299,6 +139,7 @@ public on_render = fun _time_s: F32 -> () with [
     /ctrl/Err
 ].
     unless g_initialized. return
+
     pass = gfx/RenderPassDesc{
         .target = gfx/TextureHandle.swapchain
         .load_op = .clear
@@ -308,6 +149,7 @@ public on_render = fun _time_s: F32 -> () with [
         .clear_b = if g_dark_theme. 0.095 else 0.97
         .clear_a = 1.0
     }
+
     withModHeap fun.
         gfx/withRenderPass pass fun.
             g_renderer.drawPrepared ()
@@ -327,9 +169,11 @@ public on_unload = fun -> () with [
             when g_font_staging is val buf.
                 /mem/free buf
                 g_font_staging <- null
+
             g_renderer.deinit ()
             g_ui_ctx.deinit ()
             g_text.deinit ()
+
         g_initialized <- false
 
 ;;; Trusted native plugin callback table sharing the exact same lifecycle functions.
@@ -341,6 +185,199 @@ protected trustedCallbacks = fun -> gfx/TrustedPluginCallbacks.
         .on_render = @on_render
         .on_unload = @on_unload
     }
+
+;; 4 MiB internal freestanding heap shared identically on `native` and `wasm32`.
+private g_heap_mem = shared (array 4194304 U8) undefined
+
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+private g_ui_ctx = shared (sc/UiContext 'Shared) undefined
+private g_renderer = shared (gui/GroutUiRenderer 'Shared) undefined
+private g_bridge = shared gui/GroutUiInputBridge undefined
+private g_input = shared sc/FrameInput undefined
+private g_initialized = shared false
+private g_ui_font = shared st/FontId.default
+private g_font_staging = shared (opt str 'Shared) null
+
+;; Interactive demo state.
+private g_dark_theme = shared true
+
+private g_rtl = shared false
+private g_clicks = shared U32 0
+private g_checked = shared true
+private g_slider_val = shared F32 0.65
+private g_dd_sel = shared USize 0
+private g_dd_opts : array _ str 'Constant = ["Alpha", "Beta", "Gamma"]
+private g_text = shared (/mem/ArrayList 'Shared U8) undefined
+private g_last_stats = shared gui/UiRenderStats undefined
+
+private withModHeap = fun
+    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize ui_demo_mod heap"
+        g_heap_ready <- true
+
+    g_heap_alloc.run body
+
+private buildShowcaseUi = fun -> () with [
+    sc/Ui
+    /mem/ReadWrite 'Shared
+    /mem/Alloc 'Shared
+    /ctrl/Err
+].
+    sheet = if g_dark_theme. sc/StyleSheetId.default else sc/StyleSheetId.light
+    dir : sc/Direction = if g_rtl. .rtl else .ltr
+
+    card_shadow : opt sc/ShadowDesc = if g_checked.
+        {
+            .color = sc/rgba 0.0 0.0 0.0 0.55
+            .offset = [0.0, 8.0]
+            .blur = 18.0
+        }
+    else
+        null
+
+    inc_buf = local [U8 0] ** 32
+    inc_label = /io/bufFmt inc_buf[..] "Increment ({})" g_clicks
+
+    using sc/withStyleSheet sheet
+    using sc/withDirection dir
+    using sc/withTextStyle { .font_id = g_ui_font }
+
+    sc/col {
+        .class = sc/class_panel
+        .sizing = sc/grow2 ()
+        .style = { .padding = sc/pad 16.0, .gap = 12.0 }
+    } fun.
+        ;; Header toolbar with theme, direction, and counter controls.
+        sc/row {
+            .class = sc/class_card
+            .sizing = sc/growW ()
+            .align_items = .center
+            .justify = .space_between
+
+            .style = {
+                .padding = sc/padXY 14.0 10.0
+                .gap = 10.0
+                .shadow = card_shadow
+            }
+        } fun.
+            sw/label "Slate Portable UI Demo" { .class = sc/class_heading }
+
+            sc/row { .style = { .gap = 8.0 } } fun.
+                btn_theme = sw/button (if g_dark_theme. "Theme: Dark" else "Theme: Light") { .id = "btn_theme" }
+
+                when btn_theme.clicked.
+                    g_dark_theme <- not g_dark_theme
+
+                btn_dir = sw/button (if g_rtl. "Dir: RTL" else "Dir: LTR") { .id = "btn_dir" }
+
+                when btn_dir.clicked.
+                    g_rtl <- not g_rtl
+
+                btn_inc = sw/button inc_label { .id = "btn_inc", .class = sc/class_button_primary }
+
+                when btn_inc.clicked.
+                    g_clicks <- g_clicks + 1
+
+        ;; Main two-column split: controls card + scrollable list card.
+        sc/row {
+            .sizing = sc/grow2 ()
+            .style = { .gap = 12.0 }
+        } fun.
+            ;; Left controls panel.
+            sc/col {
+                .class = sc/class_card
+                .sizing = sc/sizing (sc/growWeight 1.2) (sc/grow ())
+
+                .style = {
+                    .padding = sc/pad 14.0
+                    .gap = 10.0
+                    .shadow = card_shadow
+                }
+            } fun.
+                sc/flow { .sizing = sc/growW () } fun.
+                    sc/span "Portable "
+
+                    sc/inlineBox {
+                        .class = sc/class_badge_ok
+                        .style = { .padding = sc/padXY 6.0 2.0 }
+                    } fun.
+                        sc/text "SDF"
+
+                    sc/span " UI running over GroutGfx (WebGPU / WebGL2)."
+
+                chk = local g_checked
+                sw/checkbox "Card drop shadows" @chk { .id = "chk_shadows" }
+                g_checked <- chk
+
+                slv = local g_slider_val
+
+                sw/slider @slv {
+                    .id = "sl_intensity"
+                    .min_val = 0.0
+                    .max_val = 1.0
+                    .sizing = sc/sizing (sc/grow ()) (sc/fixed 24.0)
+                }
+
+                g_slider_val <- slv
+
+                sw/progressBar g_slider_val {
+                    .sizing = sc/sizing (sc/grow ()) (sc/fixed 10.0)
+                }
+
+                sw/textInput @g_text {
+                    .id = "ti_demo"
+                    .placeholder = "Type text..."
+                    .sizing = sc/growW ()
+                }
+
+                dd_sel = local g_dd_sel
+                sw/dropdown g_dd_opts[..] @dd_sel { .id = "dd_mode" }
+                g_dd_sel <- dd_sel
+
+            ;; Right scrollable list panel exercising hardware scissor clipping.
+            sc/col {
+                .class = sc/class_card
+                .sizing = sc/grow2 ()
+
+                .style = {
+                    .padding = sc/pad 12.0
+                    .gap = 8.0
+                    .shadow = card_shadow
+                }
+            } fun.
+                sw/label "Scrollable Scissor List"
+
+                sw/scrollView {
+                    .id = "sv_items"
+                    .sizing = sc/sizing (sc/grow ()) (sc/fixed 160.0)
+                    .style = { .gap = 6.0 }
+                } fun.
+                    i = local U32 0
+
+                    while i < 12.
+                        do
+                            using sc/idScope (U64 i)
+                            sc/row {
+                                .class = sc/class_panel
+                                .sizing = sc/growW ()
+                                .style = { .padding = sc/padXY 10.0 6.0 }
+                            } fun.
+                                sw/label "Scrollable Row Item"
+
+                        i <- i + 1
+
+ecs = ~/ecs
+gfx = ~/gfx
+win = ~/window
+gui = ~/ui
+sc = /slate/core
+st = /slate/text
+sw = /slate/widgets
 
 test ui_demo_mod_trusted_native_plugin_parity = fun -> () with [
     /mem/ReadWrite 'C
@@ -356,8 +393,10 @@ test ui_demo_mod_trusted_native_plugin_parity = fun -> () with [
     ].
         world = local (ecs/World 'C 'C).initWithId (ecs/WorldId 1)
         defer (world.deinit () catch ())
+
         rec = local (gfx/GfxRecorder 'C).init 960 540
         defer rec.deinit ()
+
         wstate = local win/WindowState.fromConfig win/WindowConfig{
             .title = "initial"
             .width = 960

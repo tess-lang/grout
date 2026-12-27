@@ -3,13 +3,6 @@
 ;;; `spawn` reserves a unique `(index, generation)` `EntityId` immediately (`.pending`),
 ;;; while structural mutations stage into `CommandQueue` and apply atomically on `world.flush ()`.
 
-EntityId = ~/ecs/types/EntityId
-ComponentId = ~/ecs/types/ComponentId
-ArchetypeId = ~/ecs/types/ArchetypeId
-RelationId = ~/ecs/types/RelationId
-Component = ~/ecs/types/Component
-Relation = ~/ecs/types/Relation
-
 ;;; Lifecycle state of an entity slot in `EntityAllocator`.
 public EntityState = enum [/attr/backing U8] {
     ;;; Slot is unallocated and available on the free list.
@@ -63,6 +56,7 @@ public EntityAllocator = fun RM: Region -> Type.
                     slot_ptr.state <- .pending
                     slot_ptr.archetype_id <- ArchetypeId 0
                     slot_ptr.row <- 0
+
                     return EntityId.make reused_idx slot_ptr.generation
 
                 new_idx = /instr/castWrap U32 (self.slots.len ())
@@ -77,14 +71,19 @@ public EntityAllocator = fun RM: Region -> Type.
                     slot_ptr.state <- .pending
                     slot_ptr.archetype_id <- ArchetypeId 0
                     slot_ptr.row <- 0
+
                     return EntityId.make reused_idx slot_ptr.generation
 
                 cur_len = self.slots.len ()
+
                 /ctrl/assert 'OutOfMemory (cur_len < self.slots.cap ()).
                     "EntityAllocator preallocated slot headroom exhausted during event cascade"
+
                 buf = self.slots.data orelse unreachable
+
                 /unsafe/eraseAction do
                     buf[cur_len] <- EntitySlot{ .state = .pending }
+
                 self.slots.count <- cur_len + 1
                 EntityId.make (/instr/castWrap U32 cur_len) 1
 
@@ -92,22 +91,29 @@ public EntityAllocator = fun RM: Region -> Type.
         getSlotPtr = fun self: ptr $R Self, e: EntityId -> opt ptr RM EntitySlot
             with [/mem/Read R, /mem/Read RM].
                 when e.isNull (). return null
+
                 idx = /instr/castWrap USize (e.index ())
+
                 when idx >= self.slots.len (). return null
+
                 slot_ptr = self.slots.getPtr idx catch unreachable
+
                 when slot_ptr.generation != e.generation (). return null
+
                 slot_ptr
 
         ;;; Return `true` when `e` is currently `.alive`.
         isAlive = fun self: ptr $R Self, e: EntityId -> Bool with [/mem/Read R, /mem/Read RM].
             when self.getSlotPtr e is val sp.
                 return sp.state == .alive
+
             false
 
         ;;; Return `true` when `e` is currently `.pending`.
         isPending = fun self: ptr $R Self, e: EntityId -> Bool with [/mem/Read R, /mem/Read RM].
             when self.getSlotPtr e is val sp.
                 return sp.state == .pending
+
             false
 
         ;;; Return `true` when `e` is either `.alive` or `.pending`.
@@ -117,6 +123,7 @@ public EntityAllocator = fun RM: Region -> Type.
         ].
             when self.getSlotPtr e is val sp.
                 return sp.state != .free
+
             false
 
         ;;; Transition a `.pending` entity to `.alive` at `(arch_id, row)`.
@@ -140,10 +147,14 @@ public EntityAllocator = fun RM: Region -> Type.
             with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
                 when self.getSlotPtr e is val sp.
                     when sp.state == .free. return
+
                     when sp.state == .alive.
                         self.alive_count <- self.alive_count - 1
+
                     next_gen = /instr/addWrap U32 sp.generation 1
+
                     sp.generation <- if next_gen == 0. 1 else next_gen
+
                     sp.state <- .free
                     sp.archetype_id <- ArchetypeId 0
                     sp.row <- 0
@@ -229,9 +240,12 @@ public CommandQueue = fun RM: Region -> Type.
                 self.payloads.appendSlice (other.payloads.slice ())
                 n = other.commands.len ()
                 i = local USize 0
+
                 while i < n.
                     c = other.commands.get i catch unreachable
+
                     shifted_off : U32 = if c.payload_size > 0. c.payload_offset + base_payload_off else 0
+
                     self.commands.append Command{
                         .tag = c.tag
                         .entity = c.entity
@@ -241,6 +255,7 @@ public CommandQueue = fun RM: Region -> Type.
                         .payload_offset = shifted_off
                         .payload_size = c.payload_size
                     }
+
                     i <- i + 1
 
         ;;; Enqueue entity despawn.
@@ -257,10 +272,12 @@ public CommandQueue = fun RM: Region -> Type.
         -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             sz = /instr/castWrap U32 (/refl/sizeOf T)
             off = /instr/castWrap U32 (self.payloads.len ())
+
             when sz > 0.
                 loc = local value
                 loc_b = /unsafe/eraseAction (/mem/asBytes @loc)
                 self.payloads.appendSlice loc_b
+
             self.commands.append Command{
                 .tag = .add_comp
                 .entity = e
@@ -276,6 +293,7 @@ public CommandQueue = fun RM: Region -> Type.
             comp: Component $T
         -> () with [/mem/ReadWrite R, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             /ctrl/assert 'InvalidArgument (/refl/sizeOf T == 0). "addTag requires a zero-sized component type"
+
             self.commands.append Command{
                 .tag = .add_comp
                 .entity = e
@@ -303,8 +321,10 @@ public CommandQueue = fun RM: Region -> Type.
         -> () with [/mem/ReadWrite R, /mem/Read RB, /mem/ReadWrite RM, /mem/Alloc RM, /ctrl/Err].
             sz = /instr/castWrap U32 bytes.len
             off = /instr/castWrap U32 (self.payloads.len ())
+
             when sz > 0.
                 self.payloads.appendSlice bytes
+
             self.commands.append Command{
                 .tag = .add_comp
                 .entity = e
@@ -355,6 +375,14 @@ public CommandQueue = fun RM: Region -> Type.
         payloadSlice = fun self: ptr $R Self, off: U32, size: U32 -> str RM
             with [/mem/Read R].
                 when size == 0. return /mem/emptySlice RM U8
+
                 all = self.payloads.slice ()
                 start = /instr/castWrap USize off
                 all[start ..< start + /instr/castWrap USize size]
+
+EntityId = ~/ecs/types/EntityId
+ComponentId = ~/ecs/types/ComponentId
+ArchetypeId = ~/ecs/types/ArchetypeId
+RelationId = ~/ecs/types/RelationId
+Component = ~/ecs/types/Component
+Relation = ~/ecs/types/Relation

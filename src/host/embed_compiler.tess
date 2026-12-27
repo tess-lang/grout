@@ -2,14 +2,6 @@
 ;;; and `/grout/reload/AssetCompiler 'C` directly via Layer 1 `/tess/embed/Compiler`
 ;;; (zero subprocesses, sub-second live hot reload).
 
-Emb = /tess/embed
-Reload = ~/reload
-
-private ModManifestEntry = struct {
-    .mod_id: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
-    .manifest_path: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
-}
-
 ;;; In-process `/tess/embed` compiler wrapper supporting per-mod `package.tess` manifests
 ;;; and both Wasm32 guest and `.tesspack` asset hot reload.
 public EmbedCompiler = newtype struct {
@@ -28,10 +20,13 @@ public EmbedCompiler = newtype struct {
     -> Self with [/mem/Read Rs, /mem/Read Rm, /mem/ReadWrite 'C, /mem/Alloc 'C, /ctrl/Err].
         c = local (Emb/Compiler 'C).init ()
         unwind defer c.deinit ()
+
         when stdlib_root.len > 0. c.setStdlibRoot stdlib_root
         when manifest_path.len > 0. c.setManifestPath manifest_path
+
         c.setMode mode
         c.setEmitManifest true
+
         Self{
             .compiler = c
             .default_manifest = (/mem/ArrayList 'C U8).fromSlice manifest_path
@@ -41,11 +36,13 @@ public EmbedCompiler = newtype struct {
     ;;; Release all owned manifest paths and the underlying compiler instance.
     deinit = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /mem/ReadWrite 'C, /mem/Alloc 'C].
         i = local USize 0
+
         while i < self.mod_manifests.len ().
             ep = self.mod_manifests.getPtr i catch unreachable
             ep.mod_id.deinit ()
             ep.manifest_path.deinit ()
             i <- i + 1
+
         self.mod_manifests.deinit ()
         self.default_manifest.deinit ()
         self.compiler.deinit ()
@@ -64,27 +61,22 @@ public EmbedCompiler = newtype struct {
         /ctrl/Err
     ].
         i = local USize 0
+
         while i < self.mod_manifests.len ().
             ep = self.mod_manifests.getPtr i catch unreachable
+
             when /str/eql (ep.mod_id.slice ()) mod_id.
                 ep.manifest_path.clear ()
                 ep.manifest_path.appendSlice manifest_path
+
                 return
+
             i <- i + 1
+
         self.mod_manifests.append ModManifestEntry{
             .mod_id = (/mem/ArrayList 'C U8).fromSlice mod_id
             .manifest_path = (/mem/ArrayList 'C U8).fromSlice manifest_path
         }
-
-    private findModManifest = fun self: ptr $R Self, mod_id: str $Ri -> opt str 'C
-        with [/mem/Read R, /mem/Read Ri, /mem/Read 'C].
-            i = local USize 0
-            while i < self.mod_manifests.len ().
-                ep = self.mod_manifests.getPtr i catch unreachable
-                when /str/eql (ep.mod_id.slice ()) mod_id.
-                    return ep.manifest_path.slice ()
-                i <- i + 1
-            null
 
     ;;; Override the embedded `tess.mod` JSON payload for subsequent compilations.
     setModManifestJson = fun self: ptr $R Self, json_bytes: str $Rj -> ()
@@ -166,10 +158,12 @@ public EmbedCompiler = newtype struct {
                 i = local USize 0
                 while i < inputs.len.
                     inp = @inputs[i]
+
                     src_list.append (Emb/AssetPackSource 'C 'C){
                         .virtual_path = (@inp.virtual_path).slice ()
                         .source_path = (@inp.source_path).slice ()
                     }
+
                     i <- i + 1
                 art = local self.compileAssetPack (src_list.slice ())
                 defer art.deinit ()
@@ -199,3 +193,25 @@ public EmbedCompiler = newtype struct {
         ...Rest
     ].
         self.runGuestCompiler body
+
+    private findModManifest = fun self: ptr $R Self, mod_id: str $Ri -> opt str 'C
+        with [/mem/Read R, /mem/Read Ri, /mem/Read 'C].
+            i = local USize 0
+
+            while i < self.mod_manifests.len ().
+                ep = self.mod_manifests.getPtr i catch unreachable
+
+                when /str/eql (ep.mod_id.slice ()) mod_id.
+                    return ep.manifest_path.slice ()
+
+                i <- i + 1
+
+            null
+
+private ModManifestEntry = struct {
+    .mod_id: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .manifest_path: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+}
+
+Emb = /tess/embed
+Reload = ~/reload

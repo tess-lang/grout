@@ -12,19 +12,6 @@
 ;;; smoothly zooming / receding quad so the GPU's hardware trilinear mipmap sampler sweeps
 ;;; visually across all uploaded mipmap levels.
 
-gfx = ~/gfx
-img = ~/image
-win = ~/window
-
-private sample_ktx2 : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_mip.ktx2"
-private sample_png : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_color_grid.png"
-private sample_jpg : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_iron_bars.jpg"
-private sample_bmp : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_iron_bars.bmp"
-
-private g_heap_mem = shared (array 262144 U8) undefined
-private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
-private g_heap_ready = shared false
-
 ;;; 48-byte `std140` GPU uniform block shared between CPU, Wasm32, SPIR-V, WGSL, and GLSL ES 300.
 public ImageStageUniforms = struct [/attr/std140] {
     ;;; Viewport dimensions `[width, height]` in physical pixels.
@@ -65,8 +52,10 @@ public image_shader = shader.
     ].
         u: ImageStageUniforms = uniforms
         vi = vertex_index
+
         cx: F32 = if vi == 2 or vi == 3 or vi == 5. 1.0 else 0.0
         cy: F32 = if vi == 1 or vi == 4 or vi == 5. 1.0 else 0.0
+
         ndc_x = u.quad_rect[0] + u.quad_rect[2] * cx
         ndc_y = u.quad_rect[1] + u.quad_rect[3] * (1.0 - cy)
         position <- /math/vec4 ndc_x ndc_y 0.0 1.0
@@ -85,83 +74,14 @@ public image_shader = shader.
         cx = /math/floor (uv[0] * 10.0)
         cy = /math/floor (uv[1] * 10.0)
         parity = /math/fract ((cx + cy) * 0.5)
+
         bg = if parity > 0.25. F32 0.14 else F32 0.09
+
         a = /math/clamp samp_col[3] 0.0 1.0
         r = /math/mix bg samp_col[0] a
         g = /math/mix bg samp_col[1] a
         b = /math/mix bg samp_col[2] a
         out_color <- /math/vec4 r g b 1.0
-
-private g_shader = shared gfx/ShaderHandle.invalid
-private g_pipeline = shared gfx/PipelineHandle.invalid
-private g_sampler = shared gfx/SamplerHandle.invalid
-private g_ubo_left = shared gfx/BufferHandle.invalid
-private g_ubo_right = shared gfx/BufferHandle.invalid
-private g_textures = shared (array 4 gfx/TextureHandle) undefined
-private g_bg_left = shared (array 4 gfx/BindGroupHandle) undefined
-private g_bg_right = shared (array 4 gfx/BindGroupHandle) undefined
-private g_widths = shared (array 4 U32) undefined
-private g_heights = shared (array 4 U32) undefined
-private g_mip_counts = shared (array 4 U32) undefined
-
-private g_active_slot = shared U32 0
-private g_zoom_paused = shared false
-private g_manual_scale = shared F32 0.0
-private g_time = shared F32 0.0
-private g_total_mips_uploaded = shared U32 0
-
-private withModHeap = fun
-    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
--> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
-    unless g_heap_ready.
-        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
-        ok = g_heap_alloc.initSlice g_heap_mem[..]
-        /ctrl/assert 'OutOfMemory ok. "failed to initialize image_demo_mod heap"
-        g_heap_ready <- true
-    g_heap_alloc.run body
-
-private loadSlot = fun
-    slot: USize
-    bytes: str 'Constant
-    gen_mips: Bool
--> () with [
-    img/GroutImage
-    gfx/GroutGfx
-    /mem/ReadWrite 'Shared
-    /mem/Alloc 'Shared
-    /ctrl/Err
-].
-    id = img/GroutImage.decodeAuto bytes
-    /ctrl/assert 'ImageLoadFailed (id.isValid ()). "GroutImage.decodeAuto failed on embedded sample"
-    defer img/GroutImage.unload id
-
-    when gen_mips.
-        ok = img/GroutImage.generateMipmaps id .lanczos3
-        /ctrl/assert 'MipmapFailed ok. "GroutImage.generateMipmaps failed"
-
-    w = img/GroutImage.width id
-    h = img/GroutImage.height id
-    mips = img/GroutImage.mipLevels id
-    tex = img/uploadHostImageToGfx 'Shared id
-
-    g_textures[slot] <- tex
-    g_widths[slot] <- w
-    g_heights[slot] <- h
-    g_mip_counts[slot] <- mips
-    g_total_mips_uploaded <- g_total_mips_uploaded + mips
-
-    entries_l = local [
-        gfx/BindEntry{ .binding = 0, .kind = .uniform_buffer, .resource_id = g_ubo_left.raw () }
-        gfx/BindEntry{ .binding = 1, .kind = .sampled_texture, .resource_id = tex.raw () }
-        gfx/BindEntry{ .binding = 2, .kind = .sampler, .resource_id = g_sampler.raw () }
-    ]
-    entries_r = local [
-        gfx/BindEntry{ .binding = 0, .kind = .uniform_buffer, .resource_id = g_ubo_right.raw () }
-        gfx/BindEntry{ .binding = 1, .kind = .sampled_texture, .resource_id = tex.raw () }
-        gfx/BindEntry{ .binding = 2, .kind = .sampler, .resource_id = g_sampler.raw () }
-    ]
-    g_bg_left[slot] <- gfx/GroutGfx.createBindGroup 0 (@entries_l)[..]
-    g_bg_right[slot] <- gfx/GroutGfx.createBindGroup 0 (@entries_r)[..]
 
 ;;; Register shader, decode all 4 Khronos sample images via `GroutImage`, generate mips, and upload to `GroutGfx`.
 public on_load = fun -> () with [
@@ -179,6 +99,7 @@ public on_load = fun -> () with [
     g_total_mips_uploaded <- 0
 
     g_shader <- gfx/registerShaderBlob image_shader.blob
+
     g_pipeline <- gfx/GroutGfx.createRenderPipeline gfx/RenderPipelineDesc{
         .shader = g_shader
         .color_format = .surface_preferred
@@ -186,17 +107,21 @@ public on_load = fun -> () with [
         .blend = .opaque
         .cull = .none
     }
+
     g_sampler <- gfx/GroutGfx.createSampler gfx/SamplerDesc{
         .min_filter = .linear
         .mag_filter = .linear
         .address_u = .repeat
         .address_v = .repeat
     }
+
     ubo_sz = /instr/castWrap U32 (/refl/sizeOf ImageStageUniforms)
+
     g_ubo_left <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
         .size_bytes = ubo_sz
         .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
     }
+
     g_ubo_right <- gfx/GroutGfx.createBuffer gfx/BufferDesc{
         .size_bytes = ubo_sz
         .usage = gfx/buf_usage_uniform bor gfx/buf_usage_copy_dst
@@ -218,6 +143,7 @@ public select_image_slot = fun slot: U32 -> () with [/mem/ReadWrite 'Shared].
 ;;; Toggle automatic zoom-sweep animation on the mipmap preview quad.
 public toggle_zoom_pause = fun -> U32 with [/mem/ReadWrite 'Shared].
     g_zoom_paused <- not g_zoom_paused
+
     if g_zoom_paused. 1 else 0
 
 ;;; Set manual mip-zoom UV tiling factor (`0.0` returns to automatic smooth sweep).
@@ -277,6 +203,7 @@ public on_frame = fun dt: F32, _elapsed: F32 -> U32 with [
         .time = g_time
         .show_checker = 1.0
     }
+
     gfx/writeUniform g_ubo_left 0 u_left
 
     ;; Right quad: smoothly sweeps UV density across all mip levels (0 -> max) independent of canvas DPR.
@@ -285,12 +212,14 @@ public on_frame = fun dt: F32, _elapsed: F32 -> U32 with [
     min_dim = /refl/convert F32 (/math/max (U32 1) (/math/min g_widths[slot] g_heights[slot]))
     max_lod = /refl/convert F32 (/math/max (U32 1) (g_mip_counts[slot] - 1))
     sweep = 0.5 - 0.5 * /math/cos (g_time * 0.85)
+
     mip_tiling = if g_manual_scale > 0.0.
         g_manual_scale
     else if sweep <= 0.005.
         F32 1.0
     else
         /math/max (F32 1.0) ((quad_px / min_dim) * /math/pow 2.0 (sweep * max_lod))
+
     u_right = ImageStageUniforms{
         .viewport = [sw, sh]
         .quad_rect = [0.06, quad_y, quad_w, quad_h_adj]
@@ -298,6 +227,7 @@ public on_frame = fun dt: F32, _elapsed: F32 -> U32 with [
         .time = g_time
         .show_checker = 1.0
     }
+
     gfx/writeUniform g_ubo_right 0 u_right
 
     pass_desc = gfx/RenderPassDesc{
@@ -309,6 +239,7 @@ public on_frame = fun dt: F32, _elapsed: F32 -> U32 with [
         .clear_b = 0.10
         .clear_a = 1.0
     }
+
     gfx/withRenderPass pass_desc fun.
         gfx/GroutGfx.setPipeline g_pipeline
         gfx/GroutGfx.setBindGroup 0 g_bg_left[slot]
@@ -321,21 +252,108 @@ public on_frame = fun dt: F32, _elapsed: F32 -> U32 with [
 ;;; Release GPU resources cleanly on mod unload.
 public on_unload = fun -> () with [gfx/GroutGfx, /mem/ReadWrite 'Shared].
     i = local USize 0
+
     while i < 4.
         when g_bg_left[i].isValid (). gfx/GroutGfx.destroyBindGroup g_bg_left[i]
         when g_bg_right[i].isValid (). gfx/GroutGfx.destroyBindGroup g_bg_right[i]
         when g_textures[i].isValid (). gfx/GroutGfx.destroyTexture g_textures[i]
+
         g_bg_left[i] <- gfx/BindGroupHandle.invalid
         g_bg_right[i] <- gfx/BindGroupHandle.invalid
         g_textures[i] <- gfx/TextureHandle.invalid
         i <- i + 1
+
     when g_ubo_left.isValid (). gfx/GroutGfx.destroyBuffer g_ubo_left
     when g_ubo_right.isValid (). gfx/GroutGfx.destroyBuffer g_ubo_right
     when g_sampler.isValid (). gfx/GroutGfx.destroySampler g_sampler
     when g_pipeline.isValid (). gfx/GroutGfx.destroyPipeline g_pipeline
     when g_shader.isValid (). gfx/GroutGfx.destroyShader g_shader
 
+private sample_ktx2 : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_mip.ktx2"
+private sample_png : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_color_grid.png"
+private sample_jpg : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_iron_bars.jpg"
+private sample_bmp : str 'Constant = /comptime/embedFile "../../test/fixtures/khronos_iron_bars.bmp"
+private g_heap_mem = shared (array 262144 U8) undefined
+private g_heap_alloc = shared (/mem/FreeListAllocator 'Shared) undefined
+private g_heap_ready = shared false
+private g_shader = shared gfx/ShaderHandle.invalid
+private g_pipeline = shared gfx/PipelineHandle.invalid
+private g_sampler = shared gfx/SamplerHandle.invalid
+private g_ubo_left = shared gfx/BufferHandle.invalid
+private g_ubo_right = shared gfx/BufferHandle.invalid
+private g_textures = shared (array 4 gfx/TextureHandle) undefined
+private g_bg_left = shared (array 4 gfx/BindGroupHandle) undefined
+private g_bg_right = shared (array 4 gfx/BindGroupHandle) undefined
+private g_widths = shared (array 4 U32) undefined
+private g_heights = shared (array 4 U32) undefined
+private g_mip_counts = shared (array 4 U32) undefined
+private g_active_slot = shared U32 0
+private g_zoom_paused = shared false
+private g_manual_scale = shared F32 0.0
+private g_time = shared F32 0.0
+private g_total_mips_uploaded = shared U32 0
+
+private withModHeap = fun
+    body: fun -> $O with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err, ...$Rest]
+-> O with [/mem/ReadWrite 'Shared, /ctrl/Err, ...Rest].
+    unless g_heap_ready.
+        g_heap_alloc <- (/mem/FreeListAllocator 'Shared).empty
+        ok = g_heap_alloc.initSlice g_heap_mem[..]
+        /ctrl/assert 'OutOfMemory ok. "failed to initialize image_demo_mod heap"
+        g_heap_ready <- true
+
+    g_heap_alloc.run body
+
+private loadSlot = fun
+    slot: USize
+    bytes: str 'Constant
+    gen_mips: Bool
+-> () with [
+    img/GroutImage
+    gfx/GroutGfx
+    /mem/ReadWrite 'Shared
+    /mem/Alloc 'Shared
+    /ctrl/Err
+].
+    id = img/GroutImage.decodeAuto bytes
+    /ctrl/assert 'ImageLoadFailed (id.isValid ()). "GroutImage.decodeAuto failed on embedded sample"
+    defer img/GroutImage.unload id
+
+    when gen_mips.
+        ok = img/GroutImage.generateMipmaps id .lanczos3
+        /ctrl/assert 'MipmapFailed ok. "GroutImage.generateMipmaps failed"
+
+    w = img/GroutImage.width id
+    h = img/GroutImage.height id
+    mips = img/GroutImage.mipLevels id
+    tex = img/uploadHostImageToGfx 'Shared id
+
+    g_textures[slot] <- tex
+    g_widths[slot] <- w
+    g_heights[slot] <- h
+    g_mip_counts[slot] <- mips
+    g_total_mips_uploaded <- g_total_mips_uploaded + mips
+
+    entries_l = local [
+        gfx/BindEntry{ .binding = 0, .kind = .uniform_buffer, .resource_id = g_ubo_left.raw () }
+        gfx/BindEntry{ .binding = 1, .kind = .sampled_texture, .resource_id = tex.raw () }
+        gfx/BindEntry{ .binding = 2, .kind = .sampler, .resource_id = g_sampler.raw () }
+    ]
+
+    entries_r = local [
+        gfx/BindEntry{ .binding = 0, .kind = .uniform_buffer, .resource_id = g_ubo_right.raw () }
+        gfx/BindEntry{ .binding = 1, .kind = .sampled_texture, .resource_id = tex.raw () }
+        gfx/BindEntry{ .binding = 2, .kind = .sampler, .resource_id = g_sampler.raw () }
+    ]
+
+    g_bg_left[slot] <- gfx/GroutGfx.createBindGroup 0 (@entries_l)[..]
+    g_bg_right[slot] <- gfx/GroutGfx.createBindGroup 0 (@entries_r)[..]
+
 private parity_heap = shared (array 4194304 U8) undefined
+
+gfx = ~/gfx
+img = ~/image
+win = ~/window
 
 test image_demo_mod_trusted_native_plugin_parity = fun -> () with [
     /mem/ReadWrite 'Shared
@@ -343,11 +361,14 @@ test image_demo_mod_trusted_native_plugin_parity = fun -> () with [
 ].
     fl = local (/mem/FreeListAllocator 'Shared).empty
     /testing/expect. fl.initSlice parity_heap[..]
+
     fl.run fun.
         st = local (img/ImageStore 'Shared).init ()
         defer st.deinit ()
+
         rec = local (gfx/GfxRecorder 'Shared).init 960 540
         defer rec.deinit ()
+
         ws = local win/WindowState{ .width = 960, .height = 540 }
         inp = local win/InputState{}
 

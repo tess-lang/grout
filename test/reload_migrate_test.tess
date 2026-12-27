@@ -8,9 +8,6 @@
 ;;;
 ;;; Runs identically on both `--target=native` and `--target=wasm32`.
 
-ecs = ~/ecs
-reload = ~/reload
-
 private StatsV1 = struct {
     .hp: I16 = 100
     .armor: U8 = 5
@@ -91,6 +88,9 @@ private withHeap = fun
     fl = local (/mem/FreeListAllocator 'Shared).empty
     /testing/expect. fl.initSlice test_heap[0 ..< 524288]
     fl.run body
+
+ecs = ~/ecs
+reload = ~/reload
 
 test migrate_component_add_remove_reorder_widen_multi_archetype = fun -> () with [
     /mem/ReadWrite 'Shared
@@ -209,6 +209,7 @@ test migrate_rejects_lossy_narrowing_sign_flip_policy_and_bitpacked = fun -> () 
             true
         where
             /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+
         /testing/expect. not narrow_ok
 
         ;; Signed-to-unsigned flip (`I16 -> U32`) rejected cleanly.
@@ -217,15 +218,18 @@ test migrate_rejects_lossy_narrowing_sign_flip_policy_and_bitpacked = fun -> () 
             true
         where
             /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+
         /testing/expect. not sign_ok
 
         ;; Disallowing field removal via `MigrationPolicy` rejects V1 -> V2 (`legacy_flag` dropped).
         strict_pol = reload/MigrationPolicy{ .allow_field_removal = false }
+
         rem_ok = do
             _ = reload/migrateComponent @w StatsV2 "demo.Stats" StatsV2{} strict_pol
             true
         where
             /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+
         /testing/expect. not rem_ok
 
         ;; Verify original V1 entity data remained 100% intact after all rejected migrations.
@@ -236,11 +240,13 @@ test migrate_rejects_lossy_narrowing_sign_flip_policy_and_bitpacked = fun -> () 
 
         ;; Bitpacked struct schema drift rejected cleanly.
         _ = w.registerComponentWithDefault PackedV1 "demo.Packed" PackedV1{}
+
         bp_ok = do
             _ = reload/migrateComponent @w PackedV2 "demo.Packed" PackedV2{} reload/MigrationPolicy{}
             true
         where
             /ctrl/Err => fun _: /ctrl/Error -> Bool. false
+
         /testing/expect. not bp_ok
 
 test deserialize_world_migrating_v1_snapshot_into_v2_world = fun -> () with [
@@ -267,17 +273,20 @@ test deserialize_world_migrating_v1_snapshot_into_v2_world = fun -> () with [
 
         snap = local (/mem/ArrayList 'Shared U8).empty
         defer snap.deinit ()
+
         ecs/serializeWorld @w1 @snap
 
         ;; Create a V2 world with upgraded schemas registered beforehand and deserialize the V1 snapshot into it.
         w2 = local (ecs/World 'Shared 'Ecs).initWithCapacity (ecs/WorldId 2) 4096
         defer (w2.deinit () catch ())
+
         c_s2 = w2.registerComponentWithDefault StatsV2 "demo.Stats" StatsV2{}
         r_c2 = w2.registerResourceWithDefault ConfigV2 "demo.Config" ConfigV2{}
         rel_p2 = w2.registerRelation "ChildOf" .exclusive
 
         remap = local (/mem/HashMap 'Shared ecs/EntityId ecs/EntityId).empty
         defer remap.deinit ()
+
         rep = local reload/MigrationReport{}
         hdr = reload/deserializeWorldMigrating @w2 (snap.slice ()) @remap reload/MigrationPolicy{} @rep
 

@@ -1,8 +1,6 @@
 ;;; Compiler-lowered boundary effects (`"grout.window"` and `"grout.input"`) and freestanding
 ;;; `WindowState` handlers for portable desktop and browser applications.
 
-wt = ~/window/types
-
 ;;; Compiler-lowered boundary effect (`"grout.window"`) exposing portable window queries and controls.
 public GroutWindow = effect [/attr/abi "grout.window"].
     ;;; Return the logical window width in screen coordinates / CSS pixels.
@@ -167,3 +165,5 @@ public runWindowOnMainThread = fun
 -> Out with [/mem/ReadWrite Rw, /thread/Affinity 'Main, ...Rest].
     (/thread/Affinity 'Main).check ()
     runWithWindowState state body
+
+wt = ~/window/types

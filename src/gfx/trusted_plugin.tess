@@ -6,12 +6,6 @@
 ;;; - Statically linked trusted native plugins discharged with zero marshaling overhead via
 ;;;   nested `where` handlers (`runPluginHost`).
 
-ecs = ~/ecs
-gfx = ~/gfx/contract
-win = ~/window
-mod = ~/mod
-reload = ~/reload
-
 ;;; Canonical portable effect row available to both sandboxed Wasm mods and trusted native plugins.
 public PluginEffects : Row = [
     ecs/GroutEcs
@@ -182,10 +176,18 @@ public makeDualModeExtension = fun
 ].
     src_buf = local (/mem/ArrayList RM U8).empty
     unwind defer src_buf.deinit ()
+
     when wasm_source_path.len > 0.
         src_buf.appendSlice wasm_source_path
+
     (reload/DualModeExtension RM){
         .native_desc = native_desc
         .wasm_source_path = src_buf
         .dep_paths = (/mem/ArrayList RM (/mem/ArrayList RM U8)).empty
     }
+
+ecs = ~/ecs
+gfx = ~/gfx/contract
+win = ~/window
+mod = ~/mod
+reload = ~/reload

@@ -1,9 +1,6 @@
 ;;; Bridge connecting `/grout/gltf` embedded/external images to `/grout/image` pure-Tess codecs
 ;;; (PNG, JPEG, BMP, KTX2), automatic sRGB vs linear color-space inference, and CPU mipmap chains.
 
-gt = ~/gltf/types
-img = ~/image
-
 ;;; Infer the appropriate `/grout/image/ColorSpace` for `images[img_idx]` from material usage.
 ;;;
 ;;; Images referenced as `baseColorTexture` or `emissiveTexture` default to `.srgb`; data maps
@@ -22,13 +19,16 @@ public inferImageColorSpace = fun
 
     n_mats = doc.materials.len ()
     i = local USize 0
+
     while i < n_mats.
         m = doc.materials.get i catch unreachable
+
         when m.pbr.base_color_texture is val bct, texUsesImg bct.index. is_srgb <- true
         when m.emissive_texture is val et, texUsesImg et.index. is_srgb <- true
         when m.pbr.metallic_roughness_texture is val mrt, texUsesImg mrt.index. is_data <- true
         when m.normal_texture is val nt, texUsesImg nt.info.index. is_data <- true
         when m.occlusion_texture is val ot, texUsesImg ot.info.index. is_data <- true
+
         i <- i + 1
 
     if is_srgb. .srgb
@@ -58,6 +58,7 @@ public decodeGltfImage = fun
     unwind defer decoded.deinit ()
 
     cs = inferImageColorSpace doc img_idx
+
     ;; Preserve KTX2 pre-authored color space if already multi-mip; otherwise tag inferred color space.
     when decoded.mip_levels <= 1.
         decoded.color_space <- cs
@@ -65,7 +66,12 @@ public decodeGltfImage = fun
     when generate_mips, decoded.mip_levels <= 1, not decoded.isCompressed ().
         mipped = local img/generateMipmaps R @decoded mip_filter
         unwind defer mipped.deinit ()
+
         decoded.deinit ()
+
         return mipped
 
     decoded
+
+gt = ~/gltf/types
+img = ~/image

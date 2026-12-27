@@ -1,17 +1,6 @@
 ;;; Wasm32 boundary-effect probe exporting a `public` function using `effect [/attr/abi "grout.ecs"]`.
 ;;; Compiled with `--target=wasm32 --emit-abi` to verify `"grout.ecs"` Wasm imports and Schema v2 `tess.abi`.
 
-ecs = ~/ecs
-
-private Transform = struct {
-    .x: F32 = 0.0
-    .y: F32 = 0.0
-}
-
-private ScoreResource = struct {
-    .points: U32 = 0
-}
-
 public on_load = fun -> () with [ecs/GroutEcs, /ctrl/Err].
     _ = ecs/sdkRegisterComponent Transform "demo.Transform"
     _ = ecs/sdkRegisterResource ScoreResource "demo.Score"
@@ -24,3 +13,14 @@ public guest_tick = fun delta_x: F32 -> U32 with [ecs/GroutEcs, /ctrl/Err].
     ecs/GroutEcs.flush ()
     ecs/sdkInsertResource r_sc ScoreResource{ .points = 42 }
     ecs/GroutEcs.entityCount ()
+
+private Transform = struct {
+    .x: F32 = 0.0
+    .y: F32 = 0.0
+}
+
+private ScoreResource = struct {
+    .points: U32 = 0
+}
+
+ecs = ~/ecs

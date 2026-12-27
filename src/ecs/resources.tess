@@ -6,20 +6,9 @@
 ;;; `AssetServer`) live in typed `RM` allocations with per-type destroy thunks and are excluded
 ;;; from pure simulation snapshots.
 
-WorldId = ~/ecs/types/WorldId
-ResourceId = ~/ecs/types/ResourceId
-Resource = ~/ecs/types/Resource
-SlabAllocator = ~/ecs/slab/SlabAllocator
-TypeRegistry = ~/ecs/registry/TypeRegistry
-
 ;;; Type-erased destroyer function pointer freeing a typed `RM` host resource box.
 public HostDestroyFn = fun RM: Region -> Type.
     ptr 'Constant (fun p: ptr RM Opaque -> () with [/mem/Alloc RM])
-
-private makeHostDestroyFn = fun RM: Region, erase T: Type -> HostDestroyFn RM.
-    fun p: ptr RM Opaque -> () with [/mem/Alloc RM].
-        typed : ptr RM T = /unsafe/eraseAction (/refl/bitCast p)
-        /mem/destroy typed
 
 ;;; One stored singleton slot inside `ResourceStore`.
 public ResourceSlot = fun RM: Region -> Type.
@@ -69,15 +58,19 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
             ].
                 n = self.slots.len ()
                 i = local USize 0
+
                 while i < n.
                     sp = self.slots.getPtr i catch unreachable
+
                     when sp.present.
                         if sp.is_portable.
                             when sp.size > 0, sp.slab_offset != 0.
                                 slab.freeBytesFor world_id sp.slab_offset sp.size
                         else when sp.host_ptr is val hp, sp.host_destroy is val dfn.
                             dfn hp
+
                     i <- i + 1
+
                 self.slots.deinit ()
                 self.by_id.deinit ()
                 self.live_count <- 0
@@ -93,6 +86,7 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
         ].
             when self.by_id.get res_id is val idx.
                 return (self.slots.get (/instr/castWrap USize idx) catch unreachable).present
+
             false
 
         ;;; Insert or overwrite a portable resource by raw bytes in `RSlab`.
@@ -119,19 +113,26 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
 
             when self.by_id.get res_id is val existing_idx.
                 sp = self.slots.getPtr (/instr/castWrap USize existing_idx) catch unreachable
+
                 unless sp.present.
                     when info.size > 0.
                         sp.slab_offset <- slab.allocBytesFor world_id info.size info.align
+
                     sp.present <- true
                     self.live_count <- self.live_count + 1
+
                 when info.size > 0.
                     /mem/move (slab.rawSlice sp.slab_offset info.size) bytes
+
                 return
 
             off = if info.size > 0. slab.allocBytesFor world_id info.size info.align else U32 0
+
             when info.size > 0.
                 /mem/move (slab.rawSlice off info.size) bytes
+
             new_idx = /instr/castWrap U32 (self.slots.len ())
+
             self.slots.append Slot{
                 .res_id = res_id
                 .present = true
@@ -140,6 +141,7 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
                 .align = info.align
                 .slab_offset = off
             }
+
             self.by_id.put res_id new_idx
             self.live_count <- self.live_count + 1
 
@@ -161,6 +163,7 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
             /ctrl/Err
         ].
             sz = /refl/sizeOf T
+
             if sz == 0.
                 self.insertRaw slab world_id reg res.id (/mem/emptySlice RM U8)
             else
@@ -183,26 +186,32 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
         ].
             info = reg.getResourceInfo res.id
             /ctrl/assert 'InvalidArgument (not info.is_portable). "insertHost requires a host-only resource registered via registerHostResource"
+
             /ctrl/assert 'LayoutMismatch (info.layout_hash == /refl/layoutHash T and info.size == /instr/castWrap U32 (/refl/sizeOf T)).
                 "host resource type mismatch"
 
             when self.by_id.get res.id is val existing_idx.
                 sp = self.slots.getPtr (/instr/castWrap USize existing_idx) catch unreachable
+
                 when sp.present, sp.host_ptr is val hp.
                     typed : ptr RM T = /unsafe/eraseAction (/refl/bitCast hp)
                     typed.* <- value
+
                     return
+
                 boxed = /mem/create RM T
                 boxed.* <- value
                 sp.present <- true
                 sp.host_ptr <- /unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) boxed)
                 sp.host_destroy <- makeHostDestroyFn RM T
                 self.live_count <- self.live_count + 1
+
                 return
 
             boxed = /mem/create RM T
             boxed.* <- value
             new_idx = /instr/castWrap U32 (self.slots.len ())
+
             self.slots.append Slot{
                 .res_id = res.id
                 .present = true
@@ -212,6 +221,7 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
                 .host_ptr = /unsafe/eraseAction (/refl/bitCast (ptr RM Opaque) boxed)
                 .host_destroy = makeHostDestroyFn RM T
             }
+
             self.by_id.put res.id new_idx
             self.live_count <- self.live_count + 1
 
@@ -223,8 +233,10 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
         -> opt ptr RSlab T with [/mem/Read R, /mem/Read RMem, /mem/Read RM].
             when self.by_id.get res.id is val idx.
                 sp = self.slots.get (/instr/castWrap USize idx) catch unreachable
+
                 when sp.present, sp.is_portable, sp.size > 0, sp.slab_offset != 0.
                     return slab.ptrAt T sp.slab_offset 0
+
             null
 
         ;;; Borrow a typed pointer into `RM` for a live host-only resource.
@@ -232,8 +244,10 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
             with [/mem/Read R, /mem/Read RM].
                 when self.by_id.get res.id is val idx.
                     sp = self.slots.get (/instr/castWrap USize idx) catch unreachable
+
                     when sp.present, not sp.is_portable, sp.host_ptr is val hp.
                         return /unsafe/eraseAction (/refl/bitCast (ptr RM T) hp)
+
                 null
 
         ;;; Return the 32-bit slab offset of a live portable resource (`0` if absent or ZST).
@@ -243,8 +257,10 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
         ].
             when self.by_id.get res_id is val idx.
                 sp = self.slots.get (/instr/castWrap USize idx) catch unreachable
+
                 when sp.present, sp.is_portable.
                     return sp.slab_offset
+
             0
 
         ;;; Borrow the raw byte slice in `RSlab` of a live portable resource.
@@ -255,8 +271,10 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
         -> opt str RSlab with [/mem/Read R, /mem/Read RMem, /mem/Read RM].
             when self.by_id.get res_id is val idx.
                 sp = self.slots.get (/instr/castWrap USize idx) catch unreachable
+
                 when sp.present, sp.is_portable.
                     return slab.rawSlice sp.slab_offset sp.size
+
             null
 
         ;;; Remove a live resource (portable or host-only), returning `true` if it was present.
@@ -274,7 +292,9 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
         ].
             when self.by_id.get res_id is val idx.
                 sp = self.slots.getPtr (/instr/castWrap USize idx) catch unreachable
+
                 unless sp.present. return false
+
                 if sp.is_portable.
                     when sp.size > 0, sp.slab_offset != 0.
                         slab.freeBytesFor world_id sp.slab_offset sp.size
@@ -282,7 +302,21 @@ public ResourceStore = fun RM: Region, RSlab: Region -> Type.
                 else when sp.host_ptr is val hp, sp.host_destroy is val dfn.
                     dfn hp
                     sp.host_ptr <- null
+
                 sp.present <- false
                 self.live_count <- self.live_count - 1
+
                 return true
+
             false
+
+WorldId = ~/ecs/types/WorldId
+ResourceId = ~/ecs/types/ResourceId
+Resource = ~/ecs/types/Resource
+SlabAllocator = ~/ecs/slab/SlabAllocator
+TypeRegistry = ~/ecs/registry/TypeRegistry
+
+private makeHostDestroyFn = fun RM: Region, erase T: Type -> HostDestroyFn RM.
+    fun p: ptr RM Opaque -> () with [/mem/Alloc RM].
+        typed : ptr RM T = /unsafe/eraseAction (/refl/bitCast p)
+        /mem/destroy typed

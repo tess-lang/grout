@@ -1,10 +1,6 @@
 ;;; Bridge instantiating parsed `/grout/gltf` scene hierarchies into `/grout/ecs/World` with
 ;;; portable C-ABI transform/mesh/camera components and `ChildOf` parent-child relations.
 
-gt = ~/gltf/types
-scn = ~/gltf/scene
-ecs = ~/ecs
-
 ;;; Short UTF-8 node name component attached to spawned glTF entities.
 public GltfNodeName = struct {
     ;;; Truncated UTF-8 node name (`<= 31` bytes).
@@ -109,11 +105,13 @@ public spawnSceneIntoWorld = fun
 ].
     pose = local scn/evaluateSceneTransforms R doc scene_idx
     defer pose.deinit ()
+
     wmats = pose.world_matrices.slice ()
 
     n_nodes = doc.nodes.len ()
     entities = local (/mem/ArrayList R ecs/EntityId).empty
     unwind defer entities.deinit ()
+
     entities.resizeFill n_nodes ecs/EntityId.null_entity
     esl = entities.slice ()
 
@@ -125,6 +123,7 @@ public spawnSceneIntoWorld = fun
         .node_idx: U32
         .parent_ent: ecs/EntityId
     }
+
     stack = local (/mem/ArrayList R Work).empty
     defer stack.deinit ()
 
@@ -135,12 +134,15 @@ public spawnSceneIntoWorld = fun
             while ri < roots.len.
                 stack.append Work{ .node_idx = roots[ri], .parent_ent = ecs/EntityId.null_entity }
                 ri <- ri + 1
+
         null => do
             ri = local USize 0
             while ri < n_nodes.
                 nd = doc.nodes.get ri catch unreachable
+
                 when nd.parent == null.
                     stack.append Work{ .node_idx = /instr/castWrap U32 ri, .parent_ent = ecs/EntityId.null_entity }
+
                 ri <- ri + 1
 
     while stack.len () > 0.
@@ -149,6 +151,7 @@ public spawnSceneIntoWorld = fun
         stack.count <- top
 
         ni = USize w.node_idx
+
         when ni >= n_nodes or esl[ni] != ecs/EntityId.null_entity. continue
 
         nd = doc.nodes.get ni catch unreachable
@@ -156,6 +159,7 @@ public spawnSceneIntoWorld = fun
         esl[ni] <- ent
 
         world.add ent handles.node_name GltfNodeName{ .name = ecs/ShortName.fromSlice (doc.strSlice nd.name) }
+
         world.add ent handles.local_transform GltfLocalTransform{
             .translation = nd.trs.translation
             .rotation = nd.trs.rotation
@@ -163,29 +167,35 @@ public spawnSceneIntoWorld = fun
             .matrix = nd.matrix
             .use_matrix = nd.has_matrix
         }
+
         world.add ent handles.world_transform GltfWorldTransform{
             .matrix = if ni < wmats.len. wmats[ni] else /math/Mat4.identity
         }
+
         when nd.mesh is val mi.
             sk_i: I32 = match nd.skin.
                 val si => /instr/castWrap I32 si
                 null => -1
+
             world.add ent handles.mesh_ref GltfMeshRef{
                 .gltf_id = gltf_id
                 .mesh_index = mi
                 .skin_index = sk_i
                 .node_index = w.node_idx
             }
+
         when nd.camera is val ci.
             world.add ent handles.camera_ref GltfCameraRef{
                 .gltf_id = gltf_id
                 .camera_index = ci
             }
+
         when w.parent_ent != ecs/EntityId.null_entity.
             world.link ent handles.child_of w.parent_ent
 
         children = doc.nodeChildren nd
         ci = local USize 0
+
         while ci < children.len.
             stack.append Work{ .node_idx = children[ci], .parent_ent = ent }
             ci <- ci + 1
@@ -213,13 +223,16 @@ public syncGltfWorldTransforms = fun
         .ent: ecs/EntityId
         .parent_world: /math/Mat4
     }
+
     stack = local (/mem/ArrayList RScratch Frame).empty
     defer stack.deinit ()
 
     i = local USize 0
+
     while i < roots.len.
         when roots[i] != ecs/EntityId.null_entity.
             stack.append Frame{ .ent = roots[i], .parent_world = /math/Mat4.identity }
+
         i <- i + 1
 
     while stack.len () > 0.
@@ -228,6 +241,7 @@ public syncGltfWorldTransforms = fun
         stack.count <- top
 
         lt = world.get fr.ent handles.local_transform orelse continue
+
         local_mat = if lt.use_matrix.
             lt.matrix
         else
@@ -236,12 +250,19 @@ public syncGltfWorldTransforms = fun
                 .rotation = lt.rotation
                 .scale = lt.scale
             }
+
         world_mat = fr.parent_world.mul local_mat
+
         when world.get fr.ent handles.world_transform is val wt_ptr.
             wt_ptr.matrix <- world_mat
 
         kids = world.sourcesOf fr.ent handles.child_of
         ki = local USize 0
+
         while ki < kids.len.
             stack.append Frame{ .ent = kids[ki], .parent_world = world_mat }
             ki <- ki + 1
+
+gt = ~/gltf/types
+scn = ~/gltf/scene
+ecs = ~/ecs
