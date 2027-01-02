@@ -203,8 +203,10 @@ private parseTextureInfo = fun
     tc = optU32Field jdoc obj "texCoord" orelse U32 0
     xf = local gt/TextureTransform{}
 
-    when jdoc.getField obj "extensions" is val exts.
-        when jdoc.getField exts "KHR_texture_transform" is val tt.
+    when
+        jdoc.getField obj "extensions" is val exts
+        jdoc.getField exts "KHR_texture_transform" is val tt
+    .
             xf.present <- true
             xf.offset <- readVec2Field jdoc tt "offset" [0.0, 0.0]
             xf.rotation <- optF32Field jdoc tt "rotation" 0.0
@@ -350,10 +352,11 @@ private validateDocument = fun
         i <- i + 1
 
     ;; Validate nodes, populate unique parent links, and check for cycles using 3-color iterative DFS.
+    nodes = doc.nodes.slice ()
     i <- 0
 
     while i < n_nodes.
-        nd = doc.nodes.get i catch unreachable
+        nd = @nodes[i]
 
         when nd.mesh is val mi.
             /ctrl/assert 'InvalidGltf (USize mi < n_meshes). "node.mesh out of bounds"
@@ -769,8 +772,10 @@ private parseJsonDoc = fun
             obj = jdoc.arrayGet texs i
             basisu = local (opt U32) null
 
-            when jdoc.getField obj "extensions" is val exts.
-                when jdoc.getField exts "KHR_texture_basisu" is val kb.
+            when
+                jdoc.getField obj "extensions" is val exts
+                jdoc.getField exts "KHR_texture_basisu" is val kb
+            .
                     basisu <- optU32Field @jdoc kb "source"
 
             doc.textures.append gt/Texture{

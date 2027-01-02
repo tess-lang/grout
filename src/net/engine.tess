@@ -340,8 +340,12 @@ public NetEngine = fun R: Region -> Type.
             i = local USize 0
 
             while i < sl.len.
-                when sl[i].active and sl[i].id == ws_id and sl[i].state == .open.
-                    when sl[i].conn is val c.
+                when
+                    sl[i].active
+                    sl[i].id == ws_id
+                    sl[i].state == .open
+                    sl[i].conn is val c
+                .
                         cl = local c
                         ok = local true
                         (cl.sendText text) catch do ok <- false
@@ -371,8 +375,12 @@ public NetEngine = fun R: Region -> Type.
             i = local USize 0
 
             while i < sl.len.
-                when sl[i].active and sl[i].id == ws_id and sl[i].state == .open.
-                    when sl[i].conn is val c.
+                when
+                    sl[i].active
+                    sl[i].id == ws_id
+                    sl[i].state == .open
+                    sl[i].conn is val c
+                .
                         cl = local c
                         ok = local true
                         (cl.sendBinary data) catch do ok <- false

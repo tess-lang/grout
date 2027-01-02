@@ -204,8 +204,11 @@ public AudioMixer = fun Rc: Region -> Type.
                         when cidx < at/max_clips.
                             c = @self.clips[cidx]
 
-                            when c.active, c.desc.clip_id == pcmd.clip_id.
-                                when self.allocVoiceSlot pcmd.params.priority is val vidx.
+                            when
+                                c.active
+                                c.desc.clip_id == pcmd.clip_id
+                                self.allocVoiceSlot pcmd.params.priority is val vidx
+                            .
                                     tgt = /math/max 0.0 pcmd.params.gain
                                     step = computeRampStep 0.0 tgt pcmd.params.fade_in_sec self.sample_rate
 

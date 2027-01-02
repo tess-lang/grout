@@ -346,7 +346,7 @@ test gltf_builder_glb_and_gltf_json_roundtrip = fun -> () with [/mem/ReadWrite '
         samp_i = b.addSampler gltf/Sampler{ .mag_filter = .linear, .min_filter = .linear_mipmap_linear }
         tex_i = b.addTexture img_i samp_i
 
-        mat_i = b.addMaterial "hero_mat" gltf/Material{
+        mat = local gltf/Material{
             .pbr = gltf/PbrMetallicRoughness{
                 .base_color_factor = [0.8, 0.9, 1.0, 1.0]
                 .base_color_texture = gltf/TextureInfo{ .index = tex_i }
@@ -358,6 +358,8 @@ test gltf_builder_glb_and_gltf_json_roundtrip = fun -> () with [/mem/ReadWrite '
             .emissive_factor = [0.1, 0.2, 0.3]
             .emissive_strength = 2.0
         }
+
+        mat_i = b.addMaterial "hero_mat" @mat
 
         verts = local [
             gltf/GltfVertex{ .position = [0.0, 0.0, 0.0], .normal = [0.0, 0.0, 1.0], .uv0 = [0.0, 0.0] }

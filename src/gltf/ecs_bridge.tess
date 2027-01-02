@@ -145,6 +145,8 @@ public spawnSceneIntoWorld = fun
 
                 ri <- ri + 1
 
+    nodes = doc.nodes.slice ()
+
     while stack.len () > 0.
         top = stack.len () - 1
         w = stack.get top catch unreachable
@@ -154,7 +156,7 @@ public spawnSceneIntoWorld = fun
 
         when ni >= n_nodes or esl[ni] != ecs/EntityId.null_entity. continue
 
-        nd = doc.nodes.get ni catch unreachable
+        nd = @nodes[ni]
         ent = world.spawn ()
         esl[ni] <- ent
 

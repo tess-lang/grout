@@ -1337,6 +1337,8 @@ private runLint = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeB
     defer cmd.deinit ()
 
     cmd.arg "lint"
+    cmd.arg "-W"
+    cmd.arg "all"
     cmd.arg "-Werror"
     cmd.arg "--manifest"
     cmd.arg (man_p.slice ())

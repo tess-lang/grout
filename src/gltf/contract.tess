@@ -157,7 +157,7 @@ public runWithGltfStore = fun
                     max_v = /math/min verts.len (dst.len / vsz)
                     i = local USize 0
                     while i < max_v.
-                        pv = local geo/packVertex verts[i]
+                        pv = local geo/packVertex @verts[i]
                         raw = /unsafe/eraseAction (/mem/asBytes @pv)
                         /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
                         i <- i + 1

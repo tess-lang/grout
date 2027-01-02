@@ -200,7 +200,7 @@ public grout_gltf_stage_primitive_vertices = fun gltf_id: U32, mesh_idx: U32, pr
                 i = local USize 0
 
                 while i < verts.len.
-                    pv = local geo/packVertex verts[i]
+                    pv = local geo/packVertex @verts[i]
                     g_out_buf.appendSlice (/unsafe/eraseAction (/mem/asBytes @pv))
                     i <- i + 1
 

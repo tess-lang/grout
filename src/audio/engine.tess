@@ -469,8 +469,8 @@ public AudioEngine = fun R: Region -> Type.
         playWithParams = fun
             self: ptr $Rs Self
             clip_id: at/ClipId
-            params: at/PlayParams
-        -> at/VoiceId with [/mem/ReadWrite Rs, /mem/ReadWrite R].
+            params: ptr $Rp at/PlayParams
+        -> at/VoiceId with [/mem/ReadWrite Rs, /mem/Read Rp, /mem/ReadWrite R].
             unless clip_id.isValid (). return at/VoiceId.invalid
 
             vid = self.allocVoiceId ()
@@ -478,7 +478,7 @@ public AudioEngine = fun R: Region -> Type.
             _ = (self.ringPtr ()).push (.play_voice ring/PlayCmd{
                 .voice_id = vid
                 .clip_id = clip_id
-                .params = params
+                .params = params.*
             })
 
             vid
@@ -487,8 +487,8 @@ public AudioEngine = fun R: Region -> Type.
         playWithParamsAtomic = fun
             self: ptr $Rs Self
             clip_id: at/ClipId
-            params: at/PlayParams
-        -> at/VoiceId with [/mem/ReadWrite Rs, /mem/ReadWrite R, /host/Interop].
+            params: ptr $Rp at/PlayParams
+        -> at/VoiceId with [/mem/ReadWrite Rs, /mem/Read Rp, /mem/ReadWrite R, /host/Interop].
             unless clip_id.isValid (). return at/VoiceId.invalid
 
             vid = self.allocVoiceId ()
@@ -496,7 +496,7 @@ public AudioEngine = fun R: Region -> Type.
             _ = (self.ringPtr ()).pushAtomic (.play_voice ring/PlayCmd{
                 .voice_id = vid
                 .clip_id = clip_id
-                .params = params
+                .params = params.*
             })
 
             vid

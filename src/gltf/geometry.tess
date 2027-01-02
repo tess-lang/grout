@@ -435,7 +435,7 @@ public applySkinning = fun
         i <- i + 1
 
 ;;; Pack a `GltfVertex` into the compact 64-byte C-ABI `GltfPackedVertex` layout.
-public packVertex = fun v: gt/GltfVertex -> gt/GltfPackedVertex.
+public packVertex = fun v: ptr $Rv gt/GltfVertex -> gt/GltfPackedVertex with [/mem/Read Rv].
     gt/GltfPackedVertex{
         .pos_u = [v.position[0], v.position[1], v.position[2], v.uv0[0]]
         .norm_v = [v.normal[0], v.normal[1], v.normal[2], v.uv0[1]]

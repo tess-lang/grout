@@ -92,6 +92,7 @@ public runPluginHost = fun
             win/runWithWindowState window body
 
 ;;; Invoke `plugin.on_load` natively inside `ctx` (no-op when `on_load == null`).
+;; tess-lint: allow(large_value_param) -- public TrustedPluginCallbacks value API allows inline callback tables
 public invokeTrustedLoad = fun
     ctx: TrustedHostContext $RM $RSlab $Rw $Rg $Rwin
     plugin: TrustedPluginCallbacks
@@ -109,6 +110,7 @@ public invokeTrustedLoad = fun
         runPluginHost ctx.world ctx.gfx ctx.window fun. f ()
 
 ;;; Invoke `plugin.on_frame dt` natively inside `ctx`, returning `0` when `on_frame == null`.
+;; tess-lint: allow(large_value_param) -- public TrustedPluginCallbacks value API allows inline callback tables
 public invokeTrustedFrame = fun
     ctx: TrustedHostContext $RM $RSlab $Rw $Rg $Rwin
     plugin: TrustedPluginCallbacks
@@ -128,6 +130,7 @@ public invokeTrustedFrame = fun
         null => 0
 
 ;;; Invoke `plugin.on_render time_s` natively inside `ctx` (no-op when `on_render == null`).
+;; tess-lint: allow(large_value_param) -- public TrustedPluginCallbacks value API allows inline callback tables
 public invokeTrustedRender = fun
     ctx: TrustedHostContext $RM $RSlab $Rw $Rg $Rwin
     plugin: TrustedPluginCallbacks
@@ -146,6 +149,7 @@ public invokeTrustedRender = fun
         runPluginHost ctx.world ctx.gfx ctx.window fun. f time_s
 
 ;;; Invoke `plugin.on_unload` natively inside `ctx` (no-op when `on_unload == null`).
+;; tess-lint: allow(large_value_param) -- public TrustedPluginCallbacks value API allows inline callback tables
 public invokeTrustedUnload = fun
     ctx: TrustedHostContext $RM $RSlab $Rw $Rg $Rwin
     plugin: TrustedPluginCallbacks

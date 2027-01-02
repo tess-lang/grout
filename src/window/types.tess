@@ -512,6 +512,7 @@ public WindowState = newtype struct {
     .poll_count: U64 = 0
 } with
     ;;; Construct a `WindowState` initialized from `cfg`.
+    ;; tess-lint: allow(large_value_param) -- public WindowConfig value API allows inline struct literals
     fromConfig = fun cfg: WindowConfig -> Self.
         Self{
             .window_id = WindowId.primary

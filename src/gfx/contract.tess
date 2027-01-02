@@ -459,6 +459,7 @@ public GroutGfx = effect [/attr/abi "grout.gfx"].
     endComputePass : fun -> ()
 
 ;;; Register an inline `shader.` or `/gpu/ShaderBlob` through `GroutGfx` (zero-copy over SPIR-V words).
+;; tess-lint: allow(large_value_param) -- public ShaderBlob value API preserves Shader <: ShaderBlob coercion
 public registerShaderBlob = fun blob: /gpu/ShaderBlob -> ShaderHandle with [GroutGfx].
     spv_bytes = spirvWordsAsBytes blob.spirv
     GroutGfx.registerShader blob.name blob.target blob.spv_hash spv_bytes blob.manifest_json

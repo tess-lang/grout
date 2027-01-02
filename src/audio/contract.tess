@@ -96,6 +96,7 @@ public loadAssetClip = fun view: asset/AssetBytes $Rm -> at/ClipId with [
         .owned s => loadAutoViaEffect s
 
 ;;; Start playing a clip with a structured `PlayParams` configuration via `GroutAudio`.
+;; tess-lint: allow(large_value_param) -- public PlayParams value API allows inline struct literals and default arguments
 public playWithParams = fun clip: at/ClipId, params: at/PlayParams = at/PlayParams{} -> at/VoiceId
     with [GroutAudio].
         if params.spatial.
@@ -148,15 +149,16 @@ public runWithAudioEngine = fun
             ;; tess-lint: allow(empty_catch) -- GroutAudio.unloadClip ABI is infallible; unknown clip IDs are a no-op
             engine.unloadClip cid catch ()
         GroutAudio.play cid bus gain pitch pan looping => do
-            engine.playWithParams cid at/PlayParams{
+            p = local at/PlayParams{
                 .bus = bus
                 .gain = gain
                 .pitch = pitch
                 .pan = pan
                 .looping = looping
             }
+            engine.playWithParams cid @p
         GroutAudio.play3D cid bus gain pitch looping x y z ref_d max_d => do
-            engine.playWithParams cid at/PlayParams{
+            p = local at/PlayParams{
                 .bus = bus
                 .gain = gain
                 .pitch = pitch
@@ -166,6 +168,7 @@ public runWithAudioEngine = fun
                 .ref_distance = ref_d
                 .max_distance = max_d
             }
+            engine.playWithParams cid @p
         GroutAudio.stop vid fade_sec => do
             _ = (engine.ringPtr ()).push (.stop_voice { .voice_id = vid, .fade_out_sec = fade_sec })
         GroutAudio.setVoicePaused vid paused => do
@@ -213,15 +216,16 @@ public runWithNativeAudioEngine = fun
             ;; tess-lint: allow(empty_catch) -- GroutAudio.unloadClip ABI is infallible; unknown clip IDs are a no-op
             engine.unloadClipAtomic cid catch ()
         GroutAudio.play cid bus gain pitch pan looping => do
-            engine.playWithParamsAtomic cid at/PlayParams{
+            p = local at/PlayParams{
                 .bus = bus
                 .gain = gain
                 .pitch = pitch
                 .pan = pan
                 .looping = looping
             }
+            engine.playWithParamsAtomic cid @p
         GroutAudio.play3D cid bus gain pitch looping x y z ref_d max_d => do
-            engine.playWithParamsAtomic cid at/PlayParams{
+            p = local at/PlayParams{
                 .bus = bus
                 .gain = gain
                 .pitch = pitch
@@ -231,6 +235,7 @@ public runWithNativeAudioEngine = fun
                 .ref_distance = ref_d
                 .max_distance = max_d
             }
+            engine.playWithParamsAtomic cid @p
         GroutAudio.stop vid fade_sec => do
             _ = (engine.ringPtr ()).pushAtomic (.stop_voice { .voice_id = vid, .fade_out_sec = fade_sec })
         GroutAudio.setVoicePaused vid paused => do

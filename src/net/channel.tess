@@ -506,8 +506,11 @@ public PeerSession = fun R: Region -> Type.
                     when not matched and seqGt ack pseq.
                         d = seqDiff ack pseq
 
-                        when d >= 1 and d <= 32.
-                            when ack_bits band (U32 1 bshl /instr/castWrap U32 (d - 1)) != 0.
+                        when
+                            d >= 1
+                            d <= 32
+                            ack_bits band (U32 1 bshl /instr/castWrap U32 (d - 1)) != 0
+                        .
                                 matched <- true
 
                     when matched.

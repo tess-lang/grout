@@ -304,7 +304,7 @@ public GltfStore = fun R: Region -> Type.
                 i = local USize 0
 
                 while i < sl.len.
-                    out_packed.append (geo/packVertex sl[i])
+                    out_packed.append (geo/packVertex @sl[i])
                     i <- i + 1
 
                 return true
@@ -313,7 +313,7 @@ public GltfStore = fun R: Region -> Type.
             i = local USize 0
 
             while i < sl.len.
-                out_packed.append (geo/packVertex sl[i])
+                out_packed.append (geo/packVertex @sl[i])
                 i <- i + 1
 
             true

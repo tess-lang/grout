@@ -380,13 +380,19 @@ public GltfBuilder = fun R: Region -> Type.
                 idx
 
         ;;; Add a PBR `Material` with `name`, returning its material index.
-        addMaterial = fun self: ptr $Rs Self, name: str $Rn, mat: gt/Material -> U32
-            with [/mem/ReadWrite Rs, /mem/Read Rn, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-                m = local mat
-                m.name <- self.pushStr name
-                idx = /instr/castWrap U32 (self.doc.materials.len ())
-                self.doc.materials.append m
-                idx
+        addMaterial = fun self: ptr $Rs Self, name: str $Rn, mat: ptr $Rm gt/Material -> U32 with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/Read Rm
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            m = local mat.*
+            m.name <- self.pushStr name
+            idx = /instr/castWrap U32 (self.doc.materials.len ())
+            self.doc.materials.append m
+            idx
 
         ;;; Add a `Camera` with `name`, returning its camera index.
         addCamera = fun self: ptr $Rs Self, name: str $Rn, cam: gt/Camera -> U32
@@ -1169,12 +1175,13 @@ private serializeDocumentJson = fun
     ;; Nodes.
     when doc.nodes.len () > 0.
         json.appendSlice ",\"nodes\":["
+        nodes = doc.nodes.slice ()
         i = local USize 0
 
-        while i < doc.nodes.len ().
+        while i < nodes.len.
             when i > 0. json.append ','
 
-            nd = doc.nodes.get i catch unreachable
+            nd = @nodes[i]
             json.append '{'
             comma = local false
 

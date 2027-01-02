@@ -133,13 +133,15 @@ public grout_audio_play = fun
 -> U32 with [/mem/ReadWrite 'Shared].
     unless g_initialized. return 0
 
-    vid = g_engine.playWithParams (at/ClipId clip_id) at/PlayParams{
+    p = local at/PlayParams{
         .bus = at/BusId (/instr/castWrap U8 bus)
         .gain = gain
         .pitch = pitch
         .pan = pan
         .looping = looping != 0
     }
+
+    vid = g_engine.playWithParams (at/ClipId clip_id) @p
 
     vid.raw ()
 
@@ -158,7 +160,7 @@ public grout_audio_play_3d = fun
 -> U32 with [/mem/ReadWrite 'Shared].
     unless g_initialized. return 0
 
-    vid = g_engine.playWithParams (at/ClipId clip_id) at/PlayParams{
+    p = local at/PlayParams{
         .bus = at/BusId (/instr/castWrap U8 bus)
         .gain = gain
         .pitch = pitch
@@ -168,6 +170,8 @@ public grout_audio_play_3d = fun
         .ref_distance = ref_dist
         .max_distance = max_dist
     }
+
+    vid = g_engine.playWithParams (at/ClipId clip_id) @p
 
     vid.raw ()
 

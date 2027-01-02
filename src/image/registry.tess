@@ -139,6 +139,7 @@ public CodecRegistry = fun R: Region -> Type.
                 self.codecs.get idx catch unreachable
 
         ;;; Register or replace a codec by `.name`, maintaining descending `.priority` probe order.
+        ;; tess-lint: allow(large_value_param) -- public ImageCodec value API allows passing codec descriptors directly
         register = fun self: ptr $Rs Self, codec: Codec -> ()
             with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidCodec (codec.name.len > 0). "ImageCodec.name must be non-empty"

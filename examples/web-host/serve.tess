@@ -56,8 +56,12 @@ private resolvePort = fun -> U16 with [/host/Interop].
     while i < argc.
         a = /host/arg i catch ""
 
-        when /str/eql a "--port" and i + 1 < argc.
-            when parsePort (/host/arg (i + 1) catch "") is val p. return p
+        when
+            /str/eql a "--port"
+            i + 1 < argc
+            parsePort (/host/arg (i + 1) catch "") is val p
+        .
+            return p
 
         i <- i + 1
 

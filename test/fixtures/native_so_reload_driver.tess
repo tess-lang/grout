@@ -70,6 +70,28 @@ public main = fun -> () with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
             s4 = reloader.callStep "live_mod" @shell 0.016
             /ctrl/assert 'VerifyFailed (s4 == 207). "v2 step did not preserve v1 counter or apply v2 delta"
 
+            ;; Stress 25 overlapping reloads (`dlOpen(v_{k+1})` before `dlClose(v_k)`) of a module
+            ;; with a 512-byte `[/attr/threadLocal]` block and algebraic effects (`ev_heads` in `.tbss`).
+            ;; With ELF dynamic TLS (no `DF_STATIC_TLS`), glibc never exhausts the static TLS surplus.
+            expected = local I32 207
+            gen_i = local U32 0
+
+            while gen_i < 25.
+                use_v1 = gen_i % 2 == 0
+                /fs/writeBytes 'C src_path (if use_v1. mod_v1_src else mod_v2_src)
+                ev_n = local reloader.reloadModuleNow @shell "live_mod"
+                defer ev_n.deinit ()
+
+                /ctrl/assert 'VerifyFailed (ev_n.outcome == .reloaded). "stress reload failed (static TLS exhaustion?)"
+                /ctrl/assert 'VerifyFailed (ev_n.generation == gen_i + 3). "unexpected stress reload generation"
+
+                delta : I32 = if use_v1. 10 else 77
+
+                expected <- expected + delta
+                got = reloader.callStep "live_mod" @shell 0.016
+                /ctrl/assert 'VerifyFailed (got == expected). "stress reload state handoff mismatch"
+                gen_i <- gen_i + 1
+
             unloaded = reloader.unloadAll @shell
             /ctrl/assert 'VerifyFailed (unloaded == 1). "expected unloadAll to unload 1 module"
             /io/stdout.println "NATIVE_SO_RELOAD_OK"
@@ -92,7 +114,15 @@ private dupC = fun s: str $Rs -> /mem/ArrayList 'C U8
         out
 
 private mod_v1_src : str 'Constant =
+    \\private TlsPad8 = struct { .w0: U64 = 0, .w1: U64 = 0, .w2: U64 = 0, .w3: U64 = 0, .w4: U64 = 0, .w5: U64 = 0, .w6: U64 = 0, .w7: U64 = 0 }
+    \\private TlsPad = struct { .b0: TlsPad8 = TlsPad8{}, .b1: TlsPad8 = TlsPad8{}, .b2: TlsPad8 = TlsPad8{}, .b3: TlsPad8 = TlsPad8{}, .b4: TlsPad8 = TlsPad8{}, .b5: TlsPad8 = TlsPad8{}, .b6: TlsPad8 = TlsPad8{}, .b7: TlsPad8 = TlsPad8{} }
     \\private counter = shared I32 0
+    \\private tls_pad = shared [/attr/threadLocal] TlsPad{}
+    \\private TickEff = effect.
+    \\    bump: fun I32 -> I32
+    \\
+    \\private runBump = fun d: I32 -> I32 with [TickEff].
+    \\    TickEff.bump d
     \\
     \\public tess_host_mod_abi_version = external "c"/"tess_host_mod_abi_version"
     \\    fun () -> U32. 1
@@ -100,6 +130,7 @@ private mod_v1_src : str 'Constant =
     \\public tess_host_mod_on_load = external "c"/"tess_host_mod_on_load"
     \\    fun _shell: opt ptr 'C Opaque -> I32 with [/mem/ReadWrite 'Shared].
     \\        counter <- 100
+    \\        tls_pad.b0.w0 <- 1
     \\        0
     \\
     \\public tess_host_mod_on_unload = external "c"/"tess_host_mod_on_unload"
@@ -130,7 +161,12 @@ private mod_v1_src : str 'Constant =
     \\
     \\public tess_host_mod_step = external "c"/"tess_host_mod_step"
     \\    fun _shell: opt ptr 'C Opaque, _dt: F32 -> I32 with [/mem/ReadWrite 'Shared].
-    \\        counter <- counter + 10
+    \\        tls_pad.b0.w0 <- tls_pad.b0.w0 + 1
+    \\        delta = do
+    \\            runBump 10
+    \\        where
+    \\            TickEff.bump => fun d. d
+    \\        counter <- counter + delta
     \\        counter
     \\
 
@@ -139,7 +175,15 @@ private mod_broken_src : str 'Constant =
     \\
 
 private mod_v2_src : str 'Constant =
+    \\private TlsPad8 = struct { .w0: U64 = 0, .w1: U64 = 0, .w2: U64 = 0, .w3: U64 = 0, .w4: U64 = 0, .w5: U64 = 0, .w6: U64 = 0, .w7: U64 = 0 }
+    \\private TlsPad = struct { .b0: TlsPad8 = TlsPad8{}, .b1: TlsPad8 = TlsPad8{}, .b2: TlsPad8 = TlsPad8{}, .b3: TlsPad8 = TlsPad8{}, .b4: TlsPad8 = TlsPad8{}, .b5: TlsPad8 = TlsPad8{}, .b6: TlsPad8 = TlsPad8{}, .b7: TlsPad8 = TlsPad8{} }
     \\private counter = shared I32 0
+    \\private tls_pad = shared [/attr/threadLocal] TlsPad{}
+    \\private TickEff = effect.
+    \\    bump: fun I32 -> I32
+    \\
+    \\private runBump = fun d: I32 -> I32 with [TickEff].
+    \\    TickEff.bump d
     \\
     \\public tess_host_mod_abi_version = external "c"/"tess_host_mod_abi_version"
     \\    fun () -> U32. 1
@@ -147,6 +191,7 @@ private mod_v2_src : str 'Constant =
     \\public tess_host_mod_on_load = external "c"/"tess_host_mod_on_load"
     \\    fun _shell: opt ptr 'C Opaque -> I32 with [/mem/ReadWrite 'Shared].
     \\        counter <- 1
+    \\        tls_pad.b0.w0 <- 2
     \\        0
     \\
     \\public tess_host_mod_on_unload = external "c"/"tess_host_mod_on_unload"
@@ -178,7 +223,12 @@ private mod_v2_src : str 'Constant =
     \\public tess_host_mod_step = external "c"/"tess_host_mod_step"
     \\    fun _shell: opt ptr 'C Opaque, _dt: F32 -> I32 with [/mem/ReadWrite 'Shared].
     \\        ;; V2 adds 77 instead of 10 while preserving handed-off counter from V1.
-    \\        counter <- counter + 77
+    \\        tls_pad.b0.w0 <- tls_pad.b0.w0 + 1
+    \\        delta = do
+    \\            runBump 77
+    \\        where
+    \\            TickEff.bump => fun d. d
+    \\        counter <- counter + delta
     \\        counter
     \\
 

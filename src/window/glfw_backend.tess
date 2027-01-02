@@ -121,6 +121,7 @@ public GlfwWindow = newtype struct {
     .cb_state: opt ptr 'C GlfwCallbackState = null
 } with
     ;;; Create a new client-API-free (`GLFW_NO_API`) desktop window on the main thread.
+    ;; tess-lint: allow(large_value_param) -- public WindowConfig value API allows inline struct literals
     create = fun cfg: wt/WindowConfig -> Self with [
         /mem/ReadWrite 'C
         /mem/Alloc 'C

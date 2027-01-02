@@ -481,7 +481,7 @@ public NativeReloader = fun RM: Region -> Type.
             unwind defer when opened.
                 _ = (DynLibLoader RM).dlClose h
 
-            syms = resolveAllSymbols RM h desc.symbols
+            syms = resolveAllSymbols RM h @desc.symbols
 
             when syms.abi_version != 0.
                 ver = (DynLibLoader RM).callAbiVersion syms.abi_version
@@ -868,7 +868,7 @@ public NativeReloader = fun RM: Region -> Type.
                         /ctrl/Err => fun _: /ctrl/Error -> (). ()
                     return ev
 
-            new_syms = resolveAllSymbols RM new_h ep.symbols
+            new_syms = resolveAllSymbols RM new_h @ep.symbols
 
             ;; Verify ABI version before touching the currently running library.
             when new_syms.abi_version != 0.
@@ -1064,8 +1064,14 @@ private NativeModuleEntry = fun RM: Region -> Type.
 private resolveAllSymbols = fun
     RM: Region
     handle: U64
-    names: NativeSymbolNames
--> ResolvedNativeSyms with [/mem/ReadWrite RM, /mem/Alloc RM, DynLibLoader RM, /ctrl/Err].
+    names: ptr $Rn NativeSymbolNames
+-> ResolvedNativeSyms with [
+    /mem/Read Rn
+    /mem/ReadWrite RM
+    /mem/Alloc RM
+    DynLibLoader RM
+    /ctrl/Err
+].
     lookup = fun sym: str 'Constant -> U64 with [
         /mem/ReadWrite RM
         /mem/Alloc RM

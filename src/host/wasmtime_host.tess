@@ -847,8 +847,11 @@ public runGuestSwapBackend = fun
             hctx.clearStaged ()
 
         (Reload/GuestSwapBackend 'C).exportState guest_id out_buf => do
-            when hctx.findGuestSlotPtr guest_id is val slot_p, slot_p.guest is val gptr.
-                when gptr.hasExport "export_state".
+            when
+                hctx.findGuestSlotPtr guest_id is val slot_p
+                slot_p.guest is val gptr
+                gptr.hasExport "export_state"
+            .
                     saved = gptr.saveScratch ()
                     defer gptr.resetScratch saved
 
@@ -868,8 +871,11 @@ public runGuestSwapBackend = fun
             false
 
         (Reload/GuestSwapBackend 'C).callLifecycle guest_id export_name => do
-            when hctx.findGuestSlotPtr guest_id is val slot_p, slot_p.guest is val gptr.
-                when gptr.hasExport export_name.
+            when
+                hctx.findGuestSlotPtr guest_id is val slot_p
+                slot_p.guest is val gptr
+                gptr.hasExport export_name
+            .
                     prev_gid = hctx.current_guest_id
                     prev_oid = hctx.current_owner_id
                     hctx.current_guest_id <- slot_p.guest_id
@@ -2331,13 +2337,15 @@ private cbAudioUnloadClip : WT/TessHostCallback = fun env, caller, args, _na, _r
 private cbAudioPlay : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
     runCb env caller eb ec el fun hctx.
         vid = match hctx.audio.
-            val ae => ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) Audio/PlayParams{
-                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
-                .gain = argF32 args 2
-                .pitch = argF32 args 3
-                .pan = argF32 args 4
-                .looping = argU32 args 5 != 0
-            }
+            val ae => do
+                p = local Audio/PlayParams{
+                    .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
+                    .gain = argF32 args 2
+                    .pitch = argF32 args 3
+                    .pan = argF32 args 4
+                    .looping = argU32 args 5 != 0
+                }
+                ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) @p
 
             null => Audio/VoiceId.invalid
 
@@ -2346,16 +2354,18 @@ private cbAudioPlay : WT/TessHostCallback = fun env, caller, args, _na, res, _nr
 private cbAudioPlay3D : WT/TessHostCallback = fun env, caller, args, _na, res, _nr, eb, ec, el.
     runCb env caller eb ec el fun hctx.
         vid = match hctx.audio.
-            val ae => ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) Audio/PlayParams{
-                .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
-                .gain = argF32 args 2
-                .pitch = argF32 args 3
-                .looping = argU32 args 4 != 0
-                .spatial = true
-                .pos = [argF32 args 5, argF32 args 6, argF32 args 7]
-                .ref_distance = argF32 args 8
-                .max_distance = argF32 args 9
-            }
+            val ae => do
+                p = local Audio/PlayParams{
+                    .bus = Audio/BusId (/instr/castWrap U8 (argU32 args 1))
+                    .gain = argF32 args 2
+                    .pitch = argF32 args 3
+                    .looping = argU32 args 4 != 0
+                    .spatial = true
+                    .pos = [argF32 args 5, argF32 args 6, argF32 args 7]
+                    .ref_distance = argF32 args 8
+                    .max_distance = argF32 args 9
+                }
+                ae.playWithParamsAtomic (Audio/ClipId (argU32 args 0)) @p
 
             null => Audio/VoiceId.invalid
 
@@ -2835,7 +2845,7 @@ private cbGltfReadPrimitiveVertices : WT/TessHostCallback = fun env, caller, arg
                         max_v = /math/min verts.len (dst.len / vsz)
                         i = local USize 0
                         while i < max_v.
-                            pv = local Gltf/packVertex verts[i]
+                            pv = local Gltf/packVertex @verts[i]
                             raw = /unsafe/eraseAction (/mem/asBytes @pv)
                             /mem/move dst[i * vsz ..< (i + 1) * vsz] raw
                             i <- i + 1
